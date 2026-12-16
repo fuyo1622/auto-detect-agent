@@ -92,6 +92,7 @@ export function baseFacts(over: Partial<SessionFacts> = {}): SessionFacts {
 export function baseView(over: Partial<SessionView> = {}): SessionView {
   return {
     key: 'claude:test',
+    agent: 'claude',
     host: 'cli',
     title: 'Test session',
     alive: true,

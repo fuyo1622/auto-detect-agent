@@ -1,15 +1,23 @@
 # Agent Monitor
 
-Keeps Claude Code Remote Control reachable from your iPhone. It watches the Claude Code sessions on this Windows PC (in
-a terminal and in the Claude app). When Remote Control drops or a session stops unexpectedly, the phone gets a
-notification, and one tap reconnects it. Everything else you do in the official Claude app, through Remote Control.
+One place on your iPhone and PC for the AI coding agents you subscribe to: **Claude Code, Codex, Antigravity and
+opencode**. It shows which ones are installed and signed in, how much of each plan's usage is left, and whether each
+one can be reached from your phone. You can start a session of any of them in a folder on the PC, from the PC or the
+phone, with the agent's own remote control on. Then you continue it in that agent's official app.
+
+For Claude Code it also keeps Remote Control reachable: when Remote Control drops or a session stops unexpectedly, the
+phone gets a notification, and one tap reconnects it.
 
 ```
-PC (Windows)                                       iPhone
-Claude Code sessions ──► Agent Monitor ◄── Tailscale (HTTPS, private) ──► "Agents" app (PWA)
-                          ├─ dashboard  http://127.0.0.1:7421 (this PC only)
-                          └─ tray icon
+PC (Windows)                                           iPhone
+Claude Code, Codex,      ──► Agent Monitor ◄── Tailscale (HTTPS, private) ──► "Agents" app (PWA)
+Antigravity, opencode         ├─ dashboard  http://127.0.0.1:7421 (this PC only)
+                              └─ tray icon
+Each agent's own remote control ─────────────────────────────────────────────► Claude / ChatGPT / Antigravity apps
 ```
+
+Agent Monitor never signs in to an agent or reuses its login. It starts each agent's own program, which uses your own
+subscription, and reads the status that program reports.
 
 ## Install
 
@@ -20,9 +28,9 @@ Claude Code sessions ──► Agent Monitor ◄── Tailscale (HTTPS, private
    ```
    The result is `dist\AgentMonitor.exe`, one file with everything inside (it carries its own Node).
 2. **Double-click `dist\AgentMonitor.exe`.** It installs itself for your Windows user (no admin rights): a Start menu
-   entry, a start at every sign-in, and an entry in Settings → Apps. Then it starts, shows a tray icon (maybe under
-   **^**), and opens the setup page. A copy downloaded from the internet is unsigned, so Windows may warn first:
-   **More info → Run anyway**.
+   entry and an entry in Settings → Apps. Then it starts, shows a tray icon (maybe under **^**), and opens the setup
+   page. It doesn't start by itself when you sign in unless you turn that on (Settings → **Start when you sign in**).
+   A copy downloaded from the internet is unsigned, so Windows may warn first: **More info → Run anyway**.
 
 **Update:** build again and double-click the new `dist\AgentMonitor.exe`. It replaces the running copy. Paired phones
 and settings are kept.
@@ -43,6 +51,32 @@ Settings → Apps → Installed apps → **Agent Monitor** → Uninstall, or tra
 removes the program, its shortcuts and its phone address. Paired phones and settings stay in
 `%LOCALAPPDATA%\AgentMonitor`; delete that folder too (or run `AgentMonitor.exe uninstall --purge`) to remove them.
 
+## Agents
+
+The **Agents** tab has a card for each agent: version, plan, remote control, and usage left.
+
+| Agent | Plan shown | Usage | Remote control | Continue on the phone in |
+|---|---|---|---|---|
+| Claude Code | Claude Pro, Max… | type `/usage` in a session | per session (`--remote-control`) | Claude app (claude.ai/code) |
+| Codex | ChatGPT Plus, Pro… | 5-hour and weekly limits | always-on, for the whole PC (`codex remote-control`) | ChatGPT app → Codex |
+| Antigravity | Google account | per model group, 5 hours and week | always-on (`agy remote-control`), and per session | Antigravity app or site |
+| opencode | its sign-ins | not reported | phone access over your tailnet (see below) | Safari, with a one-time link |
+
+- **New session** (Sessions tab, or on a card): pick the agent, folder and model, and it opens in a new Windows
+  Terminal tab on the PC, with remote control on where the agent has it. The phone lists the folders your agents
+  already trust and those you started from here; the PC can also type any folder. The first time in a folder, the
+  agent may ask in the terminal whether to trust it.
+- **Turn on / Turn off** (Codex and Antigravity): their always-on remote control makes the agent reachable from its
+  app on your account even with no session open. It asks first, since it opens this PC to that app. If it stops by
+  itself, the phone gets a notification.
+- **opencode phone access:** publishes opencode's local server to your own tailnet only (`tailscale serve` on port
+  8443, never `funnel`). Then **Phone link** makes a one-time sign-in link (it expires after 5 minutes) to open
+  opencode in Safari. Needs Tailscale connected on the PC.
+- Codex before 0.157.1 can't start its remote control on Windows ("host Job Object prevents daemon detachment",
+  [openai/codex#44503](https://github.com/openai/codex/issues/44503)). Update it with `codex update`. Sessions started
+  from here run without the shared server (`--no-daemon`) unless its remote control is on, so they work either way.
+- Not installed agents show an install link. To sign in, run the agent once in a terminal on the PC.
+
 ## What the statuses mean
 
 | Status | Meaning | Fix |
@@ -50,6 +84,7 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 | **Remote Control lost** | Remote Control was on (or asked for), and Claude now reports it as not connected, or no longer lists the session. New sessions get 30 seconds to connect. | **Reconnect** (terminal) / **Restart Claude app** |
 | **Stopped unexpectedly** | The process ended without Claude closing the session, or while it was working. | **Resume** |
 | Working / Waiting for you / Closed | Normal. A session closed by Reconnect or an app restart shows as Closed, not as a crash. | |
+| Running | A Codex, Antigravity or opencode session open in a terminal. Only Claude reports busy or idle, so the others show Running until they close. | |
 
 **No Remote Control** marks a session that runs without Remote Control. For terminal sessions the button is **Turn on
 Remote Control**.
@@ -67,8 +102,10 @@ Remote Control**.
 
 ## Settings (in the app)
 
-- **Notifications:** problems (Remote Control lost, stopped unexpectedly) and PC status (woke up, back online after a
-  restart).
+- **Start when you sign in** (off by default, PC dashboard only): starts Agent Monitor in the background each time
+  you sign in to Windows. Switching it off in Windows (Settings → Apps → Startup) turns it off here too.
+- **Notifications:** problems (Remote Control lost, stopped unexpectedly, an agent's always-on remote control stopped)
+  and PC status (woke up, back online after a restart).
 - **Keep the PC awake:** off, while working, or always. Stops Windows from sleeping by itself; closing the lid or
   choosing Sleep still sleeps. For Remote Control from the phone, "Always" is the most reliable.
 - **Auto-reconnect** (off by default): when an idle terminal session loses Remote Control, reopens it after 2 minutes,
@@ -76,17 +113,18 @@ Remote Control**.
 
 ## Troubleshooting
 
-- **The phone says "Can't reach your PC":** the PC must be awake, and Tailscale must be running and connected on both
-  the PC (its tray icon) and the phone. The dashboard's Phone setup page shows whether the phone address is on.
-- **No tray icon:** Agent Monitor isn't running (**Quit Agent Monitor** in its menu stops it until the next sign-in).
-  Start it from the Start menu.
+- **The phone says "Can't reach your PC":** the PC must be awake with Agent Monitor running, and Tailscale must be
+  running and connected on both the PC (its tray icon) and the phone. The dashboard's Phone setup page shows whether
+  the phone address is on.
+- **No tray icon:** Agent Monitor isn't running: after a restart it starts by itself only if **Start when you sign
+  in** is on, and **Quit Agent Monitor** in its menu stops it. Start it from the Start menu.
 - **Log:** tray icon → **Open log**, or `%LOCALAPPDATA%\AgentMonitor\data\agent.log`.
 
 ## Commands
 
 ```
 AgentMonitor.exe                     install this copy, or open the dashboard of the installed one
-AgentMonitor.exe status              list sessions in the console
+AgentMonitor.exe status              list agents and sessions in the console
 AgentMonitor.exe pair                show a pairing code and QR code in the console
 AgentMonitor.exe stop                stop the running agent
 AgentMonitor.exe install [--quiet]   install or update (--quiet: no setup page, no message boxes)
@@ -106,8 +144,12 @@ npm run check          type-check
 npm run build          build dist\AgentMonitor.exe
 npm run e2e:exe        end-to-end test of dist\AgentMonitor.exe with real actions on fake sessions (about 5 minutes;
                        self-closing Windows Terminal tabs open). npm run e2e does the same from source.
+npm run e2e:agents     starts each installed agent (not Claude Code; add -- --with-claude) in this folder with remote
+                       control off, checks it is listed, then closes it. About a minute; console windows open and close.
 npm run dev            a dry-run copy on ports 17420/17421: sees real sessions, never closes or opens anything
 npm run dev:status     list sessions from that copy
+node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone, checks starting sessions and the
+                       phone's limits (listed folders and models only), then unpairs
 ```
 
 ## Files
@@ -130,6 +172,10 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
 - `alertDelaySeconds` (30): how long a problem must last before a push
 - `staleRetentionHours` (24) / `endedRetentionMinutes` (30): how long gone sessions stay listed
 - `claudeCommand` (claude): used when a session's own Claude executable no longer exists
+- `agents`: per agent (`claude`, `codex`, `antigravity`, `opencode`), `enabled` (true) and `command` (the program, when
+  it isn't found by itself). Example: `"agents": { "opencode": { "enabled": false } }`
+- `agentRefreshMinutes` (5): how often versions, sign-ins, usage and remote control are checked
+- `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
 - `tray`, `publicUrl` (empty = ask Tailscale), `vapidSubject`, `dryRun` (plan actions, never close or open anything)
 - `defaults`: starting values of the in-app settings (`keepAwake`, `autoReconnect`)
 - `paths`: where data and Claude's files are. Relative paths start from `%LOCALAPPDATA%\AgentMonitor` (installed) or
@@ -146,6 +192,12 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
 - **Claude app records** (`claude-code-sessions`): titles, whether Remote Control was turned on, and its link.
 - **Transcripts** (`~/.claude/projects`): only their file times, to find a session's ID and when it was last active.
   Their content is not read.
+- **Other agents' sessions:** `codex.exe`, `agy.exe` and `opencode.exe` processes, leaving out their servers and
+  one-off commands (`app-server`, `serve`, `usage`, `--version`…) and the copies that belong to the Codex app.
+- **Agent status:** each agent's own commands: `claude auth status`, `codex login status`, `agy usage`,
+  `agy remote-control status`, `agy models`, `opencode auth list`, `opencode service status`. Codex limits and remote
+  control come from its app server (`codex app-server`, JSON-RPC over stdin and stdout). Folders come from the trusted
+  lists in `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/antigravity-cli/settings.json`.
 
 Nothing is sent anywhere except push notifications (through Apple's push service) and the app's own traffic over your
 tailnet.
@@ -159,10 +211,16 @@ tailnet.
 - **Pairing:** each phone gets a random token for a single-use 6-digit code that expires after 15 minutes. Only a
   SHA-256 hash of the token is stored, and you can remove phones on the Phone setup page.
 - **What the phone can do:** only the listed actions (reconnect or resume known sessions, restart or start the Claude
-  app) and the settings above. It can never run arbitrary commands.
+  app, start an agent, turn an agent's remote control on or off) and the settings above, except Start when you sign
+  in. It can never run arbitrary commands: it starts only the four agents' own programs, in a folder from the list,
+  with a model from the agent's list, and nothing else on the command line.
+- **Remote control is each agent's own.** Turning it on lets that agent's app on your account reach this PC, through
+  the agent maker's service. Agent Monitor asks before turning it on, tells you when it stops by itself, and never
+  turns it on without you.
 
 ## Not covered
 
-Codex sessions. On this PC, Codex refuses to start its remote-control daemon ("host Job Object prevents daemon
-detachment", [openai/codex#44503](https://github.com/openai/codex/issues/44503)), so there would be nothing to
-reconnect.
+- Reconnecting Codex, Antigravity or opencode sessions: their remote control is the agent's own, so there is nothing
+  to reconnect per session. Only Claude Code sessions get the reconnect and resume buttons.
+- Busy or idle for the other agents: they don't report it, so they show Running.
+- Usage for Claude Code (only inside a session, with `/usage`) and opencode (not reported).

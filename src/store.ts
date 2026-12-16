@@ -23,6 +23,8 @@ export interface StoreData {
   stopped: Record<string, number>;
   /** Claude session records ("pid:procStart") left by a process whose conversation went on in a newer one. */
   superseded: Record<string, number>;
+  /** Folders sessions were started in from here (normalized path -> path and when), newest kept. */
+  launched: Record<string, { path: string; at: number }>;
 }
 
 export class Store {
@@ -45,6 +47,7 @@ export class Store {
       dismissed: loaded?.dismissed ?? {},
       stopped: loaded?.stopped ?? {},
       superseded: loaded?.superseded ?? {},
+      launched: loaded?.launched ?? {},
     };
   }
 

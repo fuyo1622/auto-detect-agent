@@ -240,3 +240,30 @@ test('the PC key pair is created once and kept', () => {
   new Notifier(cfg, b, log).init();
   assert.equal(b.data.vapid!.publicKey, key, 'same key after a restart, so phones stay subscribed');
 });
+
+test('an agent’s always-on remote control that drops by itself is pushed; changes from here are not', async () => {
+  phone('a');
+  const base = { id: 'codex', name: 'Codex', from: 'on', to: 'off', detail: 'Off. Turn it on to reach Codex from the ChatGPT app.', expected: false };
+  assert.equal(notifier.onAgentRemote(base), true);
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].payload, {
+    title: 'Codex remote control stopped',
+    body: 'It was on and now is off. Off. Turn it on to reach Codex from the ChatGPT app.',
+    tag: 'agent:codex',
+    url: '/#agents',
+  });
+  for (const skip of [
+    { ...base, expected: true }, // turned off from Agent Monitor
+    { ...base, from: 'off', to: 'on' },
+    { ...base, from: 'unknown', to: 'off' }, // the first check after a start
+    { ...base, to: 'starting' },
+    { ...base, id: 'claude' }, // Claude's sessions have their own alerts
+  ]) {
+    assert.equal(notifier.onAgentRemote(skip), false, JSON.stringify(skip));
+  }
+  assert.equal(notifier.onAgentRemote({ ...base, id: 'antigravity', name: 'Antigravity', to: 'error', detail: undefined }), true);
+  await settle();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].payload.body, 'It was on and now has an error.');
+});

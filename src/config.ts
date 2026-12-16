@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
 import { readJsonFile } from './util.ts';
-import type { Settings } from './types.ts';
+import type { AgentId, Settings } from './types.ts';
 
 /** Running as the single AgentMonitor.exe (Node single executable application), not from source. */
 export const PACKAGED = isSea();
@@ -38,6 +38,12 @@ export interface Config {
   dryRun: boolean;
   /** Starting values for the settings the phone can change. */
   defaults: Settings;
+  /** How often agents' sign-in, remote control and quotas are checked. */
+  agentRefreshMinutes: number;
+  /** Per agent: `command` = path to its program (default: found automatically), `enabled: false` hides it. */
+  agents: Partial<Record<AgentId, { command?: string; enabled?: boolean }>>;
+  /** HTTPS port on the tailnet for opencode's web app (Agent Monitor itself uses 443). */
+  opencodePhonePort: number;
   paths: {
     data: string;
     web: string;
@@ -46,7 +52,12 @@ export interface Config {
     helperExe: string;
     trayScript: string;
     claudeHome: string;
+    /** Claude Code's main settings file (its list of projects). */
+    claudeJson: string;
     claudeAppData: string;
+    codexHome: string;
+    /** Antigravity CLI's folder (settings, conversations). */
+    agyHome: string;
   };
 }
 
@@ -64,6 +75,9 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   vapidSubject: 'mailto:auto-detect-agent@example.com',
   dryRun: false,
   defaults: { keepAwake: 'off', autoReconnect: false },
+  agentRefreshMinutes: 5,
+  agents: {},
+  opencodePhonePort: 8443,
 };
 
 /** AGENT_MONITOR_CONFIG points at another config file (`npm run dev` uses it to run a dry-run copy). */
@@ -79,13 +93,17 @@ export function loadConfig(file = path.resolve(HOME, process.env.AGENT_MONITOR_C
     helperExe: PACKAGED ? path.join(app, 'proc-helper.exe') : path.join(ROOT, 'bin', 'proc-helper.exe'),
     trayScript: PACKAGED ? path.join(app, 'tray.ps1') : path.join(ROOT, 'scripts', 'tray.ps1'),
     claudeHome: process.env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'),
+    claudeJson: process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(home, '.claude.json'),
     claudeAppData: path.join(appData, 'Claude'),
+    codexHome: process.env.CODEX_HOME ?? path.join(home, '.codex'),
+    agyHome: path.join(home, '.gemini', 'antigravity-cli'),
   };
   const defaults = { ...DEFAULTS.defaults, ...(user.defaults ?? {}) };
   return {
     ...DEFAULTS,
     ...user,
     defaults: { keepAwake: defaults.keepAwake, autoReconnect: defaults.autoReconnect },
+    agents: { ...(user.agents ?? {}) },
     // Relative paths in config.json are relative to the project folder (or the AgentMonitor folder when packaged).
     paths: Object.fromEntries(Object.entries({ ...defaultPaths, ...(user.paths ?? {}) }).map(([k, v]) => [k, v && path.resolve(HOME, v)])) as Config['paths'],
   };

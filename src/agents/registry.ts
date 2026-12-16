@@ -1,0 +1,536 @@
+// The agents on this PC: installed or not, signed in, remote control, quotas, models and the folders they know.
+// Everything is read through each agent's own commands and files; their logins are never read or reused.
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Config } from '../config.ts';
+import { runCli, type CliResult } from '../launch.ts';
+import type { Logger } from '../log.ts';
+import type { Store } from '../store.ts';
+import type { TailscaleStatus } from '../tailscale.ts';
+import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type AgentStatus, type FolderOption, type ModelOption, type QuotaWindow, type SessionView } from '../types.ts';
+import { baseName, normPath, readJsonFile } from '../util.ts';
+import { probeCodex, type CodexProbe } from './codex-rpc.ts';
+import { AGENTS, CLAUDE_MODELS, findProgram, parseVersion, versionLess } from './defs.ts';
+import {
+  codexRemoteState,
+  parseAgyModels,
+  parseAgyRemote,
+  parseAgyUsage,
+  parseClaudeAuth,
+  parseCodexLogin,
+  parseCodexModels,
+  parseCodexRateLimits,
+  parseOpencodeAuth,
+  parseOpencodePair,
+  parseOpencodeService,
+} from './parse.ts';
+
+export type Runner = (file: string, args: string[], timeoutMs?: number) => Promise<CliResult>;
+export type CodexProber = (exe: string, args: string[], timeoutMs?: number) => Promise<CodexProbe>;
+
+/** The parts of Tailscale the opencode phone link needs. */
+export interface TailscaleLike {
+  readonly status: TailscaleStatus;
+  refresh(force?: boolean): Promise<TailscaleStatus>;
+  serveOther(httpsPort: number, target: string | undefined): Promise<{ ok: boolean; message: string }>;
+}
+
+export interface AgentsDeps {
+  cfg: Config;
+  store: Store;
+  log: Logger;
+  tailscale?: TailscaleLike;
+  /** Live sessions, to count Claude sessions with Remote Control on. */
+  sessions?: () => SessionView[];
+  run?: Runner;
+  probeCodex?: CodexProber;
+  /** Folders not worth offering (temp and scratch folders). Tests replace it, since their folders are in temp. */
+  isScratch?: (p: string) => boolean;
+}
+
+export interface RemoteChange {
+  id: AgentId;
+  name: string;
+  from: AgentRemote['state'];
+  to: AgentRemote['state'];
+  detail?: string;
+  /** Changed by an action from Agent Monitor (not worth an alert). */
+  expected: boolean;
+}
+
+/** Codex releases before this can't start the remote-control daemon on Windows (openai/codex#44503). */
+export const CODEX_REMOTE_MIN = '0.157.1';
+const MODELS_TTL_MS = 6 * 3600_000;
+const FOLDERS_TTL_MS = 30_000;
+const EXPECT_CHANGE_MS = 3 * 60_000;
+
+export class Agents extends EventEmitter {
+  list: AgentStatus[] = [];
+  private readonly d: AgentsDeps;
+  private readonly run: Runner;
+  private readonly probe: CodexProber;
+  private refreshing: Promise<void> | undefined;
+  private again = false;
+  private lastForcedAt = 0;
+  private timer: NodeJS.Timeout | undefined;
+  private readonly versions = new Map<string, string | undefined>();
+  private readonly models = new Map<AgentId, { at: number; list: ModelOption[] }>();
+  private folderCache: { at: number; list: FolderOption[] } | undefined;
+  /** Agent -> until when a remote-control change is ours (from an action), not a drop. */
+  private readonly expectChange = new Map<AgentId, number>();
+  private opencodePort: number | undefined;
+
+  constructor(d: AgentsDeps) {
+    super();
+    this.d = d;
+    this.run = d.run ?? runCli;
+    this.probe = d.probeCodex ?? probeCodex;
+    this.list = this.enabled().map((id) => ({ ...blank(id, Date.now()), pending: true }));
+  }
+
+  start(): void {
+    void this.refresh();
+    this.timer = setInterval(() => void this.refresh(), Math.max(1, this.d.cfg.agentRefreshMinutes) * 60_000);
+    this.timer.unref();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  get(id: AgentId): AgentStatus | undefined {
+    return this.list.find((a) => a.id === id);
+  }
+
+  /** Path of the agent's program, when it is installed. */
+  exe(id: AgentId): string | undefined {
+    if (!this.enabled().includes(id)) return undefined;
+    return findProgram(AGENTS[id], this.d.cfg.agents[id]?.command);
+  }
+
+  /** Re-check everything. Forced checks (the refresh button) run at most every 10 seconds. */
+  async refresh(force = false): Promise<void> {
+    if (force) {
+      if (Date.now() - this.lastForcedAt < 10_000 && this.refreshing) return this.refreshing;
+      this.lastForcedAt = Date.now();
+    }
+    if (this.refreshing) {
+      this.again = true;
+      return this.refreshing;
+    }
+    this.refreshing = (async () => {
+      try {
+        do {
+          this.again = false;
+          await this.check();
+        } while (this.again);
+      } catch (e) {
+        this.d.log.error('agent check failed:', e);
+      } finally {
+        this.refreshing = undefined;
+      }
+    })();
+    return this.refreshing;
+  }
+
+  /** Remote control is about to change because of an action here: don't report it as dropped. */
+  expect(id: AgentId): void {
+    this.expectChange.set(id, Date.now() + EXPECT_CHANGE_MS);
+  }
+
+  /** Claude's count comes from the session list, which changes more often than agents are checked. */
+  withSessions(sessions: SessionView[]): AgentStatus[] {
+    return this.list.map((a) => (a.id === 'claude' && a.installed ? { ...a, remote: claudeRemote(sessions) } : a));
+  }
+
+  // ------------------------------------------------------------- remote control
+
+  /** Turns the agent's always-on remote control on or off (Codex and Antigravity daemons, opencode's phone address). */
+  async setRemote(id: AgentId, on: boolean): Promise<string> {
+    const exe = this.exe(id);
+    if (!exe) throw new Error(`${AGENTS[id].name} is not installed.`);
+    this.expect(id);
+    let message: string;
+    if (id === 'codex' || id === 'antigravity') {
+      const r = await this.run(exe, ['remote-control', on ? 'start' : 'stop'], 90_000);
+      const out = clean(`${r.stdout}\n${r.stderr}`);
+      if (r.code !== 0) throw new Error(out || r.error || `${AGENTS[id].name} could not ${on ? 'start' : 'stop'} remote control.`);
+      message = on ? `${AGENTS[id].name} remote control is starting.` : `${AGENTS[id].name} remote control is off.`;
+    } else if (id === 'opencode') {
+      const ts = this.d.tailscale;
+      if (!ts) throw new Error('Tailscale is not available.');
+      if (on) {
+        if (!(await ts.refresh(true)).running) throw new Error('Turn on Tailscale on this PC first.');
+        const port = this.opencodePort ?? (await this.opencodeService(exe)).port;
+        if (!port) throw new Error('The opencode service is not running. Start an opencode session first.');
+        const r = await ts.serveOther(this.d.cfg.opencodePhonePort, `http://127.0.0.1:${port}`);
+        if (!r.ok) throw new Error(r.message);
+        message = 'opencode can now be opened from your phone.';
+      } else {
+        const r = await ts.serveOther(this.d.cfg.opencodePhonePort, undefined);
+        if (!r.ok) throw new Error(r.message);
+        message = 'opencode is no longer reachable from your phone.';
+      }
+    } else {
+      throw new Error('Claude Code turns Remote Control on per session: start a session with Remote Control on.');
+    }
+    await this.refresh();
+    return message;
+  }
+
+  /** A one-time link (5 minutes) that opens opencode's web app on the phone. */
+  async phoneLink(id: AgentId): Promise<string> {
+    if (id !== 'opencode') throw new Error('Only opencode uses a phone link.');
+    const exe = this.exe(id);
+    if (!exe) throw new Error('opencode is not installed.');
+    const base = this.opencodeBase();
+    if (!base) throw new Error('Turn on phone access for opencode first.');
+    const r = await this.run(exe, ['pair', '--url', base], 30_000);
+    const link = parseOpencodePair(`${r.stdout}\n${r.stderr}`);
+    if (!link) throw new Error(clean(`${r.stdout}\n${r.stderr}`) || 'opencode did not print a link.');
+    return link;
+  }
+
+  // ------------------------------------------------------------- folders
+
+  /** Folders to start agents in: the ones the agents trust, plus the ones started from here. Existing ones only. */
+  folders(): FolderOption[] {
+    if (this.folderCache && Date.now() - this.folderCache.at < FOLDERS_TTL_MS) return this.folderCache.list;
+    const byKey = new Map<string, FolderOption>();
+    const add = (p: string, agent?: AgentId, at?: number) => {
+      if (!p || !path.isAbsolute(p) || (this.d.isScratch ?? isScratch)(p)) return;
+      const key = normPath(p);
+      let f = byKey.get(key);
+      if (!f) {
+        if (!isDir(p)) return;
+        const real = realCase(p);
+        f = { path: real, name: baseName(real) ?? real, trustedBy: [] };
+        byKey.set(key, f);
+      }
+      if (agent && !f.trustedBy.includes(agent)) f.trustedBy.push(agent);
+      if (at && (!f.lastUsedAt || at > f.lastUsedAt)) f.lastUsedAt = at;
+    };
+    const { paths } = this.d.cfg;
+
+    // Claude Code: projects whose trust prompt was accepted.
+    const claude = readJsonFile<any>(paths.claudeJson);
+    for (const [p, v] of Object.entries<any>(claude?.projects ?? {})) {
+      if (v?.hasTrustDialogAccepted) add(p.replace(/\//g, '\\'), 'claude', typeof v.lastStartTime === 'number' ? v.lastStartTime : undefined);
+    }
+    // Codex: [projects.'<path>'] with trust_level = "trusted".
+    for (const p of codexTrusted(readText(path.join(paths.codexHome, 'config.toml')))) add(p, 'codex');
+    // Antigravity CLI: trustedWorkspaces.
+    const agy = readJsonFile<any>(path.join(paths.agyHome, 'settings.json'));
+    for (const p of Array.isArray(agy?.trustedWorkspaces) ? agy.trustedWorkspaces : []) if (typeof p === 'string') add(p, 'antigravity');
+    // Started from Agent Monitor before.
+    for (const l of Object.values(this.d.store.data.launched)) add(l.path, undefined, l.at);
+
+    const list = [...byKey.values()].sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) || a.name.localeCompare(b.name)).slice(0, 60);
+    this.folderCache = { at: Date.now(), list };
+    return list;
+  }
+
+  /** After a launch: remember the folder, so the phone can pick it next time. */
+  rememberFolder(p: string): void {
+    const launched = this.d.store.data.launched;
+    launched[normPath(p)] = { path: p, at: Date.now() };
+    const keys = Object.keys(launched).sort((a, b) => launched[b].at - launched[a].at);
+    for (const k of keys.slice(40)) delete launched[k];
+    this.d.store.save();
+    this.folderCache = undefined;
+  }
+
+  // ------------------------------------------------------------- checks
+
+  private enabled(): AgentId[] {
+    return AGENT_IDS.filter((id) => this.d.cfg.agents[id]?.enabled !== false);
+  }
+
+  private async check(): Promise<void> {
+    const now = Date.now();
+    const next = await Promise.all(
+      this.enabled().map(async (id) => {
+        try {
+          return await this.checkOne(id, now);
+        } catch (e) {
+          this.d.log.warn(`checking ${id} failed:`, (e as Error).message);
+          return { ...(this.get(id) ?? blank(id, now)), problem: `Could not check: ${(e as Error).message}`, checkedAt: now };
+        }
+      }),
+    );
+    const before = new Map(this.list.map((a) => [a.id, a]));
+    this.list = next;
+    for (const a of next) {
+      const prev = before.get(a.id);
+      if (!prev || prev.pending || prev.remote.state === a.remote.state) continue;
+      const until = this.expectChange.get(a.id) ?? 0;
+      const change: RemoteChange = { id: a.id, name: a.name, from: prev.remote.state, to: a.remote.state, detail: a.remote.detail, expected: Date.now() < until };
+      this.emit('remote-changed', change);
+    }
+    this.emit('update', this.list);
+  }
+
+  private async checkOne(id: AgentId, now: number): Promise<AgentStatus> {
+    const def = AGENTS[id];
+    const exe = this.exe(id);
+    const status = blank(id, now);
+    if (!exe) return status;
+    status.installed = true;
+    status.version = await this.version(exe);
+    status.actions = ['refresh'];
+    switch (id) {
+      case 'claude':
+        await this.checkClaude(exe, status);
+        break;
+      case 'codex':
+        await this.checkCodex(exe, status);
+        break;
+      case 'antigravity':
+        await this.checkAgy(exe, status);
+        break;
+      case 'opencode':
+        await this.checkOpencode(exe, status);
+        break;
+    }
+    if (status.signedIn === false && !status.problem) status.problem = `Not signed in. Run ${def.image.replace('.exe', '')} once in a terminal to sign in.`;
+    return status;
+  }
+
+  private async version(exe: string): Promise<string | undefined> {
+    let key = exe;
+    try {
+      key = `${exe}|${fs.statSync(exe).mtimeMs}`;
+    } catch {
+      /* checked again next time */
+    }
+    if (this.versions.has(key)) return this.versions.get(key);
+    const r = await this.run(exe, ['--version'], 20_000);
+    const v = parseVersion(`${r.stdout}\n${r.stderr}`);
+    if (v) this.versions.set(key, v);
+    return v;
+  }
+
+  private async checkClaude(exe: string, s: AgentStatus): Promise<void> {
+    const r = await this.run(exe, ['auth', 'status'], 20_000);
+    Object.assign(s, parseClaudeAuth(r.stdout));
+    s.models = CLAUDE_MODELS;
+    s.quotaNote = 'shown inside a Claude Code session (type /usage).';
+    s.remote = claudeRemote(this.d.sessions?.() ?? []);
+  }
+
+  private async checkCodex(exe: string, s: AgentStatus): Promise<void> {
+    const login = await this.run(exe, ['login', 'status'], 20_000);
+    Object.assign(s, parseCodexLogin(`${login.stdout}\n${login.stderr}`));
+    s.models = parseCodexModels(readText(path.join(this.d.cfg.paths.codexHome, 'models_cache.json')));
+
+    // The shared daemon is what remote control runs on. When it isn't running, ask a private server for the limits.
+    let probe = await this.probe(exe, ['app-server', 'proxy'], 15_000);
+    const daemon = probe.connected;
+    if (!daemon && s.signedIn !== false) probe = await this.probe(exe, ['app-server'], 20_000);
+    if (probe.rateLimits) {
+      const { quota, plan } = parseCodexRateLimits(probe.rateLimits);
+      s.quota = quota;
+      if (plan) s.plan = plan;
+    } else if (s.signedIn !== false) {
+      s.quotaNote = probe.error ? `could not be read (${probe.error})` : 'could not be read.';
+    }
+
+    const old = s.version && versionLess(s.version, CODEX_REMOTE_MIN);
+    const remote: AgentRemote = { kind: 'daemon', state: 'off', url: AGENTS.codex.remoteApp!.url, app: 'ChatGPT' };
+    if (daemon) {
+      remote.state = codexRemoteState(probe.remoteStatus);
+      remote.detail =
+        remote.state === 'on'
+          ? `Connected${probe.serverName ? ` as ${probe.serverName}` : ''}. Open Codex in the ChatGPT app.`
+          : remote.state === 'off'
+            ? 'The Codex service runs without remote control.'
+            : remote.state === 'starting'
+              ? 'Connecting…'
+              : remote.state === 'error'
+                ? 'Remote control has an error. Turn it off and on again.'
+                : `Status: ${probe.remoteStatus ?? 'unknown'}`;
+    } else {
+      remote.detail = old
+        ? `Off. Codex ${s.version} can’t start remote control on Windows: update it to ${CODEX_REMOTE_MIN} or later (codex update).`
+        : 'Off. Turn it on to reach Codex from the ChatGPT app.';
+    }
+    s.remote = remote;
+    s.actions = ['refresh'];
+    // Too old to start it: offer no button that is known to fail; the detail says to update.
+    if (remote.state !== 'off') s.actions.push('remote-off');
+    else if (!old || daemon) s.actions.push('remote-on');
+  }
+
+  private async checkAgy(exe: string, s: AgentStatus): Promise<void> {
+    const [usage, rc] = await Promise.all([this.run(exe, ['usage'], 30_000), this.run(exe, ['remote-control', 'status'], 20_000)]);
+    const quota = parseAgyUsage(usage.stdout);
+    if (quota.length) {
+      s.signedIn = true;
+      s.plan = 'Google account';
+      s.quota = quota;
+    } else {
+      const text = clean(`${usage.stdout}\n${usage.stderr}`);
+      if (/sign|log ?in|auth/i.test(text)) s.signedIn = false;
+      else s.quotaNote = text ? `could not be read (${text.split('\n')[0]})` : 'could not be read.';
+    }
+    const parsed = parseAgyRemote(`${rc.stdout}\n${rc.stderr}`);
+    s.remote = {
+      kind: 'daemon',
+      state: parsed.state,
+      url: AGENTS.antigravity.remoteApp!.url,
+      app: 'Antigravity',
+      detail:
+        parsed.state === 'on'
+          ? `Always on${parsed.instance ? ` as ${parsed.instance}` : ''}. Start or continue sessions on antigravity.google.com.`
+          : parsed.state === 'off'
+            ? 'Off. Sessions started here still get remote control for themselves.'
+            : parsed.detail,
+    };
+    s.actions = ['refresh', s.remote.state === 'off' ? 'remote-on' : 'remote-off'];
+    s.models = await this.cachedModels('antigravity', async () => parseAgyModels((await this.run(exe, ['models'], 30_000)).stdout));
+  }
+
+  private async checkOpencode(exe: string, s: AgentStatus): Promise<void> {
+    const [auth, service] = await Promise.all([this.run(exe, ['auth', 'list'], 20_000), this.opencodeService(exe)]);
+    Object.assign(s, parseOpencodeAuth(`${auth.stdout}\n${auth.stderr}`));
+    s.quotaNote = 'not reported by opencode.';
+    const ts = this.d.tailscale?.status;
+    const target = ts?.proxies?.[String(this.d.cfg.opencodePhonePort)];
+    const remote: AgentRemote = { kind: 'phone-link', state: 'off' };
+    if (!service.port) {
+      remote.detail = 'The opencode service is not running. It starts with an opencode session.';
+    } else if (target === `http://127.0.0.1:${service.port}`) {
+      remote.state = 'on';
+      remote.detail = 'Open it on your phone with a one-time link.';
+    } else if (target) {
+      remote.state = 'error';
+      remote.detail = 'The phone address points at an old opencode port. Turn it off and on again.';
+    } else {
+      remote.detail = ts?.running
+        ? 'Off. Turn it on to open opencode from your phone (inside your tailnet only).'
+        : ts?.installed
+          ? 'Off. Connect Tailscale on this PC first (its tray icon).'
+          : 'Off. Needs Tailscale on this PC and your phone.';
+    }
+    s.remote = remote;
+    s.actions = ['refresh'];
+    if (service.port && ts?.running) s.actions.push(remote.state === 'off' ? 'remote-on' : 'remote-off');
+    if (remote.state === 'on') s.actions.push('phone-link');
+  }
+
+  private async opencodeService(exe: string): Promise<{ url?: string; port?: number }> {
+    const r = await this.run(exe, ['service', 'status'], 20_000);
+    const s = parseOpencodeService(`${r.stdout}\n${r.stderr}`);
+    this.opencodePort = s.port;
+    return s;
+  }
+
+  private opencodeBase(): string | undefined {
+    const ts = this.d.tailscale?.status;
+    const port = this.d.cfg.opencodePhonePort;
+    if (!ts?.dnsName || !ts.proxies?.[String(port)]) return undefined;
+    return `https://${ts.dnsName}:${port}`;
+  }
+
+  private async cachedModels(id: AgentId, load: () => Promise<ModelOption[]>): Promise<ModelOption[]> {
+    const c = this.models.get(id);
+    if (c && Date.now() - c.at < MODELS_TTL_MS) return c.list;
+    const list = await load();
+    // A failed fetch keeps the last list and tries again next check.
+    if (list.length) this.models.set(id, { at: Date.now(), list });
+    return list.length ? list : (c?.list ?? []);
+  }
+}
+
+function blank(id: AgentId, now: number): AgentStatus {
+  const def = AGENTS[id];
+  return {
+    id,
+    name: def.name,
+    vendor: def.vendor,
+    installed: false,
+    remote: { kind: def.remoteKind, state: 'unknown', url: def.remoteApp?.url, app: def.remoteApp?.name },
+    quota: [] as QuotaWindow[],
+    models: [],
+    launchModels: def.launchModels,
+    actions: [],
+    checkedAt: now,
+    installUrl: def.installUrl,
+  };
+}
+
+function claudeRemote(sessions: SessionView[]): AgentRemote {
+  const live = sessions.filter((s) => s.agent === 'claude' && s.alive);
+  const on = live.filter((s) => s.rc.state === 'on').length;
+  return {
+    kind: 'session',
+    state: on ? 'on' : 'off',
+    url: AGENTS.claude.remoteApp!.url,
+    app: 'Claude',
+    detail: on
+      ? `${on} of ${live.length} session${live.length === 1 ? '' : 's'} reachable from the Claude app.`
+      : live.length
+        ? 'No session has Remote Control on. Start one with it on, or reconnect one.'
+        : 'Each session turns it on for itself. Start one with Remote Control on.',
+  };
+}
+
+/** Codex's config.toml: [projects.'<path>'] (or "<path>") tables with trust_level = "trusted". */
+export function codexTrusted(toml: string): string[] {
+  const out: string[] = [];
+  let current: string | undefined;
+  for (const raw of toml.split(/\r?\n/)) {
+    const line = raw.trim();
+    const table = /^\[projects\.(?:'([^']+)'|"((?:[^"\\]|\\.)+)")\]$/.exec(line);
+    if (table) {
+      current = table[1] ?? table[2].replace(/\\\\/g, '\\').replace(/\\"/g, '"');
+      continue;
+    }
+    if (line.startsWith('[')) current = undefined;
+    else if (current && /^trust_level\s*=\s*["']trusted["']/.test(line)) out.push(current);
+  }
+  return out;
+}
+
+/** Claude app's scratch folders and temp folders aren't places to start a session in. */
+function isScratch(p: string): boolean {
+  const n = normPath(p);
+  const tmp = normPath(os.tmpdir());
+  return n.startsWith(tmp + '\\') || n === tmp || /\\appdata\\(roaming\\claude\\scratch-workspaces|local\\temp)\\/.test(n);
+}
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** The folder's name as it is on disk (configs often store it lower-cased). */
+function realCase(p: string): string {
+  try {
+    return fs.realpathSync.native(p);
+  } catch {
+    return p;
+  }
+}
+
+function readText(file: string): string {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function clean(s: string): string {
+  return s
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 600);
+}

@@ -73,7 +73,7 @@ if ($ExePath) {
     $remove = $menu.Items.Add('Uninstall Agent Monitor...')
     $remove.add_Click({
         $answer = [System.Windows.Forms.MessageBox]::Show(
-            'Remove Agent Monitor from this PC? It stops, and no longer starts when you sign in. Your paired phone and settings are kept.',
+            'Remove Agent Monitor from this PC? It stops, and its shortcuts are removed. Your paired phone and settings are kept.',
             'Agent Monitor', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process -FilePath $ExePath -ArgumentList 'uninstall' }
     })

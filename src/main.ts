@@ -3,11 +3,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Actions } from './actions.ts';
+import { Agents, type RemoteChange } from './agents/registry.ts';
 import { AutoReconnect } from './auto.ts';
 import { KeepAwake } from './awake.ts';
 import { CLI_COMMANDS, runCliCommand } from './cli.ts';
 import { loadConfig, PACKAGED, ROOT, type Config } from './config.ts';
-import { install, isInstalledCopy, messageBox, openUrl, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
+import { install, isInstalledCopy, messageBox, openUrl, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
 import { detectClaudeAppId } from './launch.ts';
 import { createLogger, type Logger } from './log.ts';
 import { Monitor } from './monitor.ts';
@@ -122,7 +123,9 @@ async function runAgent(cfg: Config): Promise<void> {
   const pairing = new Pairing(store);
   const tailscale = new Tailscale(cfg.phonePort, log);
   const awake = new KeepAwake(helper, store, log);
-  const actions = new Actions(cfg, monitor, store, log);
+  const agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions });
+  monitor.agentRemoteOn = (id) => agents.get(id)?.remote.state === 'on';
+  const actions = new Actions(cfg, monitor, store, log, undefined, agents);
   const auto = new AutoReconnect(store, actions, notifier, log);
   const startedAt = Date.now();
 
@@ -133,6 +136,7 @@ async function runAgent(cfg: Config): Promise<void> {
     stopping = true;
     log.info(`stopping (${why})`);
     monitor.stop();
+    agents.stop();
     servers.close();
     await awake.release();
     helper.stop();
@@ -147,6 +151,7 @@ async function runAgent(cfg: Config): Promise<void> {
     store,
     monitor,
     actions,
+    agents,
     notifier,
     pairing,
     tailscale,
@@ -155,6 +160,7 @@ async function runAgent(cfg: Config): Promise<void> {
     startedAt,
     helperMode: () => helper.mode,
     shutdown: () => void shutdown('requested'),
+    startAtSignIn: isInstalledCopy() ? (on) => startAtSignIn(on) : undefined,
   });
   try {
     await servers.listen();
@@ -175,11 +181,19 @@ async function runAgent(cfg: Config): Promise<void> {
     setTimeout(() => notifier.onWake(sleptMs, monitor.sessions), 20000);
   });
   monitor.once('update', (sessions) => notifier.onStart(sessions));
+  agents.on('update', () => servers.broadcast());
+  agents.on('remote-changed', (c: RemoteChange) => {
+    log.info(`${c.name} remote control: ${c.from} -> ${c.to}${c.expected ? ' (from here)' : ''}`);
+    notifier.onAgentRemote(c);
+  });
 
   monitor.appId = await detectClaudeAppId();
   log.info('Claude app:', monitor.appId ?? 'not installed');
   monitor.start();
-  void tailscale.refresh(true).then((s) => log.info('tailscale:', s.installed ? (s.serving ? s.url : s.state) : 'not installed'));
+  void tailscale.refresh(true).then((s) => {
+    log.info('tailscale:', s.installed ? (s.serving ? s.url : s.state) : 'not installed');
+    agents.start(); // opencode's phone address needs Tailscale's state
+  });
   setInterval(() => void tailscale.refresh(), 60000).unref();
 
   if (cfg.tray && !args.includes('--no-tray')) tray = startTray(cfg, log);

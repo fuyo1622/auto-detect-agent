@@ -1,12 +1,15 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import path from 'node:path';
+import { AGENTS, launchCommand } from './agents/defs.ts';
+import type { Agents } from './agents/registry.ts';
 import type { Config } from './config.ts';
 import { describeLaunch, isAlive, killTree, launchInTerminal, launchPackagedApp } from './launch.ts';
 import type { Logger } from './log.ts';
 import type { Monitor } from './monitor.ts';
 import type { Store } from './store.ts';
-import type { ActionLogEntry, AppAction, AppId, ResumeSpec, SessionAction, SessionFacts } from './types.ts';
-import { sleep } from './util.ts';
+import { AGENT_IDS, type ActionLogEntry, type AgentAction, type AgentId, type AppAction, type AppId, type LaunchRequest, type ResumeSpec, type SessionAction, type SessionFacts } from './types.ts';
+import { baseName, normPath, sleep } from './util.ts';
 
 export interface ActionRequest {
   /** The user confirmed a warning (e.g. "it's still working"). */
@@ -14,6 +17,8 @@ export interface ActionRequest {
   dryRun?: boolean;
   /** Who asked: a device name, "PC", "auto-reconnect". */
   by: string;
+  /** Asked from this PC's dashboard (which may start agents in any folder), not from a phone. */
+  admin?: boolean;
 }
 
 export interface ActionResult {
@@ -23,7 +28,12 @@ export interface ActionResult {
   needsConfirm?: boolean;
   /** Steps the action takes (always filled for dry runs). */
   plan?: string[];
+  /** Where to continue (a new session's remote app, or opencode's one-time link). */
+  link?: { url: string; label: string };
 }
+
+/** Model names are passed to the agent as one argument; keep them to what model names look like (never a flag). */
+const MODEL_RE = /^[\w.:/@[\]][\w.:/@[\]-]{0,99}$/;
 
 type Step = { describe: string; run: () => Promise<void> };
 
@@ -43,14 +53,115 @@ export class Actions extends EventEmitter {
   private readonly store: Store;
   private readonly log: Logger;
   private readonly launch: Launcher;
+  private readonly agents: Agents | undefined;
 
-  constructor(cfg: Config, monitor: Monitor, store: Store, log: Logger, launch: Launcher = REAL_LAUNCHER) {
+  constructor(cfg: Config, monitor: Monitor, store: Store, log: Logger, launch: Launcher = REAL_LAUNCHER, agents?: Agents) {
     super();
     this.cfg = cfg;
     this.monitor = monitor;
     this.store = store;
     this.log = log;
     this.launch = launch;
+    this.agents = agents;
+  }
+
+  /** Starts a new session of any agent in a Windows Terminal tab, with its remote control on when asked. */
+  async start(input: LaunchRequest, req: ActionRequest): Promise<ActionResult> {
+    const agents = this.agents;
+    if (!agents) return { ok: false, message: 'Starting sessions is not available.' };
+    if (!AGENT_IDS.includes(input.agent)) return { ok: false, message: 'Unknown agent.' };
+    const def = AGENTS[input.agent];
+    const exe = agents.exe(input.agent);
+    if (!exe) return { ok: false, message: `${def.name} is not installed on this PC.` };
+    const status = agents.get(input.agent);
+
+    const cwd = typeof input.cwd === 'string' ? input.cwd.trim().replace(/^"|"$/g, '') : '';
+    if (!cwd || !path.isAbsolute(cwd)) return { ok: false, message: 'Choose a folder.' };
+    let isDir = false;
+    try {
+      isDir = fs.statSync(cwd).isDirectory();
+    } catch {
+      /* reported below */
+    }
+    if (!isDir) return { ok: false, message: `The folder ${cwd} does not exist on the PC.` };
+    // A phone can only pick folders an agent already knows (or that were started from here before).
+    const known = agents.folders().find((f) => normPath(f.path) === normPath(cwd));
+    if (!req.admin && !known) return { ok: false, message: 'From the phone, pick one of the listed folders. Other folders can be added from the PC.' };
+
+    const model = input.model?.trim() || undefined;
+    if (model && (!def.launchModels || !MODEL_RE.test(model))) return { ok: false, message: 'That model name is not valid.' };
+    if (model && !req.admin && status?.models.length && !status.models.some((m) => m.id === model)) {
+      return { ok: false, message: 'Pick a model from the list.' };
+    }
+
+    const folder = known?.path ?? cwd;
+    const name = baseName(folder) ?? folder;
+    const remote = status?.remote;
+    // Codex sessions are reachable only by joining its remote-control daemon, so only when that is on.
+    const wantsRemote = input.agent === 'codex' ? !!input.remote && remote?.state === 'on' : !!input.remote;
+    const spec: ResumeSpec = { cwd: folder, title: `${def.name} · ${name}`, command: launchCommand(exe, { agent: input.agent, model, remote: wantsRemote }) };
+    const steps: Step[] = [{ describe: `Open Windows Terminal. ${describeLaunch(spec)}`, run: () => this.launch.inTerminal(spec, this.log) }];
+
+    let hint = '';
+    let link: ActionResult['link'];
+    const app = def.remoteApp;
+    if (input.agent === 'claude' || input.agent === 'antigravity') {
+      if (input.remote && app) {
+        hint = ` It shows up in ${app.name} in a few seconds.`;
+        link = { url: app.url, label: `Open ${app.name}` };
+      }
+    } else if (input.agent === 'codex') {
+      if (wantsRemote && app) {
+        hint = ' Continue it in the ChatGPT app (Codex).';
+        link = { url: app.url, label: 'Open ChatGPT' };
+      } else if (input.remote) {
+        hint = ' Codex remote control is off, so it runs on the PC only.';
+      }
+    } else if (input.agent === 'opencode' && remote?.state === 'on') {
+      hint = ' Open it on the phone from the Agents tab.';
+    }
+    const result = await this.execute(`launch:${input.agent}:${normPath(folder)}`, `start · ${def.name} · ${name}`, steps, `Started ${def.name} in ${name}.${hint}`, req);
+    if (result.ok && !(req.dryRun || this.cfg.dryRun)) agents.rememberFolder(folder);
+    return link && result.ok ? { ...result, link } : result;
+  }
+
+  /** Agent-level actions: always-on remote control, opencode's phone link, checking again. */
+  async agent(id: AgentId, action: AgentAction, req: ActionRequest): Promise<ActionResult> {
+    const agents = this.agents;
+    if (!agents || !AGENT_IDS.includes(id)) return { ok: false, message: 'Unknown agent.' };
+    const def = AGENTS[id];
+    const status = agents.get(id);
+    if (!status?.installed) return { ok: false, message: `${def.name} is not installed on this PC.` };
+    if (!status.actions.includes(action)) return { ok: false, message: `"${action}" is not available for ${def.name} right now.` };
+
+    if (action === 'refresh') {
+      await agents.refresh(true);
+      return { ok: true, message: `Checked ${def.name} again.` };
+    }
+    if (action === 'phone-link') {
+      if (req.dryRun || this.cfg.dryRun) return { ok: true, message: 'Dry run, nothing was changed.', plan: [`Run ${def.image} pair --url <phone address>`] };
+      try {
+        const url = await agents.phoneLink(id);
+        return { ok: true, message: 'Link ready. It works once, for 5 minutes.', link: { url, label: `Open ${def.name}` } };
+      } catch (e) {
+        return { ok: false, message: (e as Error).message };
+      }
+    }
+    const on = action === 'remote-on';
+    if (!on && status.remote.state === 'on' && !req.force) {
+      return confirm(`Turn off ${def.name} remote control? ${status.remote.app ? `You won't reach ${def.name} from ${status.remote.app} until it is on again.` : ''}`.trim());
+    }
+    const what =
+      id === 'opencode'
+        ? on
+          ? `Publish opencode on the tailnet at port ${this.cfg.opencodePhonePort} (tailscale serve)`
+          : `Remove opencode's tailnet address (port ${this.cfg.opencodePhonePort})`
+        : `Run ${def.image.replace('.exe', '')} remote-control ${on ? 'start' : 'stop'}`;
+    const steps: Step[] = [{ describe: what, run: async () => void (await agents.setRemote(id, on)) }];
+    const done = on ? `${def.name} remote control is on.` : `${def.name} remote control is off.`;
+    const result = await this.execute(`agent:${id}`, `${action} · ${def.name}`, steps, done, req);
+    if (result.ok && on && def.remoteApp) return { ...result, link: { url: def.remoteApp.url, label: `Open ${def.remoteApp.name}` } };
+    return result;
   }
 
   async session(key: string, action: SessionAction, req: ActionRequest): Promise<ActionResult> {

@@ -1,13 +1,15 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { AGENTS } from './agents/defs.ts';
 import type { Config } from './config.ts';
 import { deriveHealth, healthRank } from './health.ts';
 import type { Logger } from './log.ts';
 import type { ProcHelper, ProcInfo, Snapshot } from './proc/helper.ts';
 import { ClaudeSource } from './sources/claude.ts';
+import { OTHER_AGENTS, OtherAgentsSource } from './sources/others.ts';
 import type { Store } from './store.ts';
-import type { AppStatus, Health, SessionAction, SessionFacts, SessionView } from './types.ts';
+import type { AgentId, AppStatus, Health, SessionAction, SessionFacts, SessionView } from './types.ts';
 import { baseName } from './util.ts';
 
 export interface Transition {
@@ -33,6 +35,7 @@ export class Monitor extends EventEmitter {
   appId: string | undefined;
   private tracked = new Map<string, Tracked>();
   private claude: ClaudeSource;
+  private readonly others: OtherAgentsSource;
   private timer: NodeJS.Timeout | undefined;
   private running = false;
   private again = false;
@@ -53,6 +56,12 @@ export class Monitor extends EventEmitter {
     this.helper = helper;
     this.log = log;
     this.claude = new ClaudeSource(cfg, store.data.superseded, () => store.save());
+    this.others = new OtherAgentsSource(OTHER_AGENTS.filter((id) => cfg.agents[id]?.enabled !== false));
+  }
+
+  /** Tells the scan whether an agent's always-on remote control is on (sessions under it are reachable). */
+  set agentRemoteOn(fn: (id: AgentId) => boolean) {
+    this.others.remoteOn = fn;
   }
 
   start(): void {
@@ -125,9 +134,9 @@ export class Monitor extends EventEmitter {
     }
     this.lastTickAt = now;
 
-    const snap = await this.helper.snapshot();
+    const snap = await this.helper.snapshot(['claude.exe', ...this.others.images()]);
     this.app = findClaudeApp(snap);
-    const facts = this.claude.collect(snap, now, this.app?.pid);
+    const facts = [...this.claude.collect(snap, now, this.app?.pid), ...this.others.collect(snap)];
     for (const f of facts) if (f.host === 'desktop') f.appRunning = !!this.app;
     this.apps = [
       {
@@ -165,8 +174,10 @@ export class Monitor extends EventEmitter {
         f.stoppedByUser = true;
       }
       const h = deriveHealth(f, now);
+      const agent = f.agent ?? 'claude';
       const view: SessionView = {
         key: f.key,
+        agent,
         host: f.host,
         title: f.title,
         folder: baseName(f.cwd),
@@ -182,7 +193,7 @@ export class Monitor extends EventEmitter {
         notify: h.notify,
         startedAt: f.startedAt,
         lastActivityAt: f.lastActivityAt,
-        rc: { expected: f.rcExpected, state: f.rcState, url: f.rcUrl },
+        rc: { expected: f.rcExpected, state: f.rcState, url: f.rcUrl, app: AGENTS[agent].remoteApp?.name },
         actions: actionsFor(f, this.appId),
       };
       next.set(f.key, { view, facts: f });

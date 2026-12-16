@@ -1,7 +1,8 @@
 // Installing AgentMonitor.exe for the current user: no admin rights, no installer program.
 // Program:  %LOCALAPPDATA%\Programs\AgentMonitor\AgentMonitor.exe
 // Data:     %LOCALAPPDATA%\AgentMonitor (settings, paired phones, log; the files the exe carries go in app\)
-// Also: Start menu and sign-in shortcuts, and an entry in Settings > Apps for uninstalling.
+// Also: a Start menu shortcut, an entry in Settings > Apps for uninstalling, and a sign-in shortcut when that is turned
+// on in Settings.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -130,19 +131,47 @@ export function startInstalled(): void {
   spawn(INSTALLED_EXE, ['--background'], { detached: true, stdio: 'ignore', windowsHide: true, cwd: INSTALL_DIR }).unref();
 }
 
-const SHORTCUTS_AND_ENTRY = `
+// AM_PROGRAMS, AM_STARTUP and AM_APPROVED stand in for the real folders and registry key in tests.
+const SHORTCUT = `
 $ErrorActionPreference = 'Stop'
-$ws = New-Object -ComObject WScript.Shell
-foreach ($place in 'Startup', 'Programs') {
-  $s = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath($place)) 'Agent Monitor.lnk'))
+$programs = $(if ($env:AM_PROGRAMS) { $env:AM_PROGRAMS } else { [Environment]::GetFolderPath('Programs') })
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'Agent Monitor.lnk'))
+$s.TargetPath = $env:AM_EXE
+$s.Arguments = ''
+$s.WorkingDirectory = $env:AM_DIR
+$s.WindowStyle = 1
+$s.IconLocation = "$env:AM_EXE,0"
+$s.Description = 'Agent Monitor: keeps Claude Code Remote Control reachable from your phone'
+$s.Save()
+`;
+
+// Starting at sign-in (off unless turned on in Settings) is a shortcut in the Startup folder. Windows can switch it off
+// too (Settings > Apps > Startup): it then keeps a value under StartupApproved whose first byte is odd. AM_SET is on,
+// off, or empty to only check. Prints whether Agent Monitor starts at sign-in.
+const START_AT_SIGN_IN = `
+$ErrorActionPreference = 'Stop'
+$startup = $(if ($env:AM_STARTUP) { $env:AM_STARTUP } else { [Environment]::GetFolderPath('Startup') })
+$approved = $(if ($env:AM_APPROVED) { $env:AM_APPROVED } else { 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder' })
+$lnk = Join-Path $startup 'Agent Monitor.lnk'
+if ($env:AM_SET -eq 'on') {
+  $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
   $s.TargetPath = $env:AM_EXE
-  $s.Arguments = $(if ($place -eq 'Startup') { '--background' } else { '' })
+  $s.Arguments = '--background'
   $s.WorkingDirectory = $env:AM_DIR
-  $s.WindowStyle = $(if ($place -eq 'Startup') { 7 } else { 1 })
+  $s.WindowStyle = 7
   $s.IconLocation = "$env:AM_EXE,0"
   $s.Description = 'Agent Monitor: keeps Claude Code Remote Control reachable from your phone'
   $s.Save()
+} elseif ($env:AM_SET -eq 'off' -and (Test-Path -LiteralPath $lnk)) {
+  Remove-Item -LiteralPath $lnk -Force
 }
+if ($env:AM_SET) { Remove-ItemProperty -Path $approved -Name 'Agent Monitor.lnk' -ErrorAction SilentlyContinue }
+$flag = (Get-ItemProperty -Path $approved -Name 'Agent Monitor.lnk' -ErrorAction SilentlyContinue).'Agent Monitor.lnk'
+(Test-Path -LiteralPath $lnk) -and -not ($flag -and ($flag[0] -band 1))
+`;
+
+const UNINSTALL_ENTRY = `
+$ErrorActionPreference = 'Stop'
 $k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentMonitor'
 New-Item -Path $k -Force | Out-Null
 Set-ItemProperty -Path $k -Name DisplayName -Value 'Agent Monitor'
@@ -162,10 +191,26 @@ foreach ($place in 'Startup', 'Programs') {
   $f = Join-Path ([Environment]::GetFolderPath($place)) 'Agent Monitor.lnk'
   if (Test-Path $f) { Remove-Item $f -Force }
 }
+Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder' -Name 'Agent Monitor.lnk' -ErrorAction SilentlyContinue
 Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentMonitor' -Recurse -Force -ErrorAction SilentlyContinue
 `;
 
-/** Copies this exe into place, adds the shortcuts and the Settings > Apps entry, and starts it. */
+/** Adds the Start menu shortcut. */
+export function writeShortcut(env: Record<string, string>): Promise<string> {
+  return powershell(SHORTCUT, env);
+}
+
+/** Whether the installed copy starts when you sign in, after turning that on or off when `on` is given. */
+export async function startAtSignIn(on?: boolean, env: Record<string, string> = {}): Promise<boolean> {
+  const set = on === undefined ? '' : on ? 'on' : 'off';
+  const out = await powershell(START_AT_SIGN_IN, { AM_EXE: INSTALLED_EXE, AM_DIR: INSTALL_DIR, AM_SET: set, ...env });
+  return out.trim() === 'True';
+}
+
+/**
+ * Copies this exe into place, adds the Start menu shortcut and the Settings > Apps entry, and starts it. Starting at
+ * sign-in stays as it was: off for a new install.
+ */
 export async function install(cfg: Config, say: (s: string) => void, openPage = true): Promise<void> {
   if (!PACKAGED) throw new Error('Only AgentMonitor.exe can be installed. Build it with: npm run build');
   if (await stopRunning(cfg.adminPort)) say('Stopped the running Agent Monitor.');
@@ -181,7 +226,8 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
       }
     }
   }
-  await powershell(SHORTCUTS_AND_ENTRY, {
+  await writeShortcut({ AM_EXE: INSTALLED_EXE, AM_DIR: INSTALL_DIR });
+  await powershell(UNINSTALL_ENTRY, {
     AM_EXE: INSTALLED_EXE,
     AM_DIR: INSTALL_DIR,
     AM_VERSION: VERSION,

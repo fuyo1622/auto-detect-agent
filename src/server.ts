@@ -5,6 +5,7 @@ import path from 'node:path';
 import QRCode from 'qrcode';
 import type { PushSubscription } from 'web-push';
 import type { Actions, ActionResult } from './actions.ts';
+import type { Agents } from './agents/registry.ts';
 import type { KeepAwake } from './awake.ts';
 import type { Config } from './config.ts';
 import type { Logger } from './log.ts';
@@ -13,7 +14,17 @@ import type { Notifier } from './notify.ts';
 import type { Pairing } from './pairing.ts';
 import type { Device, Store } from './store.ts';
 import type { Tailscale } from './tailscale.ts';
-import { PROBLEM_HEALTHS, type AppAction, type AppId, type KeepAwake as KeepAwakeMode, type PublicState, type SessionAction } from './types.ts';
+import {
+  AGENT_IDS,
+  PROBLEM_HEALTHS,
+  type AgentAction,
+  type AgentId,
+  type AppAction,
+  type AppId,
+  type KeepAwake as KeepAwakeMode,
+  type PublicState,
+  type SessionAction,
+} from './types.ts';
 
 export interface ServerDeps {
   cfg: Config;
@@ -21,6 +32,7 @@ export interface ServerDeps {
   store: Store;
   monitor: Monitor;
   actions: Actions;
+  agents: Agents;
   notifier: Notifier;
   pairing: Pairing;
   tailscale: Tailscale;
@@ -29,6 +41,8 @@ export interface ServerDeps {
   startedAt: number;
   helperMode: () => 'ok' | 'fallback' | 'down';
   shutdown: () => void;
+  /** Checks, or turns on or off, starting at sign-in. Missing when this is not the installed copy. */
+  startAtSignIn?: (on?: boolean) => Promise<boolean>;
 }
 
 interface Ctx {
@@ -61,6 +75,7 @@ class HttpError extends Error {
 const SESSION_ACTIONS = new Set<SessionAction>(['reconnect', 'resume', 'restart-app', 'start-app', 'dismiss']);
 const APP_IDS = new Set<AppId>(['claude-desktop']);
 const APP_ACTIONS = new Set<AppAction>(['restart', 'start']);
+const AGENT_ACTIONS = new Set<AgentAction>(['remote-on', 'remote-off', 'phone-link', 'refresh']);
 const KEEP_AWAKE = new Set<KeepAwakeMode>(['off', 'while-working', 'always']);
 
 const TYPES: Record<string, string> = {
@@ -140,6 +155,7 @@ export class Servers {
         settings: store.data.settings,
       },
       apps: monitor.apps,
+      agents: this.d.agents.withSessions(monitor.sessions),
       sessions: monitor.sessions,
       activity: actions.history.slice(0, 15),
     };
@@ -244,6 +260,31 @@ export class Servers {
         this.broadcast();
         return result;
       }),
+      r('GET', /^\/api\/folders$/, 'any', () => d.agents.folders()),
+      r('POST', /^\/api\/launch$/, 'any', async (c) => {
+        const b = c.body ?? {};
+        if (!AGENT_IDS.includes(b.agent)) throw new HttpError(400, 'Unknown agent');
+        if (typeof b.cwd !== 'string' || b.cwd.length > 400) throw new HttpError(400, 'Choose a folder');
+        if (b.model !== undefined && b.model !== null && typeof b.model !== 'string') throw new HttpError(400, 'Bad model');
+        const result = await d.actions.start(
+          { agent: b.agent as AgentId, cwd: b.cwd, model: b.model ?? undefined, remote: b.remote !== false },
+          { by: c.who, admin: c.admin, dryRun: !!b.dryRun },
+        );
+        this.broadcast();
+        return result;
+      }),
+      r('POST', /^\/api\/agents\/refresh$/, 'any', async () => {
+        await d.agents.refresh(true);
+        this.broadcast();
+        return { ok: true };
+      }),
+      r('POST', /^\/api\/agents\/([a-z]+)\/([a-z-]+)$/, 'any', async (c) => {
+        const [id, action] = c.params;
+        if (!AGENT_IDS.includes(id as AgentId) || !AGENT_ACTIONS.has(action as AgentAction)) throw new HttpError(400, 'Unknown agent or action');
+        const result = await d.actions.agent(id as AgentId, action as AgentAction, { force: !!c.body?.force, dryRun: !!c.body?.dryRun, by: c.who, admin: c.admin });
+        this.broadcast();
+        return result;
+      }),
       r('PATCH', /^\/api\/settings$/, 'any', async (c) => {
         const s = d.store.data.settings;
         const b = c.body ?? {};
@@ -295,6 +336,16 @@ export class Servers {
       r('DELETE', /^\/api\/admin\/devices\/([^/]+)$/, 'admin', (c) => {
         if (!d.pairing.revoke(c.params[0])) throw new HttpError(404, 'No such device');
         return { ok: true };
+      }),
+      r('GET', /^\/api\/admin\/start-at-sign-in$/, 'admin', async () => ({
+        available: !!d.startAtSignIn,
+        on: d.startAtSignIn ? await d.startAtSignIn() : false,
+      })),
+      r('POST', /^\/api\/admin\/start-at-sign-in$/, 'admin', async (c) => {
+        if (!d.startAtSignIn) throw new HttpError(400, 'Only the installed Agent Monitor can start when you sign in.');
+        const on = await d.startAtSignIn(!!c.body?.on);
+        d.log.info(`[${c.who}] start at sign-in:`, on ? 'on' : 'off');
+        return { available: true, on };
       }),
       r('POST', /^\/api\/admin\/tailscale\/serve$/, 'admin', async () => {
         const result = await d.tailscale.enableServe();

@@ -29,7 +29,18 @@ function call(cfg: Config, method: string, path: string): Promise<any> {
   });
 }
 
-const ICON: Record<string, string> = { dead: '✖', 'rc-lost': '⚠', working: '●', waiting: '○', ended: '·' };
+const ICON: Record<string, string> = { dead: '✖', 'rc-lost': '⚠', working: '●', waiting: '○', running: '●', ended: '·' };
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
+
+function agentLine(a: any): string[] {
+  if (!a.installed) return [`  ○ ${a.name.padEnd(12)} not installed`];
+  const quota = (a.quota ?? []).map((q: any) => `${q.label} ${q.usedPercent}% used`).join(', ');
+  const remote = a.remote.state === 'on' ? 'remote control on' : a.remote.state === 'off' ? 'remote control off' : `remote control ${a.remote.state}`;
+  const lines = [`  ● ${a.name.padEnd(12)} ${a.version ?? ''} · ${a.signedIn === false ? 'not signed in' : (a.plan ?? 'signed in')} · ${remote}`];
+  if (quota) lines.push(`    ${''.padEnd(12)} ${quota}`);
+  if (a.problem) lines.push(`    ${''.padEnd(12)} ! ${a.problem}`);
+  return lines;
+}
 
 /** Runs one command against the running agent; returns the process exit code. */
 export async function runCliCommand(cfg: Config, cmd: string): Promise<number> {
@@ -39,10 +50,17 @@ export async function runCliCommand(cfg: Config, cmd: string): Promise<number> {
       console.log(`${s.agent.host} · Agent Monitor ${s.agent.version} · phone URL: ${s.agent.publicUrl ?? '(Tailscale not set up yet)'}`);
       for (const a of s.apps) console.log(`  ${a.running ? '●' : '○'} ${a.name}`);
       console.log('');
+      console.log('Agents');
+      for (const a of s.agents ?? []) for (const line of agentLine(a)) console.log(line);
+      console.log('');
       for (const v of s.sessions) {
         const where = v.host === 'cli' ? 'Terminal' : 'Claude app';
-        const rc = v.rc.state === 'on' ? 'Remote Control on' : v.rc.expected ? 'Remote Control lost' : 'no Remote Control';
-        console.log(`${ICON[v.health] ?? '?'} ${v.health.padEnd(8)} ${where.padEnd(11)} ${v.title}`);
+        const agent = AGENT_NAMES[v.agent] ?? 'Claude';
+        const rc =
+          v.agent !== 'claude' && v.agent !== undefined
+            ? v.rc.expected ? 'remote control on' : 'no remote control'
+            : v.rc.state === 'on' ? 'Remote Control on' : v.rc.expected ? 'Remote Control lost' : 'no Remote Control';
+        console.log(`${ICON[v.health] ?? '?'} ${v.health.padEnd(8)} ${agent.padEnd(11)} ${where.padEnd(11)} ${v.title}`);
         console.log(`  ${''.padEnd(19)} ${v.detail} · ${rc}${v.pid ? `  (pid ${v.pid})` : ''}`);
       }
       if (!s.sessions.length) console.log('No sessions right now.');

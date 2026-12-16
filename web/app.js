@@ -42,6 +42,9 @@ const S = {
   pairHere: false,
   pc: null,
   devices: null,
+  signIn: null, // PC only: { available, on } for "Start when you sign in"
+  folders: null, // folders a new session can start in (loaded when the New session sheet opens)
+  launch: null, // the New session sheet's choices: { agent, cwd, custom, model, remote }
   busy: new Set(),
   sig: '',
 };
@@ -54,6 +57,9 @@ const ICON = {
   sliders:
     '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>',
   pc: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+  agents:
+    '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>',
+  plus: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
   ext: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>',
   more: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
   share:
@@ -67,8 +73,12 @@ const HEALTH = {
   'rc-lost': 'Remote Control lost',
   working: 'Working',
   waiting: 'Waiting for you',
+  running: 'Running',
   ended: 'Closed',
 };
+const AGENT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
+const LOGO = { claude: 'C', codex: 'X', antigravity: 'A', opencode: 'O' };
+const REMOTE_STATE = { on: 'On', off: 'Off', starting: 'Connecting…', error: 'Error', unknown: 'Unknown' };
 const PROBLEMS = new Set(['dead', 'rc-lost']);
 const BANNER_TEXT = { 'rc-lost': 'lost Remote Control', dead: 'stopped unexpectedly' };
 
@@ -96,7 +106,16 @@ function clock(t) {
 }
 
 function whereLabel(v) {
-  return v.host === 'cli' ? 'Terminal' : 'Claude app';
+  if (v.host !== 'cli') return 'Claude app';
+  return `${AGENT[v.agent] || AGENT.claude} · Terminal`;
+}
+
+function isClaude(v) {
+  return !v.agent || v.agent === 'claude';
+}
+
+function logo(id) {
+  return `<span class="logo a-${esc(id)}" aria-hidden="true">${LOGO[id] || '?'}</span>`;
 }
 
 async function api(path, { method = 'GET', body } = {}) {
@@ -303,7 +322,7 @@ function setState(st) {
   S.conn = 'live';
   S.lastOk = Date.now();
   retryDelay = 1000;
-  const sig = JSON.stringify([st.sessions, st.apps, st.activity, st.agent.settings, st.agent.awake, st.agent.publicUrl, st.agent.helper]);
+  const sig = JSON.stringify([st.sessions, st.apps, st.agents, st.activity, st.agent.settings, st.agent.awake, st.agent.publicUrl, st.agent.helper]);
   storeSet(STATE_KEY, JSON.stringify(st));
   if (!wasLive) renderHeader();
   if (sig === S.sig) return;
@@ -342,8 +361,14 @@ function liveRender() {
   deferred = false;
   renderHeader();
   renderTabs();
-  if (S.tab === 'sessions') renderMain();
-  if (S.sheet && S.sheet.type !== 'confirm') renderSheet();
+  if (S.tab === 'sessions' || S.tab === 'agents') renderMain();
+  if (S.sheet && !['confirm', 'launch', 'result'].includes(S.sheet.type)) renderSheet();
+  // Opened while the agents were still being checked: fill it in now that they are.
+  if (S.sheet?.type === 'launch' && !S.launch?.agent && (S.state?.agents || []).some((a) => a.installed)) {
+    const first = S.state.agents.find((a) => a.installed);
+    S.launch = { ...S.launch, agent: first.id, cwd: S.launch?.cwd || defaultFolder(first.id) };
+    renderSheet();
+  }
 }
 
 // Reconnect when a connection silently died (phone slept, network switched).
@@ -361,7 +386,7 @@ addEventListener('online', () => paired() && connect());
 setInterval(() => {
   if (!paired() || holding()) return;
   renderHeader();
-  if (S.tab === 'sessions' && !S.sheet) renderMain();
+  if ((S.tab === 'sessions' || S.tab === 'agents') && !S.sheet) renderMain();
 }, 30000);
 
 // ---------------------------------------------------------------- rendering
@@ -392,7 +417,7 @@ function renderHeader() {
   const host = S.state?.agent.host || S.who?.host || 'your PC';
   const text =
     S.conn === 'live' ? 'Live' : S.conn === 'connecting' ? 'Connecting…' : `Offline${S.lastOk ? ` · updated ${ago(S.lastOk, Date.now())}` : ''}`;
-  const title = S.tab === 'settings' ? 'Settings' : S.tab === 'pc' ? 'Phone setup' : 'Agents';
+  const title = { settings: 'Settings', pc: 'Phone setup', agents: 'Agents' }[S.tab] || 'Sessions';
   el.innerHTML = `
     <div class="hdr-row">
       <div style="min-width:0">
@@ -410,11 +435,13 @@ function renderTabs() {
     return;
   }
   const problems = S.state ? S.state.sessions.filter((s) => PROBLEMS.has(s.health)).length : 0;
+  const agentProblems = S.state?.agents ? S.state.agents.filter((a) => a.installed && (a.problem || a.remote.state === 'error')).length : 0;
   const tab = (id, icon, label, badge) =>
     `<button class="tab ${S.tab === id ? 'on' : ''}" data-act="tab" data-tab="${id}" aria-current="${S.tab === id}">
       ${icon}<span>${label}</span>${badge ? `<span class="badge">${badge}</span>` : ''}</button>`;
   el.innerHTML = `<div class="tabs-inner">
     ${tab('sessions', ICON.pulse, 'Sessions', problems)}
+    ${tab('agents', ICON.agents, 'Agents', agentProblems)}
     ${S.who?.admin ? tab('pc', ICON.pc, 'Phone setup') : ''}
     ${tab('settings', ICON.sliders, 'Settings')}
   </div>`;
@@ -428,6 +455,7 @@ function renderMain() {
   }
   if (S.tab === 'settings') el.innerHTML = settingsHtml();
   else if (S.tab === 'pc') el.innerHTML = pcHtml();
+  else if (S.tab === 'agents') el.innerHTML = agentsHtml();
   else el.innerHTML = sessionsHtml();
 }
 
@@ -463,9 +491,11 @@ function sessionsHtml() {
 
   const list = shown.length
     ? `<div class="list">${shown.map(cardHtml).join('')}</div>`
-    : `<div class="empty"><b>No sessions</b>${S.filter === 'all' ? 'Start Claude Code on the PC and it shows up here.' : 'Nothing matches this filter.'}</div>`;
+    : `<div class="empty"><b>No sessions</b>${S.filter === 'all' ? 'Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.' : 'Nothing matches this filter.'}</div>`;
+  const canStart = (st.agents || []).some((a) => a.installed || a.pending);
+  const newBtn = canStart ? `<button class="btn primary block new-btn" data-act="new">${ICON.plus} New session</button>` : '';
 
-  return `${offlineBanner()}${banner}
+  return `${offlineBanner()}${banner}${newBtn}
     ${counts.attention ? `<div class="chips">${chip('all', 'All')}${chip('attention', 'Needs attention')}</div>` : ''}
     ${list}
     ${appsHtml(st.apps, st.agent.host)}
@@ -481,6 +511,8 @@ function offlineBanner() {
 /** Remote Control badge for running sessions (a lost connection already shows as the status). */
 function rcChip(v) {
   if (!v.alive || v.health === 'rc-lost') return '';
+  // Other agents: only how the session was started is known.
+  if (!isClaude(v)) return v.rc.expected ? '<span class="rc-chip rc-on">Remote on</span>' : '';
   if (v.rc.state === 'on') return '<span class="rc-chip rc-on">Remote on</span>';
   return v.rc.expected ? '' : '<span class="rc-chip">No Remote Control</span>';
 }
@@ -497,7 +529,7 @@ function cardHtml(v) {
       `<button class="btn primary grow ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${primary}">${busy ? 'Working…' : esc(actionInfo(v, primary).label)}</button>`,
     );
   }
-  if (link) btns.push(`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in Claude ${ICON.ext}</a>`);
+  if (link) btns.push(`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
   btns.push(
     btns.length
       ? `<button class="btn more" data-act="open" data-key="${esc(v.key)}" aria-label="More actions">${ICON.more}</button>`
@@ -578,6 +610,15 @@ function renderSheet() {
 }
 
 function sheetBody(sheet) {
+  if (sheet.type === 'launch') return launchHtml();
+  if (sheet.type === 'result') {
+    return `<div class="confirm">
+      <h2>${esc(sheet.title)}</h2><p>${esc(sheet.text)}</p>
+      <div class="btns">
+        ${sheet.link ? `<a class="btn block primary" href="${esc(sheet.link.url)}" target="_blank" rel="noopener" data-act="close-later">${esc(sheet.link.label)} ${ICON.ext}</a>` : ''}
+        <button class="btn block" data-act="close">Done</button>
+      </div></div>`;
+  }
   if (sheet.type === 'confirm') {
     return `<div class="confirm">
       <h2>${esc(sheet.title)}</h2><p>${esc(sheet.text)}</p>
@@ -606,8 +647,11 @@ function sheetBody(sheet) {
       <p class="empty">This session is no longer listed.</p>`;
   }
   const busy = S.busy.has(v.key);
-  const rcText =
-    v.rc.state === 'on'
+  const rcText = !isClaude(v)
+    ? v.rc.expected
+      ? `On: continue it in ${v.rc.app || 'the agent’s app'}`
+      : 'Off'
+    : v.rc.state === 'on'
       ? 'Connected'
       : v.rc.state === 'off'
         ? v.rc.expected ? 'Not connected' : 'Off'
@@ -625,7 +669,7 @@ function sheetBody(sheet) {
   const items = [];
   const link = v.alive && v.rc?.url && v.rc.state !== 'off' ? v.rc.url : '';
   if (link) {
-    items.push(`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in Claude ${ICON.ext}</b><span>Continue this session on your phone through Remote Control.</span></a>`);
+    items.push(`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>`);
   }
   for (const act of v.actions) {
     const info = actionInfo(v, act);
@@ -640,6 +684,204 @@ function sheetBody(sheet) {
     <div class="h-${v.health}"><div class="detail">${esc(v.detail)}</div></div>
     <div class="action-list">${items.join('')}</div>
     <dl class="facts">${factsHtml}</dl>`;
+}
+
+// ---------------------------------------------------------------- agents
+
+function agentsHtml() {
+  const st = S.state;
+  if (!st) return `<div class="boot">${S.conn === 'offline' ? 'Can’t reach your PC yet.' : 'Connecting to your PC…'}</div>${offlineBanner()}`;
+  const agents = st.agents || [];
+  const installed = agents.filter((a) => a.installed);
+  const pending = agents.filter((a) => a.pending);
+  const missing = agents.filter((a) => !a.installed && !a.pending);
+  const checking = pending.length
+    ? `<div class="apps">${pending.map((a) => `<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>Checking…</small></div></div>`).join('')}</div>`
+    : '';
+  return `${offlineBanner()}
+    ${installed.length ? `<div class="list">${installed.map(agentCardHtml).join('')}</div>` : pending.length ? '' : '<div class="empty"><b>No agent found</b>Install one of the agents below on the PC.</div>'}
+    ${checking}
+    ${missing.length ? `<div class="label">Not installed</div><div class="apps">${missing.map(missingRowHtml).join('')}</div>` : ''}
+    <p class="help" style="margin-top:18px">Each agent runs through its own program and your own subscription. Agent Monitor starts them and reads their status, but never reads or reuses their logins.</p>`;
+}
+
+function missingRowHtml(a) {
+  return `<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>${esc(a.vendor)}</small></div>
+    <a class="btn small" href="${esc(a.installUrl)}" target="_blank" rel="noopener">How to install ${ICON.ext}</a></div>`;
+}
+
+function quotaHtml(q) {
+  const level = q.usedPercent >= 90 ? 'hi' : q.usedPercent >= 70 ? 'mid' : '';
+  return `<div class="quota">
+    <div class="q-top"><span>${esc(q.label)}</span><span>${q.usedPercent}% used</span></div>
+    <div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${q.usedPercent}" aria-label="${esc(q.label)}"><span class="${level}" style="width:${Math.max(2, q.usedPercent)}%"></span></div>
+    ${q.resetsAt ? `<small>Resets ${esc(clock(q.resetsAt))}</small>` : ''}</div>`;
+}
+
+function agentCardHtml(a) {
+  const plan = a.signedIn === false ? '<span class="pill bad">Not signed in</span>' : a.plan ? `<span class="pill">${esc(a.plan)}</span>` : '';
+  const r = a.remote;
+  const remoteLabel = r.kind === 'phone-link' ? 'Phone access' : r.kind === 'session' ? 'Remote Control' : 'Always-on remote control';
+  const busy = (act) => S.busy.has(`agent:${a.id}:${act}`);
+  const btns = [`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
+  if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? 'Working…' : 'Turn on'}</button>`);
+  if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? 'Working…' : 'Turn off'}</button>`);
+  if (a.actions.includes('phone-link')) btns.push(`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
+  if (r.url && r.state === 'on') btns.push(`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
+  const quota = a.quota.length ? `<div class="quotas">${a.quota.map(quotaHtml).join('')}</div>` : a.quotaNote ? `<small class="note">Usage: ${esc(a.quotaNote)}</small>` : '';
+  return `<article class="agent-card" id="agent-${a.id}">
+    <div class="agent-head">${logo(a.id)}<div class="grow"><b>${esc(a.name)}</b><small>${esc(a.vendor)}${a.version ? ` · ${esc(a.version)}` : ''}</small></div>${plan}</div>
+    ${a.problem ? `<div class="detail warn-detail">${esc(a.problem)}</div>` : ''}
+    <div class="remote-row"><span class="grow">${remoteLabel}</span><span class="state s-${esc(r.state)}">${esc(REMOTE_STATE[r.state] || r.state)}</span></div>
+    ${r.detail ? `<small class="note">${esc(r.detail)}</small>` : ''}
+    ${quota}
+    <div class="card-actions">${btns.join('')}</div>
+  </article>`;
+}
+
+async function agentAction(id, action, { confirmed = false, force = false } = {}) {
+  const a = S.state?.agents?.find((x) => x.id === id);
+  if (!a) return;
+  if ((action === 'remote-on' || action === 'remote-off') && !confirmed) {
+    const on = action === 'remote-on';
+    const where = a.remote.kind === 'phone-link' ? 'your phone, through your tailnet' : a.remote.app ? `the ${a.remote.app} app or site signed in to your account` : 'your phone';
+    return openSheet({
+      type: 'confirm',
+      title: on ? `Turn on ${a.name} remote control?` : `Turn off ${a.name} remote control?`,
+      text: on ? `${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : `You won’t reach ${a.name} from ${where} until it is on again.`,
+      yes: on ? 'Turn on' : 'Turn off',
+      danger: !on,
+      run: { kind: 'agent', id, action },
+    });
+  }
+  closeSheet();
+  const key = `agent:${id}:${action}`;
+  S.busy.add(key);
+  renderMain();
+  try {
+    const r = await api(`/api/agents/${id}/${action}`, { method: 'POST', body: { force: force || confirmed } });
+    if (r.needsConfirm) {
+      return openSheet({ type: 'confirm', title: 'Are you sure?', text: r.message, yes: 'Continue', danger: true, run: { kind: 'agent', id, action, force: true } });
+    }
+    if (r.link) openSheet({ type: 'result', title: r.ok ? a.name : 'Not done', text: r.message, link: r.link });
+    else toast(r.message, r.ok ? 'ok' : 'error');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    S.busy.delete(key);
+    renderMain();
+  }
+}
+
+// ---------------------------------------------------------------- new session
+
+async function openLaunch(agentId) {
+  const agents = (S.state?.agents || []).filter((a) => a.installed);
+  const pick = agents.find((a) => a.id === agentId) || agents.find((a) => a.id === S.launch?.agent) || agents[0];
+  S.launch = { agent: pick?.id, cwd: S.launch?.cwd || '', custom: '', model: '', remote: true };
+  openSheet({ type: 'launch' });
+  try {
+    S.folders = await api('/api/folders');
+  } catch (e) {
+    S.folders = S.folders || [];
+    toast(e.message, 'error');
+  }
+  if (!S.launch.cwd || !S.folders.some((f) => f.path === S.launch.cwd)) S.launch.cwd = defaultFolder(S.launch.agent);
+  if (S.sheet?.type === 'launch') renderSheet();
+}
+
+/** The most recent folder this agent trusts, else the most recent one. */
+function defaultFolder(agentId) {
+  const list = S.folders || [];
+  return (list.find((f) => f.trustedBy.includes(agentId)) || list[0])?.path || '';
+}
+
+function launchHtml() {
+  const L = S.launch;
+  const all = S.state?.agents || [];
+  const agents = all.filter((a) => a.installed);
+  const head = `<div class="sheet-head"><div class="status">On ${esc(S.state?.agent.host || 'the PC')}</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div><h2>New session</h2>`;
+  if (!agents.length && all.some((a) => a.pending)) return `${head}<p class="empty">Checking the agents on the PC…</p>`;
+  if (!L || !agents.length) return `${head}<p class="empty">No agent is installed on the PC.</p>`;
+  const a = agents.find((x) => x.id === L.agent) || agents[0];
+  const picks = agents
+    .map((x) => `<button class="pick ${x.id === a.id ? 'on' : ''}" data-act="l-agent" data-agent="${x.id}" aria-pressed="${x.id === a.id}">${logo(x.id)}<span>${esc(x.name)}</span></button>`)
+    .join('');
+
+  let folderField;
+  if (S.folders === null) folderField = '<div class="row"><div class="grow muted">Loading folders…</div></div>';
+  else {
+    const opts = S.folders
+      .map((f) => `<option value="${esc(f.path)}" ${f.path === L.cwd ? 'selected' : ''}>${esc(f.name)} — ${esc(f.path)}</option>`)
+      .join('');
+    folderField = S.folders.length
+      ? `<select id="l-folder" class="field" data-act="l-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${opts}</select>`
+      : `<p class="help">No folders yet. ${S.who?.admin ? 'Type one below.' : 'Start a session from the PC first, or open the folder once with any agent.'}</p>`;
+  }
+  const custom = S.who?.admin
+    ? `<input id="l-path" class="field" data-act="l-path" placeholder="Or type a folder on this PC, e.g. D:\\project" value="${esc(L.custom)}" autocomplete="off" spellcheck="false">`
+    : '';
+  const cwd = L.custom.trim() || L.cwd;
+  const folder = (S.folders || []).find((f) => f.path.toLowerCase() === cwd.toLowerCase());
+  // opencode has no trust prompt.
+  const trustNote = cwd && a.id !== 'opencode' && (!folder || !folder.trustedBy.includes(a.id)) ? `<p class="help">The first time, ${esc(a.name)} asks in the terminal on the PC whether to trust this folder. Answer it there once.</p>` : '';
+
+  const models = a.launchModels && a.models.length
+    ? `<div class="label">Model</div><select id="l-model" class="field" data-act="l-model" aria-label="Model"><option value="">Default</option>${a.models
+        .map((m) => `<option value="${esc(m.id)}" ${m.id === L.model ? 'selected' : ''}>${esc(m.label)}</option>`)
+        .join('')}</select>`
+    : '';
+
+  let remote;
+  if (a.id === 'claude' || a.id === 'antigravity') {
+    remote = `<div class="group"><div class="row"><div class="grow">Remote control<small>Continue it in ${esc(a.remote.app || 'its app')} on your phone.</small></div>
+      <label class="toggle"><input type="checkbox" data-act="l-remote" ${L.remote ? 'checked' : ''}><span></span><span class="sr">Remote control</span></label></div></div>`;
+  } else if (a.id === 'codex') {
+    remote = a.remote.state === 'on'
+      ? `<p class="help">Codex remote control is on: continue it in the ChatGPT app.</p>`
+      : `<p class="help">Codex remote control is off, so this session runs on the PC only. ${a.actions.includes('remote-on') ? 'Turn it on in the Agents tab.' : 'See the Agents tab.'}</p>`;
+  } else {
+    remote = a.remote.state === 'on' ? `<p class="help">Open it on your phone from the Agents tab.</p>` : `<p class="help">Phone access for opencode is off. See the Agents tab.</p>`;
+  }
+  const busy = S.busy.has('launch');
+  return `${head}
+    <div class="label">Agent</div><div class="picks">${picks}</div>
+    <div class="label">Folder</div>${folderField}${custom}${trustNote}
+    ${models}
+    <div class="label">Remote</div>${remote}
+    <button class="btn primary block go ${busy ? 'busy' : ''}" data-act="launch-go" ${cwd ? '' : 'disabled'}>${busy ? 'Starting…' : `Start ${esc(a.name)}`}</button>
+    <p class="help">It opens in a new Windows Terminal tab on the PC.</p>`;
+}
+
+async function launchGo() {
+  const L = S.launch;
+  if (!L) return;
+  const cwd = L.custom.trim() || L.cwd;
+  const a = S.state?.agents?.find((x) => x.id === L.agent);
+  S.busy.add('launch');
+  renderSheet();
+  try {
+    const r = await api('/api/launch', { method: 'POST', body: { agent: L.agent, cwd, model: L.model || undefined, remote: !!L.remote } });
+    if (!r.ok) {
+      toast(r.message, 'error');
+      return;
+    }
+    S.launch.custom = '';
+    if (r.link) openSheet({ type: 'result', title: `${a?.name || 'Agent'} started`, text: r.message, link: r.link });
+    else {
+      closeSheet();
+      toast(r.message);
+    }
+    if (S.tab !== 'sessions') {
+      S.tab = 'sessions';
+      render();
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    S.busy.delete('launch');
+    if (S.sheet?.type === 'launch') renderSheet();
+  }
 }
 
 // ---------------------------------------------------------------- settings
@@ -672,10 +914,17 @@ function settingsHtml() {
 
   const awake = settings?.keepAwake ?? 'off';
   const seg = (id, label) => `<button class="${awake === id ? 'on' : ''}" data-act="awake" data-mode="${id}">${label}</button>`;
+  // Only the PC can change this, and only the installed copy has it.
+  const signIn =
+    S.who?.admin && S.signIn?.available
+      ? `<div class="row"><div class="grow">Start when you sign in<small>Start Agent Monitor in the background each time you sign in to Windows. When this is off, open it from the Start menu.</small></div>
+          <label class="toggle"><input type="checkbox" data-act="signin" ${S.signIn.on ? 'checked' : ''}><span></span><span class="sr">Start when you sign in</span></label></div>`
+      : '';
 
   const pcGroup = settings
     ? `<div class="label">On the PC</div>
       <div class="group">
+        ${signIn}
         <div class="row"><div class="grow">Keep the PC awake<small>${st.agent.awake ? 'Active now: the PC won’t sleep on its own.' : 'Stops Windows from sleeping by itself, so sessions stay reachable.'}</small></div></div>
         <div class="segmented">${seg('off', 'Off')}${seg('while-working', 'While working')}${seg('always', 'Always')}</div>
         <div class="row"><div class="grow">Auto-reconnect<small>When a terminal session loses Remote Control and is idle, reopen it with Remote Control after 2 minutes (at most 3 times an hour).</small></div>
@@ -744,6 +993,27 @@ async function saveSettings(patch) {
   try {
     const settings = await api('/api/settings', { method: 'PATCH', body: patch });
     if (S.state) S.state.agent.settings = settings;
+    toast('Saved.');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+  renderMain();
+}
+
+// Read again each time Settings opens: Windows' own Startup apps page can change it too.
+async function loadSignIn() {
+  if (!S.who?.admin) return;
+  try {
+    S.signIn = await api('/api/admin/start-at-sign-in');
+  } catch {
+    S.signIn = undefined;
+  }
+  if (S.tab === 'settings') renderMain();
+}
+
+async function saveSignIn(on) {
+  try {
+    S.signIn = await api('/api/admin/start-at-sign-in', { method: 'POST', body: { on } });
     toast('Saved.');
   } catch (e) {
     toast(e.message, 'error');
@@ -897,6 +1167,7 @@ document.addEventListener('click', (e) => {
       S.tab = d.tab;
       closeSheet();
       if (S.tab === 'pc') loadPc();
+      if (S.tab === 'settings') loadSignIn();
       scrollTo(0, 0);
       render();
       break;
@@ -904,10 +1175,37 @@ document.addEventListener('click', (e) => {
       S.filter = d.filter;
       renderMain();
       break;
+    case 'new':
+      openLaunch(d.agent);
+      break;
+    case 'l-agent':
+      S.launch.agent = d.agent;
+      S.launch.model = '';
+      if (!S.launch.custom && !(S.folders || []).find((f) => f.path === S.launch.cwd && f.trustedBy.includes(d.agent))) {
+        S.launch.cwd = defaultFolder(d.agent) || S.launch.cwd;
+      }
+      renderSheet();
+      break;
+    case 'launch-go':
+      launchGo();
+      break;
+    case 'ag':
+      agentAction(d.agent, d.action);
+      break;
+    case 'close-later':
+      // The link opens in a new tab; close the sheet behind it.
+      setTimeout(closeSheet, 300);
+      break;
     case 'refresh':
       retryDelay = 1000;
       connect();
+      if (S.tab === 'agents') {
+        api('/api/agents/refresh', { method: 'POST' })
+          .then(() => toast('Checked the agents again.'))
+          .catch((err) => toast(err.message, 'error'));
+      }
       if (S.tab === 'pc') loadPc();
+      if (S.tab === 'settings') loadSignIn();
       break;
     case 'open':
       openSheet({ type: 'session', key: d.key });
@@ -928,6 +1226,7 @@ document.addEventListener('click', (e) => {
       const run = S.sheet?.run;
       if (!run) return closeSheet();
       if (run.kind === 'session') sessionAction(run.key, run.action, { confirmed: true, force: !!run.force });
+      else if (run.kind === 'agent') agentAction(run.id, run.action, { confirmed: true, force: !!run.force });
       else appAction(run.id, run.action, { confirmed: true, force: !!run.force });
       break;
     }
@@ -987,6 +1286,15 @@ document.addEventListener('change', (e) => {
       .catch((err) => toast(err.message, 'error'));
   } else if (d.act === 'auto') {
     saveSettings({ autoReconnect: el.checked });
+  } else if (d.act === 'signin') {
+    saveSignIn(el.checked);
+  } else if (d.act === 'l-folder' && S.launch) {
+    S.launch.cwd = el.value;
+    renderSheet();
+  } else if (d.act === 'l-model' && S.launch) {
+    S.launch.model = el.value;
+  } else if (d.act === 'l-remote' && S.launch) {
+    S.launch.remote = el.checked;
   }
 });
 
@@ -998,6 +1306,15 @@ document.addEventListener('submit', (e) => {
 });
 
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'l-path' && S.launch) {
+    // Typing must not lose focus: update only what depends on the typed path.
+    S.launch.custom = e.target.value;
+    const go = document.querySelector('[data-act="launch-go"]');
+    if (go) go.disabled = !(S.launch.custom.trim() || S.launch.cwd);
+    const sel = document.getElementById('l-folder');
+    if (sel) sel.disabled = !!S.launch.custom.trim();
+    return;
+  }
   if (e.target.id !== 'pair-code') return;
   const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
   e.target.value = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
@@ -1012,6 +1329,7 @@ function handleUrl(url) {
   if (i < 0) return;
   const hash = url.slice(i + 1);
   if (hash === 'pc') S.tab = 'pc';
+  if (hash === 'agents') S.tab = 'agents';
   const params = new URLSearchParams(hash);
   if (params.get('pair')) S.pairCode = params.get('pair').replace(/\D/g, '').slice(0, 6);
   if (params.get('s')) {
@@ -1055,6 +1373,7 @@ async function start() {
   render();
   connect();
   if (S.tab === 'pc') loadPc();
+  loadSignIn();
 }
 
 if ('serviceWorker' in navigator && window.isSecureContext) {

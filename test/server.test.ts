@@ -40,6 +40,14 @@ const deps: ServerDeps = {
   notifier,
   pairing,
   monitor: { sessions: [view], apps: [], lastWakeAt: undefined, refreshSoon() {} } as any,
+  agents: {
+    withSessions: () => [{ id: 'codex', name: 'Codex', installed: true, remote: { kind: 'daemon', state: 'on' }, quota: [], models: [], actions: [] }],
+    folders: () => [{ path: 'D:\\work', name: 'work', trustedBy: ['claude'] }],
+    refreshed: 0,
+    async refresh() {
+      this.refreshed++;
+    },
+  } as any,
   actions: {
     history: [],
     async session(key: string, action: string, req: ActionRequest) {
@@ -48,6 +56,14 @@ const deps: ServerDeps = {
     },
     async app(id: string, action: string, req: ActionRequest) {
       calls.push({ kind: 'app', args: [id, action], req });
+      return { ok: true, message: 'done' };
+    },
+    async start(input: unknown, req: ActionRequest) {
+      calls.push({ kind: 'start', args: [input], req });
+      return { ok: true, message: 'started' };
+    },
+    async agent(id: string, action: string, req: ActionRequest) {
+      calls.push({ kind: 'agent', args: [id, action], req });
       return { ok: true, message: 'done' };
     },
   } as any,
@@ -156,6 +172,33 @@ test('PC port: settings are validated and saved', async () => {
   assert.equal(off.json.autoReconnect, false, 'auto-reconnect can be switched off again');
 });
 
+test('PC port: start at sign-in is offered only by the installed copy', async () => {
+  const fromSource = await request(ADMIN, 'GET', '/api/admin/start-at-sign-in');
+  assert.deepEqual(fromSource.json, { available: false, on: false });
+  const refused = await request(ADMIN, 'POST', '/api/admin/start-at-sign-in', { headers: H, body: { on: true } });
+  assert.equal(refused.status, 400);
+
+  let on = false;
+  const asked: (boolean | undefined)[] = [];
+  deps.startAtSignIn = async (set) => {
+    asked.push(set);
+    if (set !== undefined) on = set;
+    return on;
+  };
+  try {
+    const before = await request(ADMIN, 'GET', '/api/admin/start-at-sign-in');
+    assert.deepEqual(before.json, { available: true, on: false });
+    const turnedOn = await request(ADMIN, 'POST', '/api/admin/start-at-sign-in', { headers: H, body: { on: true } });
+    assert.equal(turnedOn.status, 200);
+    assert.deepEqual(turnedOn.json, { available: true, on: true });
+    const noHeader = await request(ADMIN, 'POST', '/api/admin/start-at-sign-in', { body: { on: false } });
+    assert.equal(noHeader.status, 403, 'changes need the client header');
+    assert.deepEqual(asked, [undefined, true]);
+  } finally {
+    delete deps.startAtSignIn;
+  }
+});
+
 test('PC port: shutdown is a POST with the client header', async () => {
   const r = await request(ADMIN, 'POST', '/api/admin/shutdown', { headers: H });
   assert.equal(r.status, 200);
@@ -217,10 +260,64 @@ test('phone port: a paired phone sees the state and can run actions as itself', 
   assert.equal(calls.length, 2, 'nothing else reached the actions');
 });
 
+test('agents: the state lists them; a phone starts sessions as itself, the PC as admin', async () => {
+  const token = await pairPhone('Agent phone');
+  const auth = { Authorization: `Bearer ${token}` };
+  const st = await request(PHONE, 'GET', '/api/state', { headers: auth });
+  assert.equal(st.json.agents[0].id, 'codex');
+  const folders = await request(PHONE, 'GET', '/api/folders', { headers: auth });
+  assert.deepEqual(folders.json, [{ path: 'D:\\work', name: 'work', trustedBy: ['claude'] }]);
+
+  calls.length = 0;
+  const phone = await request(PHONE, 'POST', '/api/launch', { headers: auth, body: { agent: 'claude', cwd: 'D:\\work', model: 'opus' } });
+  assert.equal(phone.status, 200);
+  assert.deepEqual(calls[0].args, [{ agent: 'claude', cwd: 'D:\\work', model: 'opus', remote: true }], 'remote control is on unless turned off');
+  assert.equal(calls[0].req.by, 'Agent phone');
+  assert.equal(calls[0].req.admin, false);
+
+  const pc = await request(ADMIN, 'POST', '/api/launch', { headers: H, body: { agent: 'codex', cwd: 'E:\\x', remote: false, dryRun: true } });
+  assert.equal(pc.status, 200);
+  assert.deepEqual(calls[1].args, [{ agent: 'codex', cwd: 'E:\\x', model: undefined, remote: false }]);
+  assert.equal(calls[1].req.admin, true);
+  assert.equal(calls[1].req.dryRun, true);
+
+  const act = await request(PHONE, 'POST', '/api/agents/codex/remote-off', { headers: auth, body: { force: true } });
+  assert.equal(act.status, 200);
+  assert.deepEqual(calls[2].args, ['codex', 'remote-off']);
+  assert.equal(calls[2].req.force, true);
+
+  const refresh = await request(PHONE, 'POST', '/api/agents/refresh', { headers: auth, body: {} });
+  assert.equal(refresh.status, 200);
+  assert.equal((deps.agents as any).refreshed, 1);
+
+  for (const [p, body] of [
+    ['/api/launch', { agent: 'cmd', cwd: 'D:\\work' }],
+    ['/api/launch', { agent: 'claude' }],
+    ['/api/launch', { agent: 'claude', cwd: 'D:\\work', model: 5 }],
+    ['/api/launch', { agent: 'claude', cwd: 'x'.repeat(401) }],
+    ['/api/agents/codex/uninstall', {}],
+    ['/api/agents/cmd/remote-on', {}],
+  ] as const) {
+    const r = await request(PHONE, 'POST', p, { headers: auth, body });
+    assert.equal(r.status, 400, `${p} ${JSON.stringify(body).slice(0, 60)}`);
+  }
+  assert.equal(calls.length, 3, 'nothing else reached the actions');
+  const unpaired = await request(PHONE, 'POST', '/api/launch', { body: { agent: 'claude', cwd: 'D:\\work' } });
+  assert.equal(unpaired.status, 401);
+});
+
 test('phone port: PC-only routes do not exist for the phone', async () => {
   const token = await pairPhone();
   const auth = { Authorization: `Bearer ${token}` };
-  for (const [method, p] of [['GET', '/api/admin/devices'], ['GET', '/api/admin/pairing'], ['POST', '/api/admin/shutdown'], ['POST', '/api/admin/tailscale/serve'], ['GET', '/api/summary']]) {
+  for (const [method, p] of [
+    ['GET', '/api/admin/devices'],
+    ['GET', '/api/admin/pairing'],
+    ['POST', '/api/admin/shutdown'],
+    ['POST', '/api/admin/tailscale/serve'],
+    ['GET', '/api/admin/start-at-sign-in'],
+    ['POST', '/api/admin/start-at-sign-in'],
+    ['GET', '/api/summary'],
+  ]) {
     const r = await request(PHONE, method, p, { headers: auth, body: method === 'POST' ? {} : undefined });
     assert.equal(r.status, 404, `${method} ${p}`);
   }

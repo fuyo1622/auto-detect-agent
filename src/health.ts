@@ -28,6 +28,9 @@ export function deriveHealth(f: SessionFacts, now: number): HealthResult {
     return { health: 'ended', detail: 'Closed', notify: false };
   }
 
+  // Other agents' sessions are processes and nothing more: no busy/idle state, no way to check remote control.
+  if (f.agent && f.agent !== 'claude') return { health: 'running', detail: 'Running in a terminal', notify: false };
+
   const starting = f.procStartMs !== undefined && now - f.procStartMs < RC_GRACE_MS;
   if (f.rcExpected && f.rcState !== 'on' && !starting) {
     const detail =
@@ -40,7 +43,7 @@ export function deriveHealth(f: SessionFacts, now: number): HealthResult {
   return { health: 'waiting', detail: 'Waiting for your next message', notify: false };
 }
 
-const ORDER: Record<Health, number> = { dead: 0, 'rc-lost': 1, working: 2, waiting: 3, ended: 4 };
+const ORDER: Record<Health, number> = { dead: 0, 'rc-lost': 1, working: 2, waiting: 3, running: 3, ended: 4 };
 
 export function healthRank(h: Health): number {
   return ORDER[h];

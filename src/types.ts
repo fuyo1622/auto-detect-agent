@@ -1,7 +1,14 @@
 export type Host = 'cli' | 'desktop';
 
-/** What the phone shows for a session, worst first. */
-export type Health = 'dead' | 'rc-lost' | 'working' | 'waiting' | 'ended';
+/** The coding agents Agent Monitor knows. Each runs through its own official program and subscription. */
+export type AgentId = 'claude' | 'codex' | 'antigravity' | 'opencode';
+export const AGENT_IDS: readonly AgentId[] = ['claude', 'codex', 'antigravity', 'opencode'];
+
+/**
+ * What the phone shows for a session, worst first. `running` is for agents whose busy/idle state can't be read
+ * (everything but Claude Code): the process is there, nothing more is known.
+ */
+export type Health = 'dead' | 'rc-lost' | 'working' | 'waiting' | 'running' | 'ended';
 
 export const PROBLEM_HEALTHS: ReadonlySet<Health> = new Set<Health>(['dead', 'rc-lost']);
 
@@ -29,6 +36,8 @@ export interface ResumeSpec {
 /** Everything known about one session, before health is derived. */
 export interface SessionFacts {
   key: string;
+  /** Missing means Claude Code. */
+  agent?: AgentId;
   host: Host;
   title: string;
   cwd?: string;
@@ -56,6 +65,7 @@ export interface SessionFacts {
 
 export interface SessionView {
   key: string;
+  agent: AgentId;
   host: Host;
   title: string;
   folder?: string;
@@ -73,7 +83,8 @@ export interface SessionView {
   notify: boolean;
   startedAt?: number;
   lastActivityAt?: number;
-  rc: { expected: boolean; state: RcState; url?: string };
+  /** `app`: where the session continues remotely ("Claude", "ChatGPT", "Antigravity"). */
+  rc: { expected: boolean; state: RcState; url?: string; app?: string };
   actions: SessionAction[];
 }
 
@@ -108,8 +119,87 @@ export interface PublicState {
     settings: Settings;
   };
   apps: AppStatus[];
+  agents: AgentStatus[];
   sessions: SessionView[];
   activity: ActionLogEntry[];
+}
+
+/** One usage window of a subscription, e.g. "5 hours: 12% used, resets at 14:00". */
+export interface QuotaWindow {
+  label: string;
+  usedPercent: number;
+  /** Unix ms. */
+  resetsAt?: number;
+}
+
+/**
+ * How the agent's own remote control works:
+ * - session: each session turns it on for itself (Claude Code, Antigravity `--remote-control`)
+ * - daemon: one background service carries every session (Codex, Antigravity `remote-control start`)
+ * - phone-link: the agent serves its own web app; the phone opens a one-time link to it (opencode)
+ */
+export type RemoteKind = 'session' | 'daemon' | 'phone-link';
+export type RemoteState = 'on' | 'off' | 'starting' | 'error' | 'unknown';
+
+export type AgentAction = 'remote-on' | 'remote-off' | 'phone-link' | 'refresh';
+
+export interface AgentRemote {
+  kind: RemoteKind;
+  state: RemoteState;
+  /** One line for the phone, e.g. "Connected as DESKTOP-1", "Update Codex first". */
+  detail?: string;
+  /** Where the phone continues: the vendor's app or site. */
+  url?: string;
+  /** Name of that app or site, e.g. "ChatGPT", "Claude". */
+  app?: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AgentStatus {
+  id: AgentId;
+  name: string;
+  vendor: string;
+  installed: boolean;
+  version?: string;
+  /** Signed in to the subscription (undefined: could not tell). */
+  signedIn?: boolean;
+  /** Plan or login kind, e.g. "Claude Pro", "ChatGPT Plus", "Google account". */
+  plan?: string;
+  remote: AgentRemote;
+  quota: QuotaWindow[];
+  /** Why there is no quota, e.g. "Shown inside Claude Code (/usage)". */
+  quotaNote?: string;
+  models: ModelOption[];
+  /** Launching a session takes a model choice (otherwise the agent picks its default). */
+  launchModels: boolean;
+  actions: AgentAction[];
+  /** Something to fix, e.g. "Not signed in: run codex login". */
+  problem?: string;
+  checkedAt: number;
+  /** Not checked yet (just after Agent Monitor started). */
+  pending?: boolean;
+  installUrl: string;
+}
+
+/** A folder an agent can be started in. */
+export interface FolderOption {
+  path: string;
+  name: string;
+  /** Agents that already trust this folder (no trust prompt in the terminal). */
+  trustedBy: AgentId[];
+  lastUsedAt?: number;
+}
+
+export interface LaunchRequest {
+  agent: AgentId;
+  cwd: string;
+  model?: string;
+  /** Start with the agent's remote control on (where the agent turns it on per session). */
+  remote: boolean;
 }
 
 export type KeepAwake = 'off' | 'while-working' | 'always';
