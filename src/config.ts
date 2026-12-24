@@ -8,6 +8,9 @@ import type { AgentId, Settings } from './types.ts';
 /** Running as the single AgentMonitor.exe (Node single executable application), not from source. */
 export const PACKAGED = isSea();
 
+/** Runs a .js/.mjs stand-in program (tests and dry-run copies only). The packaged exe is not a plain Node, so it uses the one on PATH. */
+export const NODE_FOR_SCRIPTS = PACKAGED ? 'node' : process.execPath;
+
 /** Source mode: the project folder. Packaged: the folder of AgentMonitor.exe. */
 export const ROOT = PACKAGED ? path.dirname(process.execPath) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -42,6 +45,10 @@ export interface Config {
   agentRefreshMinutes: number;
   /** Per agent: `command` = path to its program (default: found automatically), `enabled: false` hides it. */
   agents: Partial<Record<AgentId, { command?: string; enabled?: boolean }>>;
+  /** Look up whether newer versions of the agents exist (asks `updateRegistry` for a version number, nothing else). */
+  checkUpdates: boolean;
+  /** The npm registry that is asked. */
+  updateRegistry: string;
   /** HTTPS port on the tailnet for opencode's web app (Agent Monitor itself uses 443). */
   opencodePhonePort: number;
   paths: {
@@ -77,6 +84,8 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   defaults: { keepAwake: 'off', autoReconnect: false },
   agentRefreshMinutes: 5,
   agents: {},
+  checkUpdates: true,
+  updateRegistry: 'https://registry.npmjs.org',
   opencodePhonePort: 8443,
 };
 

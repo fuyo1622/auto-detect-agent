@@ -14,9 +14,20 @@
   <link rel="icon" type="image/png" href="/icons/favicon-32.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/ws/ws.css">
   <title>Agent Monitor</title>
 </head>
 <body>
+  <div id="ws">
+    <aside id="ws-side" class="ws-side" aria-label="Conversations"></aside>
+    <div class="ws-scrim" data-w="drawer-close"></div>
+    <main id="ws-main" class="ws-main"><div class="ws-empty">Loading…</div></main>
+    <aside id="ws-panel" class="ws-panel" aria-label="Details"></aside>
+    <section id="ws-log" class="ws-log" aria-label="Event log" hidden></section>
+    <div id="ws-modal"></div>
+    <div id="ws-toast" aria-live="polite"></div>
+    <div id="ws-live" class="ws-sr" aria-live="polite"></div>
+  </div>
   <div id="app">
     <header id="hdr"></header>
     <main id="main"><div class="boot">Loading…</div></main>
@@ -25,5 +36,6 @@
     <div id="toast" aria-live="polite"></div>
   </div>
   <script type="module" src="/app.js"></script>
+  <script type="module" src="/ws/main.js"></script>
 </body>
 </html>

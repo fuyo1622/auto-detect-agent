@@ -1,0 +1,274 @@
+// The workspace's own model: providers, accounts, profiles, conversations, messages, sessions and tasks.
+// A conversation belongs to the workspace, not to any provider: one logical conversation can use several
+// native sessions (a Codex thread, a Claude Code session, plain API calls) over its life.
+
+/** How a profile authenticates. `external_cli`: the official CLI owns the login; the workspace never sees it. */
+export type AuthType = 'oauth' | 'api_key' | 'external_cli' | 'local';
+
+/** Who pays. `subscription`: a plan's included usage. `api_credit` / `pay_as_you_go`: metered API billing. */
+export type BillingType = 'subscription' | 'api_credit' | 'pay_as_you_go' | 'local';
+
+export type ProviderId = 'codex' | 'claude-code' | 'openai-api' | 'anthropic-api';
+export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'openai-api', 'anthropic-api'];
+
+export type Mode = 'chat' | 'agent';
+
+export interface Account {
+  id: string;
+  providerId: ProviderId;
+  displayName: string;
+  subscription?: string;
+  createdAt: number;
+}
+
+/** Settings a profile can carry. Everything optional; unknown keys are dropped on save. */
+export interface ProfileSettings {
+  /** OpenAI-compatible endpoints: https://api.openai.com/v1 by default. */
+  baseUrl?: string;
+  defaultModel?: string;
+  /** Extra model ids offered in the picker (API providers whose list can't be fetched). */
+  models?: string[];
+  /** API profiles: metered billing must be switched on explicitly before anything is sent. */
+  apiEnabled?: boolean;
+  dailyBudgetUsd?: number;
+  monthlyBudgetUsd?: number;
+  /** USD per million tokens, entered by the user (never guessed). Needed for estimates and budgets. */
+  pricing?: Record<string, { input: number; output: number }>;
+  /** Claude Code: the user opted in to running their own Claude Code headless inside the workspace. */
+  allowHeadless?: boolean;
+  /** Anthropic API: retry declined requests on another model server-side (beta). On unless set to false. */
+  serverFallback?: boolean;
+  /**
+   * Agent mode, Codex and Claude Code: 'ask' (the default) asks before every command that is not known to be read-only
+   * (Codex "untrusted", Claude Code "default"); 'auto' lets the agent work inside the chosen folder on its own and
+   * asks only to go beyond it (Codex "on-request", Claude Code "acceptEdits" — commands are still asked there).
+   */
+  agentApprovals?: 'ask' | 'auto';
+}
+
+export interface Profile {
+  id: string;
+  providerId: ProviderId;
+  accountId?: string;
+  displayName: string;
+  serviceId: string;
+  authType: AuthType;
+  billingType: BillingType;
+  /** Isolated CODEX_HOME / CLAUDE_CONFIG_DIR. Missing: the CLI's own global config, used as it is. */
+  configDir?: string;
+  /** Key in the secret store (an encrypted file), never the secret itself. */
+  credentialRef?: string;
+  settings: ProfileSettings;
+  enabled: boolean;
+  isDefault: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  defaultProfileId?: string;
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  projectId?: string;
+  mode: Mode;
+  activeProfileId?: string;
+  model?: string;
+  workingDir?: string;
+  pinned: boolean;
+  archived: boolean;
+  /** native, or where an imported copy came from ("import:chatgpt", "import:claude"). */
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type Role = 'user' | 'assistant' | 'system' | 'event';
+export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error' | 'interrupted';
+
+export type ToolStatus = 'running' | 'completed' | 'failed' | 'declined';
+export type PermissionDecision = 'allow' | 'allow-session' | 'deny';
+
+/** Structured message content. Never holds hidden model reasoning. */
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'code'; language?: string; code: string }
+  | { type: 'image'; attachmentId: string; mime: string; name?: string }
+  | { type: 'attachment'; attachmentId: string; mime: string; name: string; size: number }
+  | { type: 'tool_call'; id: string; tool: string; title: string; input?: string; status: ToolStatus; output?: string; exitCode?: number | null; files?: string[] }
+  | { type: 'tool_result'; id: string; output: string; isError?: boolean }
+  | {
+      type: 'permission';
+      id: string;
+      kind: 'command' | 'file_change' | 'tool' | 'permissions';
+      title: string;
+      detail?: string;
+      cwd?: string;
+      state: 'pending' | 'allowed' | 'denied' | 'expired';
+      decision?: PermissionDecision;
+      options: PermissionDecision[];
+    }
+  | { type: 'error'; message: string; code?: string; retryable?: boolean }
+  | {
+      type: 'handoff';
+      strategy: HandoffStrategy;
+      fromProfileId?: string;
+      toProfileId: string;
+      fromLabel?: string;
+      toLabel: string;
+      newSession: boolean;
+      contextChars: number;
+      note: string;
+    }
+  | { type: 'notice'; text: string };
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  seq: number;
+  role: Role;
+  providerId?: ProviderId;
+  profileId?: string;
+  model?: string;
+  sessionId?: string;
+  content: ContentBlock[];
+  status: MessageStatus;
+  error?: string;
+  usage?: TokenUsage;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TokenUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  /** Cost the provider itself reported (Claude Code's total_cost_usd), or one estimated from user prices. */
+  costUsd?: number;
+  costSource?: 'provider' | 'estimate';
+}
+
+export type SessionStatus = 'idle' | 'running' | 'closed' | 'error';
+
+export interface AgentSession {
+  id: string;
+  conversationId: string;
+  profileId: string;
+  providerId: ProviderId;
+  /** The provider's own id: Codex thread id, Claude Code session id. Missing for stateless API sessions. */
+  nativeSessionId?: string;
+  runtimeId?: string;
+  workingDir?: string;
+  mode: Mode;
+  status: SessionStatus;
+  capabilities: Partial<Capabilities>;
+  /** Context transferred by a handoff, sent with the first turn of this session. */
+  seedContext?: string;
+  seedSent: boolean;
+  /** Messages after this seq belong to this session (stateless API providers replay them). */
+  startSeq: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type TaskStatus = 'active' | 'completed' | 'failed' | 'paused';
+
+export interface Checkpoint {
+  objective: string;
+  requirements: string[];
+  constraints: string[];
+  decisions: string[];
+  completedWork: string[];
+  failedAttempts: string[];
+  remainingWork: string[];
+  relevantFiles: string[];
+  gitState?: string;
+  testResults: string[];
+  nextAction: string;
+}
+
+export interface Task {
+  id: string;
+  conversationId: string;
+  objective: string;
+  status: TaskStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type HandoffStrategy = 'native' | 'replay' | 'checkpoint';
+
+/** What one provider/runtime can do. Shown in the UI and used to gate actions; never assumed. */
+export interface Capabilities {
+  chat: boolean;
+  agent: boolean;
+  streaming: boolean;
+  interrupt: boolean;
+  steer: boolean;
+  resume: boolean;
+  fork: boolean;
+  images: boolean;
+  permissions: boolean;
+  diff: boolean;
+  usage: 'quota' | 'tokens' | 'cost' | 'none';
+  models: 'live' | 'static' | 'manual';
+}
+
+/** Normalized events from a provider run (the engine turns them into stored content and live events). */
+export type AgentEvent =
+  | { type: 'session.created'; nativeSessionId: string }
+  | { type: 'session.resumed'; nativeSessionId: string }
+  | { type: 'message.started'; model?: string }
+  | { type: 'message.delta'; text: string }
+  | { type: 'message.completed'; text?: string }
+  | { type: 'tool.started'; id: string; tool: string; title: string; input?: string }
+  | { type: 'tool.output'; id: string; delta: string }
+  | { type: 'tool.completed'; id: string; status: ToolStatus; output?: string; exitCode?: number | null; files?: string[] }
+  | { type: 'diff.updated'; diff: string }
+  | { type: 'usage.updated'; usage: TokenUsage; model?: string }
+  | { type: 'rate_limit.updated'; snapshot: RateLimitSnapshot }
+  | { type: 'rate_limit.reached'; message: string; resetsAt?: number }
+  | { type: 'notice'; text: string }
+  | { type: 'error'; message: string; code?: string; retryable?: boolean }
+  | { type: 'runtime.disconnected'; message: string };
+
+export interface RateLimitWindow {
+  label: string;
+  usedPercent: number;
+  resetsAt?: number;
+}
+
+export interface RateLimitSnapshot {
+  windows: RateLimitWindow[];
+  plan?: string;
+  reached: boolean;
+  /** When a reached limit resets, if the provider said so outside its windows. */
+  reachedUntil?: number;
+  /** Provider says extra usage / credits beyond the plan are available (Codex credits). */
+  extraUsage?: 'available' | 'none' | 'unknown';
+  updatedAt: number;
+}
+
+/** The workspace-wide usage policy. Defaults are the safe ones: nothing paid, nothing switched, nothing sent. */
+export interface UsagePolicy {
+  preferSubscription: boolean;
+  notifyAtPercent: number;
+  notifyOnExhausted: boolean;
+  pauseOnExhausted: boolean;
+  resumeAfterReset: boolean;
+}
+
+export const DEFAULT_POLICY: UsagePolicy = {
+  preferSubscription: true,
+  notifyAtPercent: 80,
+  notifyOnExhausted: true,
+  pauseOnExhausted: true,
+  resumeAfterReset: false,
+};

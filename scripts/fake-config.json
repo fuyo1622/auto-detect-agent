@@ -1,0 +1,8 @@
+{
+  "phonePort": 17450,
+  "adminPort": 17451,
+  "dryRun": true,
+  "tray": false,
+  "paths": { "data": "data-fake" },
+  "agents": { "codex": { "command": "test/fixtures/fake-codex.mjs" } }
+}

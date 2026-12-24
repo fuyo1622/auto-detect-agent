@@ -8,7 +8,7 @@ import { describeLaunch, isAlive, killTree, launchInTerminal, launchPackagedApp 
 import type { Logger } from './log.ts';
 import type { Monitor } from './monitor.ts';
 import type { Store } from './store.ts';
-import { AGENT_IDS, type ActionLogEntry, type AgentAction, type AgentId, type AppAction, type AppId, type LaunchRequest, type ResumeSpec, type SessionAction, type SessionFacts } from './types.ts';
+import { AGENT_IDS, type ActionLogEntry, type AgentAction, type AgentId, type AgentStatus, type AppAction, type AppId, type LaunchRequest, type ResumeSpec, type SessionAction, type SessionFacts } from './types.ts';
 import { baseName, normPath, sleep } from './util.ts';
 
 export interface ActionRequest {
@@ -147,6 +147,7 @@ export class Actions extends EventEmitter {
         return { ok: false, message: (e as Error).message };
       }
     }
+    if (action === 'update') return this.updateAgent(id, status, agents, req);
     const on = action === 'remote-on';
     if (!on && status.remote.state === 'on' && !req.force) {
       return confirm(`Turn off ${def.name} remote control? ${status.remote.app ? `You won't reach ${def.name} from ${status.remote.app} until it is on again.` : ''}`.trim());
@@ -162,6 +163,32 @@ export class Actions extends EventEmitter {
     const result = await this.execute(`agent:${id}`, `${action} · ${def.name}`, steps, done, req);
     if (result.ok && on && def.remoteApp) return { ...result, link: { url: def.remoteApp.url, label: `Open ${def.remoteApp.name}` } };
     return result;
+  }
+
+  /** Updates the agent's program with the vendor's own updater. It goes on in the background: the agent's status says how it went. */
+  private async updateAgent(id: AgentId, status: AgentStatus, agents: Agents, req: ActionRequest): Promise<ActionResult> {
+    // Installing software on the PC is decided at the PC, not from a phone.
+    if (!req.admin) return { ok: false, message: `${status.name} can only be updated on the PC.` };
+    const command = agents.updateCommand(id);
+    if (!req.force && !req.dryRun) {
+      const { version, update, vendor, name } = status;
+      const open = agents.openSessions(id);
+      return confirm(
+        [
+          update?.available ? `Update ${name} from ${version} to ${update.latest}?` : `Check for a newer ${name} and install it?`,
+          `This runs ${vendor === name ? 'its' : `${vendor}’s`} own updater (${command}), which downloads and installs it.`,
+          open ? `${open} open session${open === 1 ? ' keeps' : 's keep'} the old version until restarted.` : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+    }
+    let done = '';
+    const steps: Step[] = [{ describe: `Run ${command}`, run: async () => void (done = await agents.update(id)) }];
+    if (this.inFlight.has(`agent:${id}`)) return { ok: false, message: 'Already on it. Give it a few seconds.' };
+    const work = this.execute(`agent:${id}`, `update · ${status.name}`, steps, () => done, req);
+    if (req.dryRun || this.cfg.dryRun) return work;
+    return { ok: true, message: `Updating ${status.name}. This can take a few minutes.` };
   }
 
   async session(key: string, action: SessionAction, req: ActionRequest): Promise<ActionResult> {
@@ -239,9 +266,9 @@ export class Actions extends EventEmitter {
     };
   }
 
-  private async execute(key: string, label: string, steps: Step[], done: string, req: ActionRequest): Promise<ActionResult> {
+  private async execute(key: string, label: string, steps: Step[], done: string | (() => string), req: ActionRequest): Promise<ActionResult> {
     const plan = steps.map((s) => s.describe);
-    if (req.dryRun || this.cfg.dryRun) return { ok: true, message: `Dry run, nothing was changed. ${done}`, plan };
+    if (req.dryRun || this.cfg.dryRun) return { ok: true, message: `Dry run, nothing was changed. ${typeof done === 'string' ? done : ''}`.trim(), plan };
     if (this.inFlight.has(key)) return { ok: false, message: 'Already on it. Give it a few seconds.' };
     this.inFlight.add(key);
     let result: ActionResult;
@@ -250,7 +277,7 @@ export class Actions extends EventEmitter {
         this.log.info(`[${req.by}] ${label}: ${s.describe}`);
         await s.run();
       }
-      result = { ok: true, message: done, plan };
+      result = { ok: true, message: typeof done === 'string' ? done : done(), plan };
     } catch (e) {
       result = { ok: false, message: (e as Error).message, plan };
       this.log.warn(`[${req.by}] ${label} failed:`, (e as Error).message);

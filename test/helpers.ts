@@ -10,7 +10,8 @@ import type { SessionFacts, SessionView } from '../src/types.ts';
 
 export function tempDir(t: { after?: (fn: () => void) => void } | undefined, prefix = 'agent-monitor-test-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t?.after?.(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Retries: on Windows a just-exited child process (git, a fake CLI) can hold the folder for a moment.
+  t?.after?.(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
   return dir;
 }
 

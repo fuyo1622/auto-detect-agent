@@ -9,6 +9,8 @@ export interface CliResult {
   stdout: string;
   stderr: string;
   error?: string;
+  /** Waiting for it stopped, but the program itself was left running. */
+  stillRunning?: boolean;
 }
 
 export function runCli(file: string, args: string[], timeoutMs = 60000): Promise<CliResult> {

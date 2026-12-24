@@ -1,0 +1,1045 @@
+// The workspace engine: runs turns through provider adapters, turns their events into stored messages and live
+// events, asks for permissions, enforces the usage policy, and moves conversations between profiles on request.
+// Runs live in this process, not in a browser tab: closing the page or losing the phone's connection doesn't stop
+// them, and clients catch up from the event log when they reconnect.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Logger } from '../log.ts';
+import { AdapterError, type AccountStatus, type AgentAdapter, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
+import { checkGate, estimateCost, getPolicy } from './budget.ts';
+import { validateWorkingDir } from './folders.ts';
+import { buildCheckpoint, buildReplay, previewHandoff, type HandoffPreview } from './handoff.ts';
+import { isMetered, PROVIDERS } from './providers.ts';
+import { redactText } from './redact.ts';
+import type { Repo } from './repo.ts';
+import type { SecretStore } from './secrets.ts';
+import type {
+  AgentEvent,
+  AgentSession,
+  ContentBlock,
+  Conversation,
+  HandoffStrategy,
+  Message,
+  Mode,
+  PermissionDecision,
+  Profile,
+  ProviderId,
+  RateLimitSnapshot,
+  TokenUsage,
+} from './types.ts';
+
+export class WorkspaceError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface WsEvent {
+  seq: number;
+  type: string;
+  conversationId?: string;
+  [k: string]: unknown;
+}
+
+/** Numbered events with a replay buffer, so a client that reconnects gets what it missed (or is told to reload). */
+export class EventBus {
+  readonly epoch = crypto.randomBytes(4).toString('hex');
+  private seq = 0;
+  private readonly ring: WsEvent[] = [];
+  private readonly listeners = new Set<(e: WsEvent) => void>();
+  private readonly max: number;
+
+  constructor(max = 5000) {
+    this.max = max;
+  }
+
+  get lastSeq(): number {
+    return this.seq;
+  }
+
+  publish(type: string, data: Record<string, unknown> = {}): WsEvent {
+    const e: WsEvent = { ...data, seq: ++this.seq, type };
+    this.ring.push(e);
+    if (this.ring.length > this.max) this.ring.splice(0, this.ring.length - this.max);
+    for (const l of this.listeners) {
+      try {
+        l(e);
+      } catch {
+        /* a broken client must not stop the others */
+      }
+    }
+    return e;
+  }
+
+  /** Events after `seq`; undefined if some of them are no longer buffered. */
+  since(seq: number): WsEvent[] | undefined {
+    if (seq >= this.seq) return [];
+    const first = this.ring[0]?.seq ?? this.seq + 1;
+    if (seq + 1 < first) return undefined;
+    return this.ring.filter((e) => e.seq > seq);
+  }
+
+  subscribe(fn: (e: WsEvent) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+}
+
+export interface NotifyPayload {
+  kind: 'approval' | 'done' | 'limit';
+  title: string;
+  body: string;
+  tag: string;
+  url: string;
+}
+
+export interface EngineDeps {
+  repo: Repo;
+  secrets: SecretStore;
+  adapters: Partial<Record<ProviderId, AgentAdapter>>;
+  log: Logger;
+  /** The workspace's own folder (scratch folders for chat mode, attachments). */
+  dataDir: string;
+  /** Agent Monitor's data folder, which agents may never work in. */
+  appDataDir: string;
+  notify?: (p: NotifyPayload) => void;
+  /** Folders the PC already knows (agents' recent folders): a phone may pick these. */
+  knownFolders?: () => string[];
+  bus?: EventBus;
+  /** Throttle for saving streamed text (ms). */
+  flushMs?: number;
+}
+
+export interface Who {
+  admin: boolean;
+  name: string;
+}
+
+interface PendingPermission {
+  resolve: (d: PermissionDecision) => void;
+  reject: (e: Error) => void;
+  index: number;
+}
+
+interface ActiveRun {
+  conversationId: string;
+  profile: Profile;
+  session: AgentSession;
+  msg: Message;
+  abort: AbortController;
+  startedAt: number;
+  permissions: Map<string, PendingPermission>;
+  usage: TokenUsage;
+  model?: string;
+  /** The next text delta starts a new text block. */
+  newText: boolean;
+  dirty: boolean;
+  timer?: NodeJS.Timeout;
+  limitHit?: string;
+  failed: boolean;
+}
+
+export interface SendInput {
+  text: string;
+  attachmentIds?: string[];
+  model?: string;
+}
+
+const MAX_TEXT = 200_000;
+const MAX_TOOL_OUTPUT = 64_000;
+const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const HANDOFF_HEADER =
+  'Context from earlier in this conversation (it was moved here from another session; this text is all that was carried over):\n\n';
+const CHAT_DENY = 'Chat mode doesn’t run commands or change files. Switch this conversation to agent mode to allow that.';
+
+export class Engine {
+  readonly bus: EventBus;
+  private readonly d: EngineDeps;
+  private readonly runs = new Map<string, ActiveRun>();
+  private readonly statusCache = new Map<string, { at: number; status: AccountStatus }>();
+  private readonly limitNotified = new Map<string, string>();
+
+  constructor(d: EngineDeps) {
+    this.d = d;
+    this.bus = d.bus ?? new EventBus();
+    const n = d.repo.recoverInterrupted();
+    if (n) d.log.info(`workspace: ${n} reply(s) were cut off by the last shutdown and are marked interrupted`);
+  }
+
+  // ------------------------------------------------------------------ queries
+
+  isRunning(conversationId: string): boolean {
+    return this.runs.has(conversationId);
+  }
+
+  activeRuns(): { conversationId: string; profileId: string; startedAt: number; waiting: number }[] {
+    return [...this.runs.values()].map((r) => ({ conversationId: r.conversationId, profileId: r.profile.id, startedAt: r.startedAt, waiting: r.permissions.size }));
+  }
+
+  adapter(providerId: ProviderId): AgentAdapter | undefined {
+    return this.d.adapters[providerId];
+  }
+
+  async profileStatus(profile: Profile, force = false): Promise<AccountStatus> {
+    const c = this.statusCache.get(profile.id);
+    if (!force && c && Date.now() - c.at < 60_000) return c.status;
+    const a = this.adapter(profile.providerId);
+    if (!a) return { billing: 'unknown', problem: 'This provider is not available in this build.' };
+    let status: AccountStatus;
+    try {
+      const key = profile.credentialRef ? await this.d.secrets.get(profile.credentialRef) : undefined;
+      status = await a.status(profile, key);
+    } catch (e) {
+      status = { billing: 'unknown', problem: redactText((e as Error).message) };
+    }
+    if (status.rateLimits) this.onRateLimits(profile.id, status.rateLimits);
+    this.statusCache.set(profile.id, { at: Date.now(), status });
+    return status;
+  }
+
+  forgetStatus(profileId?: string): void {
+    if (profileId) this.statusCache.delete(profileId);
+    else this.statusCache.clear();
+  }
+
+  /** The profile a new conversation starts with: the project's, else a subscription default when preferred. */
+  defaultProfile(projectId?: string): Profile | undefined {
+    const { repo } = this.d;
+    const usable = (p: Profile | undefined) => p && p.enabled && this.adapter(p.providerId) && (!isMetered(p.billingType) || p.settings.apiEnabled);
+    const proj = repo.getProject(projectId);
+    const fromProject = repo.getProfile(proj?.defaultProfileId);
+    if (usable(fromProject)) return fromProject;
+    const all = repo.listProfiles().filter(usable);
+    const policy = getPolicy(repo);
+    const order = (p: Profile) =>
+      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : 3);
+    return all.sort((a, b) => order(a) - order(b))[0];
+  }
+
+  // ------------------------------------------------------------------ conversations
+
+  createConversation(input: { title?: string; projectId?: string; profileId?: string; mode?: Mode; workingDir?: string; model?: string }, who: Who): Conversation {
+    const { repo } = this.d;
+    const project = repo.getProject(input.projectId);
+    if (input.projectId && !project) throw new WorkspaceError(400, 'bad_project', 'That project no longer exists.');
+    const profile = input.profileId ? repo.getProfile(input.profileId) : this.defaultProfile(project?.id);
+    if (input.profileId && !profile) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
+    let mode: Mode = input.mode === 'agent' ? 'agent' : 'chat';
+    let workingDir: string | undefined;
+    if (mode === 'agent') {
+      workingDir = this.checkFolder(input.workingDir ?? project?.path, who);
+      if (profile && !this.adapter(profile.providerId)?.capabilities(profile).agent) throw new WorkspaceError(400, 'no_agent', `${profile.displayName} can only chat.`);
+    }
+    const conv = repo.createConversation({
+      title: (input.title ?? '').trim().slice(0, 200) || 'New conversation',
+      projectId: project?.id,
+      mode,
+      workingDir,
+      activeProfileId: profile?.id,
+      model: input.model?.slice(0, 100) || undefined,
+    });
+    if (project) repo.updateProject(project.id, { touched: true });
+    this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: conv });
+    return conv;
+  }
+
+  deleteConversation(id: string): boolean {
+    if (this.runs.has(id)) throw new WorkspaceError(409, 'busy', 'Stop the reply that is running first.');
+    const ok = this.d.repo.deleteConversation(id);
+    fs.rmSync(path.join(this.d.dataDir, 'scratch', safeName(id)), { recursive: true, force: true });
+    if (ok) this.bus.publish('conversation.deleted', { conversationId: id });
+    return ok;
+  }
+
+  updateConversation(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null; model?: string | null; profileId?: string }): Conversation {
+    const { repo } = this.d;
+    const conv = this.mustConv(id);
+    const p: Parameters<Repo['updateConversation']>[1] = {};
+    if (typeof patch.title === 'string') p.title = patch.title.trim().slice(0, 200) || conv.title;
+    if (typeof patch.pinned === 'boolean') p.pinned = patch.pinned;
+    if (typeof patch.archived === 'boolean') p.archived = patch.archived;
+    if (patch.projectId === null) p.projectId = undefined;
+    else if (typeof patch.projectId === 'string') {
+      if (!repo.getProject(patch.projectId)) throw new WorkspaceError(400, 'bad_project', 'That project no longer exists.');
+      p.projectId = patch.projectId;
+    }
+    if (patch.model !== undefined) p.model = patch.model ? String(patch.model).slice(0, 100) : undefined;
+    if (patch.profileId !== undefined) {
+      // Only before anything was sent: afterwards, moving to another profile is a handoff the user previews.
+      if (repo.listMessages(id).some((m) => m.role === 'user')) throw new WorkspaceError(409, 'needs_handoff', 'This conversation already has messages: use Switch to move it to another profile.');
+      const prof = repo.getProfile(patch.profileId);
+      if (!prof) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
+      if (conv.mode === 'agent' && !this.adapter(prof.providerId)?.capabilities(prof).agent) throw new WorkspaceError(400, 'no_agent', `${prof.displayName} can only chat.`);
+      p.activeProfileId = prof.id;
+      p.model = patch.model ? String(patch.model).slice(0, 100) : undefined;
+      repo.closeSessions(id);
+    }
+    const out = repo.updateConversation(id, p)!;
+    this.bus.publish('conversation.updated', { conversationId: id, conversation: out });
+    return out;
+  }
+
+  /** Chat → agent needs a folder and the user's explicit go-ahead; agent → chat takes tools away again. */
+  setMode(id: string, input: { mode: Mode; workingDir?: string; confirm?: boolean }, who: Who): Conversation {
+    const { repo } = this.d;
+    const conv = this.mustConv(id);
+    if (this.runs.has(id)) throw new WorkspaceError(409, 'busy', 'Wait for the reply to finish, or stop it, before changing mode.');
+    let text: string;
+    if (input.mode === 'agent') {
+      const profile = repo.getProfile(conv.activeProfileId);
+      if (profile && !this.adapter(profile.providerId)?.capabilities(profile).agent) throw new WorkspaceError(400, 'no_agent', `${profile.displayName} can only chat. Switch to Codex or Claude Code first.`);
+      const dir = this.checkFolder(input.workingDir ?? conv.workingDir ?? repo.getProject(conv.projectId)?.path, who);
+      if (input.confirm !== true) throw new WorkspaceError(400, 'needs_confirm', 'Agent mode lets the agent read and change files and run commands in that folder (asking you first). Confirm to continue.');
+      repo.setConversationMode(id, 'agent', dir);
+      if (!repo.getTask(id)) {
+        const firstUser = repo.listMessages(id).find((m) => m.role === 'user');
+        repo.upsertTask(id, firstUser ? plainText(firstUser).slice(0, 1000) : conv.title);
+      }
+      text = `Agent mode is on. The agent works in ${dir} and asks before running commands or changing files.`;
+    } else if (input.mode === 'chat') {
+      repo.setConversationMode(id, 'chat', conv.workingDir);
+      text = 'Back to chat mode: no commands and no file changes.';
+    } else throw new WorkspaceError(400, 'bad_mode', 'Unknown mode.');
+    const m = repo.addMessage({ conversationId: id, role: 'event', content: [{ type: 'notice', text }], status: 'complete' });
+    this.bus.publish('message.created', { conversationId: id, message: m });
+    const out = repo.getConversation(id)!;
+    this.bus.publish('conversation.updated', { conversationId: id, conversation: out });
+    return out;
+  }
+
+  checkFolder(dir: string | undefined, who: Who): string {
+    const known = who.admin ? undefined : [...this.d.repo.listProjects().map((p) => p.path), ...(this.d.knownFolders?.() ?? [])];
+    try {
+      return validateWorkingDir(dir, { dataDir: this.d.appDataDir, known });
+    } catch (e) {
+      throw new WorkspaceError(400, 'bad_folder', (e as Error).message);
+    }
+  }
+
+  // ------------------------------------------------------------------ sending
+
+  async send(conversationId: string, input: SendInput, who: Who): Promise<{ userMessage: Message; assistantMessage: Message }> {
+    const { repo } = this.d;
+    const conv = this.mustConv(conversationId);
+    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'A reply is still running. Stop it first, or add to it.');
+    const text = typeof input.text === 'string' ? input.text.trim() : '';
+    if (!text) throw new WorkspaceError(400, 'empty', 'Type a message first.');
+    if (text.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That message is too long.');
+    const profile = repo.getProfile(conv.activeProfileId) ?? this.defaultProfile(conv.projectId);
+    if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
+    if (!conv.activeProfileId) repo.updateConversation(conv.id, { activeProfileId: profile.id });
+    const { adapter, caps, model } = await this.preflight(conv, profile, input.model);
+
+    const images: RunImage[] = [];
+    const imageBlocks: ContentBlock[] = [];
+    for (const id of (input.attachmentIds ?? []).slice(0, 8)) {
+      const a = repo.getAttachment(String(id));
+      if (!a || (a.conversationId && a.conversationId !== conv.id)) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
+      if (!IMAGE_MIME.has(a.mime)) throw new WorkspaceError(400, 'bad_attachment', 'Only images can be attached.');
+      images.push({ path: a.path, mime: a.mime });
+      imageBlocks.push({ type: 'image', attachmentId: a.id, mime: a.mime, name: a.name });
+    }
+    if (images.length && !caps.images) throw new WorkspaceError(400, 'no_images', `${profile.displayName} can’t take images here.`);
+
+    const userMessage = repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text }, ...imageBlocks], status: 'complete', profileId: profile.id, providerId: profile.providerId });
+    if (conv.title === 'New conversation') repo.updateConversation(conv.id, { title: titleFrom(text) });
+    if (conv.mode === 'agent' && !repo.getTask(conv.id)) repo.upsertTask(conv.id, text.slice(0, 1000));
+    this.bus.publish('message.created', { conversationId: conv.id, message: userMessage });
+    this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: repo.getConversation(conv.id) });
+    const assistantMessage = this.startRun(repo.getConversation(conv.id)!, profile, adapter, model, text, images, userMessage.seq);
+    return { userMessage, assistantMessage };
+  }
+
+  /** Runs the last user message again, as a new reply (the earlier one stays in the history). */
+  async retry(conversationId: string, who: Who): Promise<Message> {
+    const { repo } = this.d;
+    const conv = this.mustConv(conversationId);
+    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'A reply is still running.');
+    const msgs = repo.listMessages(conversationId);
+    const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+    if (!lastUser) throw new WorkspaceError(400, 'nothing', 'There is nothing to retry.');
+    const profile = repo.getProfile(conv.activeProfileId);
+    if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
+    void who;
+    const { adapter, model } = await this.preflight(conv, profile, undefined);
+    const images: RunImage[] = [];
+    for (const b of lastUser.content) {
+      if (b.type !== 'image') continue;
+      const a = repo.getAttachment(b.attachmentId);
+      if (a) images.push({ path: a.path, mime: a.mime });
+    }
+    return this.startRun(conv, profile, adapter, model, plainText(lastUser), images, lastUser.seq);
+  }
+
+  private async preflight(conv: Conversation, profile: Profile, modelOverride: string | undefined) {
+    const adapter = this.adapter(profile.providerId);
+    if (!adapter) throw new WorkspaceError(400, 'no_adapter', `${PROVIDERS[profile.providerId]?.name ?? 'This provider'} is not available.`);
+    const caps = adapter.capabilities(profile);
+    const blocked = adapter.blocked?.(profile);
+    if (blocked) throw new WorkspaceError(400, blocked.code, blocked.message);
+    if (conv.mode === 'agent') {
+      if (!caps.agent) throw new WorkspaceError(400, 'no_agent', `${profile.displayName} can only chat. Switch the conversation to chat mode or to another agent.`);
+      if (!conv.workingDir) throw new WorkspaceError(400, 'bad_folder', 'Choose the folder the agent works in.');
+      this.checkFolder(conv.workingDir, { admin: true, name: 'engine' });
+    }
+    const model = (modelOverride ?? conv.model ?? profile.settings.defaultModel) || undefined;
+    if (model && !/^[\w.:/@[\]-]{1,100}$/.test(model)) throw new WorkspaceError(400, 'bad_model', 'That model name is not valid.');
+    const gate = checkGate(this.d.repo, profile, model);
+    if (!gate.ok) throw new WorkspaceError(409, gate.code ?? 'blocked', gate.message ?? 'Not allowed right now.');
+
+    // A CLI that is signed in with an API key would bill per token: never let that happen silently.
+    if (profile.authType === 'external_cli') {
+      const st = await this.profileStatus(profile);
+      if (st.installed === false) throw new WorkspaceError(409, 'not_installed', st.problem ?? `${PROVIDERS[profile.providerId].name} is not installed.`);
+      if (st.signedIn === false) throw new WorkspaceError(409, 'signed_out', st.problem ?? `${profile.displayName} is not signed in.`);
+      if (profile.billingType === 'subscription' && isMetered(st.billing as never) && !profile.settings.apiEnabled) {
+        throw new WorkspaceError(409, 'billing_mismatch', `${profile.displayName} is signed in with an API key, which is billed per token. Sign it in with your subscription, or allow API usage for this profile.`);
+      }
+    }
+    if (gate.warning) this.bus.publish('usage.warning', { conversationId: conv.id, profileId: profile.id, message: gate.warning });
+    return { adapter, caps, model };
+  }
+
+  private startRun(conv: Conversation, profile: Profile, adapter: AgentAdapter, model: string | undefined, text: string, images: RunImage[], userSeq: number): Message {
+    const { repo } = this.d;
+    let session = repo.currentSession(conv.id);
+    if (session && session.profileId !== profile.id) {
+      repo.closeSessions(conv.id);
+      session = undefined;
+    }
+    if (!session) {
+      session = repo.createSession({
+        conversationId: conv.id,
+        profileId: profile.id,
+        providerId: profile.providerId,
+        workingDir: conv.workingDir,
+        mode: conv.mode,
+        startSeq: userSeq - 1,
+        capabilities: adapter.capabilities(profile),
+      });
+    }
+    repo.updateSession(session.id, { status: 'running', mode: conv.mode, workingDir: conv.workingDir });
+    const msg = repo.addMessage({ conversationId: conv.id, role: 'assistant', content: [], status: 'streaming', providerId: profile.providerId, profileId: profile.id, model, sessionId: session.id });
+    const run: ActiveRun = {
+      conversationId: conv.id,
+      profile,
+      session,
+      msg,
+      abort: new AbortController(),
+      startedAt: Date.now(),
+      permissions: new Map(),
+      usage: {},
+      model,
+      newText: true,
+      dirty: false,
+      failed: false,
+    };
+    this.runs.set(conv.id, run);
+    this.bus.publish('message.created', { conversationId: conv.id, message: msg });
+    this.publishRuns();
+    this.background(
+      this.execute(run, conv, adapter, text, images, userSeq).catch((e) => {
+        if (this.disposed) this.d.log.info('workspace: a reply stopped by the shutdown could not be saved; it is marked interrupted at the next start');
+        else this.d.log.error('workspace run failed:', e);
+      }),
+    );
+    return msg;
+  }
+
+  private async execute(run: ActiveRun, conv: Conversation, adapter: AgentAdapter, text: string, images: RunImage[], userSeq: number): Promise<void> {
+    const { repo } = this.d;
+    let result: RunResult = { status: 'failed' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const session = repo.getSession(run.session.id) ?? run.session;
+      run.session = session;
+      const stateless = !adapter.capabilities(run.profile).resume;
+      let turnText = text;
+      let history: { role: 'user' | 'assistant'; text: string }[] = [];
+      if (stateless) {
+        history = repo
+          .listMessages(conv.id)
+          .filter((m) => m.seq > session.startSeq && m.seq < userSeq && (m.role === 'user' || m.role === 'assistant') && m.status !== 'error')
+          .map((m) => ({ role: m.role as 'user' | 'assistant', text: plainText(m) }))
+          .filter((h) => h.text);
+        // Providers want user/assistant turns to alternate; a user turn left without a reply joins this one.
+        history = alternate(history);
+        if (history.length && history[history.length - 1].role === 'user') turnText = history.pop()!.text + '\n\n' + turnText;
+        if (session.seedContext) {
+          if (history.length && history[0].role === 'user') history[0] = { role: 'user', text: HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + history[0].text };
+          else turnText = HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + text;
+        }
+      } else if (session.seedContext && !session.seedSent) {
+        turnText = HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + text;
+      }
+
+      let cwd = conv.workingDir;
+      if (conv.mode !== 'agent' || !cwd) {
+        cwd = path.join(this.d.dataDir, 'scratch', safeName(conv.id));
+        fs.mkdirSync(cwd, { recursive: true });
+      }
+      let apiKey: string | undefined;
+      try {
+        apiKey = run.profile.credentialRef ? await this.d.secrets.get(run.profile.credentialRef) : undefined;
+      } catch (e) {
+        this.apply(run, { type: 'error', code: 'secret', message: `The saved key could not be read: ${(e as Error).message}`, retryable: false });
+        break;
+      }
+
+      try {
+        result = await adapter.run({
+          conversationId: conv.id,
+          profile: run.profile,
+          mode: conv.mode,
+          model: run.model,
+          cwd,
+          text: turnText,
+          images,
+          history,
+          nativeSessionId: session.nativeSessionId,
+          signal: run.abort.signal,
+          emit: (e) => this.apply(run, e),
+          requestPermission: (req) => this.askPermission(run, conv, req),
+          apiKey,
+        });
+      } catch (e) {
+        if (run.abort.signal.aborted) result = { status: 'interrupted' };
+        else {
+          const code = e instanceof AdapterError ? e.code : 'adapter_error';
+          this.apply(run, { type: 'error', code, message: redactText((e as Error).message), retryable: !(e instanceof AdapterError) });
+          result = { status: 'failed' };
+        }
+      }
+      if (result.nativeSessionId && result.nativeSessionId !== session.nativeSessionId) repo.updateSession(session.id, { nativeSessionId: result.nativeSessionId });
+      if (session.seedContext && !session.seedSent && result.status !== 'failed') repo.updateSession(session.id, { seedSent: true });
+
+      if (result.sessionLost && attempt === 0 && !run.abort.signal.aborted) {
+        // Same profile, same account: start a fresh native session and give it the conversation so far.
+        repo.closeSessions(conv.id);
+        const earlier = repo.listMessages(conv.id).filter((m) => m.seq < userSeq);
+        const seed = buildReplay(earlier);
+        const fresh = repo.createSession({
+          conversationId: conv.id,
+          profileId: run.profile.id,
+          providerId: run.profile.providerId,
+          workingDir: conv.workingDir,
+          mode: conv.mode,
+          startSeq: userSeq - 1,
+          capabilities: adapter.capabilities(run.profile),
+          seedContext: seed || undefined,
+        });
+        repo.updateSession(fresh.id, { status: 'running' });
+        run.session = fresh;
+        run.msg.sessionId = fresh.id;
+        this.apply(run, { type: 'notice', text: 'The earlier session could not be reopened, so a new one was started with this conversation’s text.' });
+        continue;
+      }
+      break;
+    }
+    this.finish(run, result);
+  }
+
+  private finish(run: ActiveRun, result: RunResult): void {
+    const { repo } = this.d;
+    if (run.abort.signal.aborted && result.status === 'failed') result = { ...result, status: 'interrupted' };
+    if (run.timer) clearTimeout(run.timer);
+    for (const [id, p] of run.permissions) {
+      const b = run.msg.content[p.index];
+      if (b?.type === 'permission' && b.state === 'pending') b.state = 'expired';
+      p.reject(new Error('run ended'));
+      run.permissions.delete(id);
+    }
+    for (const b of run.msg.content) if (b.type === 'tool_call' && b.status === 'running') b.status = result.status === 'interrupted' ? 'failed' : 'completed';
+    const status = result.status === 'completed' && !run.failed ? 'complete' : result.status === 'interrupted' ? 'interrupted' : 'error';
+    if (status === 'interrupted') run.msg.content.push({ type: 'notice', text: 'Stopped.' });
+    if (status === 'error' && !run.msg.content.some((b) => b.type === 'error')) run.msg.content.push({ type: 'error', message: 'The reply failed.', retryable: true });
+
+    // Usage: what the provider reported, priced only by the provider or by the user's own prices.
+    const usage: TokenUsage = { ...run.usage };
+    if (usage.costUsd === undefined && isMetered(run.profile.billingType)) {
+      const est = estimateCost(run.profile, run.model, usage);
+      if (est !== undefined) {
+        usage.costUsd = est;
+        usage.costSource = 'estimate';
+      }
+    }
+    const hasUsage = usage.inputTokens !== undefined || usage.outputTokens !== undefined || usage.costUsd !== undefined;
+    if (hasUsage) repo.addUsage({ profileId: run.profile.id, conversationId: run.conversationId, model: run.model, billingType: run.profile.billingType, usage });
+
+    run.msg.status = status;
+    run.msg.usage = hasUsage ? usage : undefined;
+    run.msg.model = run.model;
+    repo.updateMessage(run.msg.id, { content: run.msg.content, status, usage: run.msg.usage, model: run.model, sessionId: run.msg.sessionId, error: status === 'error' ? firstError(run.msg) : undefined });
+    repo.updateSession(run.session.id, { status: result.status === 'failed' && !result.nativeSessionId && !run.session.nativeSessionId ? 'error' : 'idle' });
+    repo.touchConversation(run.conversationId);
+    this.runs.delete(run.conversationId);
+    this.bus.publish('message.updated', { conversationId: run.conversationId, message: this.d.repo.getMessage(run.msg.id) });
+    this.bus.publish('conversation.updated', { conversationId: run.conversationId, conversation: repo.getConversation(run.conversationId) });
+    if (hasUsage) this.bus.publish('usage.updated', { profileId: run.profile.id });
+    this.publishRuns();
+
+    const conv = repo.getConversation(run.conversationId);
+    if (conv?.mode === 'agent' && status !== 'interrupted') this.background(this.saveCheckpoint(conv));
+    if (Date.now() - run.startedAt > 20_000 && status !== 'interrupted') {
+      this.d.notify?.({
+        kind: 'done',
+        title: status === 'complete' ? 'Reply ready' : 'Reply failed',
+        body: `${conv?.title ?? 'Conversation'} · ${run.profile.displayName}`,
+        tag: `ws:${run.conversationId}`,
+        url: `/#c=${encodeURIComponent(run.conversationId)}`,
+      });
+    }
+  }
+
+  private readonly pending = new Set<Promise<void>>();
+
+  private background(p: Promise<void>): void {
+    this.pending.add(p);
+    void p.finally(() => this.pending.delete(p));
+  }
+
+  /** Waits for running replies and background work (checkpoints) to finish, for at most maxMs. */
+  async settle(maxMs = Infinity): Promise<void> {
+    const end = Date.now() + maxMs;
+    while (this.pending.size && Date.now() < end) {
+      const all = Promise.allSettled([...this.pending]);
+      if (maxMs === Infinity) await all;
+      else await Promise.race([all, new Promise((r) => setTimeout(r, Math.max(0, end - Date.now())).unref())]);
+    }
+  }
+
+  private async saveCheckpoint(conv: Conversation): Promise<void> {
+    try {
+      const task = this.d.repo.getTask(conv.id) ?? this.d.repo.upsertTask(conv.id, conv.title);
+      this.d.repo.addCheckpoint(task.id, await buildCheckpoint(this.d.repo, conv, this.d.repo.listMessages(conv.id)));
+      this.bus.publish('checkpoint.updated', { conversationId: conv.id });
+    } catch (e) {
+      this.d.log.warn('workspace: checkpoint failed:', (e as Error).message);
+    }
+  }
+
+  // ------------------------------------------------------------------ events from adapters
+
+  private apply(run: ActiveRun, e: AgentEvent): void {
+    const c = run.msg.content;
+    const cid = run.conversationId;
+    const changed = () => this.changed(run, true);
+    switch (e.type) {
+      case 'session.created':
+      case 'session.resumed':
+        if (e.nativeSessionId !== run.session.nativeSessionId) {
+          this.d.repo.updateSession(run.session.id, { nativeSessionId: e.nativeSessionId });
+          run.session.nativeSessionId = e.nativeSessionId;
+        }
+        break;
+      case 'message.started':
+        run.newText = true;
+        if (e.model) run.model = e.model;
+        break;
+      case 'message.delta': {
+        if (!e.text) break;
+        let idx = c.length - 1;
+        if (run.newText || c[idx]?.type !== 'text') {
+          c.push({ type: 'text', text: '' });
+          idx = c.length - 1;
+          run.newText = false;
+          this.bus.publish('block.added', { conversationId: cid, messageId: run.msg.id, index: idx, block: c[idx] });
+        }
+        (c[idx] as { text: string }).text += e.text;
+        this.bus.publish('message.delta', { conversationId: cid, messageId: run.msg.id, index: idx, text: e.text });
+        this.changed(run, false);
+        break;
+      }
+      case 'message.completed':
+        // The full text, for providers that sent no deltas for this message.
+        if (e.text && run.newText) {
+          c.push({ type: 'text', text: e.text });
+          changed();
+        }
+        run.newText = true;
+        break;
+      case 'tool.started':
+        if (c.some((b) => b.type === 'tool_call' && b.id === e.id)) break;
+        c.push({ type: 'tool_call', id: e.id, tool: e.tool, title: redactText(e.title).slice(0, 2000), input: e.input ? redactText(e.input).slice(0, 20000) : undefined, status: 'running' });
+        run.newText = true;
+        changed();
+        break;
+      case 'tool.output': {
+        const idx = c.findIndex((b) => b.type === 'tool_call' && b.id === e.id);
+        if (idx < 0) break;
+        const b = c[idx] as Extract<ContentBlock, { type: 'tool_call' }>;
+        const delta = redactText(e.delta);
+        b.output = tail((b.output ?? '') + delta, MAX_TOOL_OUTPUT);
+        this.bus.publish('tool.output', { conversationId: cid, messageId: run.msg.id, index: idx, delta });
+        this.changed(run, false);
+        break;
+      }
+      case 'tool.completed': {
+        const b = c.find((x): x is Extract<ContentBlock, { type: 'tool_call' }> => x.type === 'tool_call' && x.id === e.id);
+        if (!b) break;
+        b.status = e.status;
+        if (e.output !== undefined) b.output = tail(redactText(e.output), MAX_TOOL_OUTPUT);
+        if (e.exitCode !== undefined) b.exitCode = e.exitCode;
+        if (e.files) b.files = e.files.slice(0, 200);
+        changed();
+        break;
+      }
+      case 'diff.updated':
+        this.bus.publish('diff.updated', { conversationId: cid, diff: e.diff.slice(0, 500_000) });
+        break;
+      case 'usage.updated': {
+        const u = run.usage;
+        const add = (a: number | undefined, b: number | undefined) => (b === undefined ? a : (a ?? 0) + b);
+        u.inputTokens = add(u.inputTokens, e.usage.inputTokens);
+        u.outputTokens = add(u.outputTokens, e.usage.outputTokens);
+        u.cachedTokens = add(u.cachedTokens, e.usage.cachedTokens);
+        if (e.usage.costUsd !== undefined) {
+          u.costUsd = add(u.costUsd, e.usage.costUsd);
+          u.costSource = e.usage.costSource ?? 'provider';
+        }
+        if (e.model) run.model = e.model;
+        break;
+      }
+      case 'rate_limit.updated':
+        this.onRateLimits(run.profile.id, e.snapshot);
+        break;
+      case 'rate_limit.reached': {
+        run.failed = true;
+        if (isMetered(run.profile.billingType)) {
+          // An API rate limit (429) is short-lived: say so and let the user retry. It never pauses the profile.
+          c.push({ type: 'error', code: 'rate_limited', message: `The API is rate limiting requests: ${redactText(e.message)} Wait a moment, then retry.`, retryable: true });
+          changed();
+          break;
+        }
+        const prev = this.d.repo.getRateLimits(run.profile.id);
+        this.onRateLimits(run.profile.id, { windows: prev?.windows ?? [], plan: prev?.plan, extraUsage: prev?.extraUsage, reached: true, reachedUntil: e.resetsAt, updatedAt: Date.now() });
+        c.push({ type: 'error', code: 'limit_reached', message: redactText(e.message), retryable: false });
+        changed();
+        break;
+      }
+      case 'notice':
+        c.push({ type: 'notice', text: redactText(e.text).slice(0, 4000) });
+        run.newText = true;
+        changed();
+        break;
+      case 'error':
+        if (run.abort.signal.aborted) break; // a process ending because it was stopped is not an error
+        run.failed = true;
+        c.push({ type: 'error', message: redactText(e.message).slice(0, 4000), code: e.code, retryable: e.retryable });
+        run.newText = true;
+        changed();
+        break;
+      case 'runtime.disconnected':
+        run.failed = true;
+        c.push({ type: 'error', code: 'runtime_disconnected', message: `The agent’s program stopped: ${redactText(e.message).slice(0, 1000)}`, retryable: true });
+        changed();
+        break;
+    }
+  }
+
+  /** Saves streamed content at most every flushMs; structural changes are pushed to clients right away. */
+  private changed(run: ActiveRun, structural: boolean): void {
+    if (structural) this.bus.publish('message.updated', { conversationId: run.conversationId, message: { ...run.msg, content: run.msg.content } });
+    run.dirty = true;
+    if (run.timer) return;
+    run.timer = setTimeout(() => {
+      run.timer = undefined;
+      if (!run.dirty || !this.runs.has(run.conversationId)) return;
+      run.dirty = false;
+      this.d.repo.updateMessage(run.msg.id, { content: run.msg.content, model: run.model });
+    }, this.d.flushMs ?? 400);
+  }
+
+  onRateLimits(profileId: string, snap: RateLimitSnapshot): void {
+    this.d.repo.setRateLimits(profileId, snap);
+    this.bus.publish('rate_limits.updated', { profileId, snapshot: snap });
+    const policy = getPolicy(this.d.repo);
+    const profile = this.d.repo.getProfile(profileId);
+    if (!profile) return;
+    const top = snap.windows.reduce((m, w) => Math.max(m, w.usedPercent), 0);
+    const level = snap.reached ? 'reached' : top >= policy.notifyAtPercent ? 'near' : '';
+    const key = `${level}:${snap.windows.map((w) => w.resetsAt ?? '').join(',')}`;
+    if (!level || this.limitNotified.get(profileId) === key) return;
+    if (level === 'reached' && !policy.notifyOnExhausted) return;
+    this.limitNotified.set(profileId, key);
+    this.d.notify?.({
+      kind: 'limit',
+      title: level === 'reached' ? `${profile.displayName}: usage limit reached` : `${profile.displayName}: ${Math.round(top)}% used`,
+      body: level === 'reached' ? 'New turns on this profile are paused until the limit resets.' : 'You are close to this plan’s usage limit.',
+      tag: `limit:${profileId}`,
+      url: '/#usage',
+    });
+  }
+
+  // ------------------------------------------------------------------ permissions
+
+  private askPermission(run: ActiveRun, conv: Conversation, req: PermissionRequest): Promise<PermissionDecision> {
+    const c = run.msg.content;
+    if (conv.mode !== 'agent') {
+      c.push({ type: 'notice', text: `${CHAT_DENY} (Declined: ${redactText(req.title).slice(0, 200)})` });
+      this.changed(run, true);
+      return Promise.resolve('deny');
+    }
+    if (run.abort.signal.aborted) return Promise.reject(new Error('stopped'));
+    // Unique per request, even if a provider reuses its own ids across restarts.
+    const id = `${String(req.id).slice(0, 150) || 'perm'}~${crypto.randomBytes(4).toString('hex')}`;
+    const options = req.options.filter((o): o is PermissionDecision => o === 'allow' || o === 'allow-session' || o === 'deny');
+    if (!options.includes('deny')) options.push('deny');
+    c.push({
+      type: 'permission',
+      id,
+      kind: req.kind,
+      title: redactText(req.title).slice(0, 2000),
+      detail: req.detail ? redactText(req.detail).slice(0, 20000) : undefined,
+      cwd: req.cwd,
+      state: 'pending',
+      options,
+    });
+    const index = c.length - 1;
+    run.newText = true;
+    this.d.repo.logPermission({ id, conversationId: conv.id, profileId: run.profile.id, kind: req.kind, summary: redactText(req.title).slice(0, 500) });
+    this.changed(run, true);
+    this.d.notify?.({
+      kind: 'approval',
+      title: 'Approval needed',
+      body: `${redactText(req.title).slice(0, 140)} · ${conv.title}`,
+      tag: `perm:${conv.id}`,
+      url: `/#c=${encodeURIComponent(conv.id)}`,
+    });
+    const answer = new Promise<PermissionDecision>((resolve, reject) => {
+      run.permissions.set(id, { resolve, reject, index });
+    });
+    this.publishRuns(); // now that the request is pending, so the run shows as waiting
+    return answer;
+  }
+
+  decidePermission(conversationId: string, permissionId: string, decision: unknown, who: Who): void {
+    const run = this.runs.get(conversationId);
+    const p = run?.permissions.get(permissionId);
+    if (!run || !p) throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
+    const b = run.msg.content[p.index];
+    if (b?.type !== 'permission') throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
+    if (decision !== 'allow' && decision !== 'allow-session' && decision !== 'deny') throw new WorkspaceError(400, 'bad_decision', 'Unknown answer.');
+    if (!b.options.includes(decision)) throw new WorkspaceError(400, 'bad_decision', 'That answer isn’t offered for this request.');
+    b.state = decision === 'deny' ? 'denied' : 'allowed';
+    b.decision = decision;
+    run.permissions.delete(permissionId);
+    this.d.repo.decidePermission(permissionId, decision, who.name);
+    p.resolve(decision);
+    this.changed(run, true);
+    this.publishRuns();
+  }
+
+  // ------------------------------------------------------------------ interrupt and steer
+
+  interrupt(conversationId: string): boolean {
+    const run = this.runs.get(conversationId);
+    if (!run) return false;
+    run.abort.abort();
+    for (const [id, p] of run.permissions) {
+      const b = run.msg.content[p.index];
+      if (b?.type === 'permission') b.state = 'expired';
+      p.reject(new Error('stopped'));
+      run.permissions.delete(id);
+    }
+    this.changed(run, true);
+    return true;
+  }
+
+  async steer(conversationId: string, text: string): Promise<Message> {
+    const run = this.runs.get(conversationId);
+    if (!run) throw new WorkspaceError(409, 'not_running', 'Nothing is running to add to. Send it as a new message.');
+    const adapter = this.adapter(run.profile.providerId);
+    const t = String(text ?? '').trim();
+    if (!t) throw new WorkspaceError(400, 'empty', 'Type something first.');
+    if (t.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That message is too long.');
+    if (!adapter?.steer || !adapter.capabilities(run.profile).steer || !run.session.nativeSessionId) {
+      throw new WorkspaceError(409, 'no_steer', `${run.profile.displayName} can’t take input while it works. Wait, or stop it and send again.`);
+    }
+    const ok = await adapter.steer(run.profile, run.session.nativeSessionId, t);
+    if (!ok) throw new WorkspaceError(409, 'no_steer', 'The agent did not accept the extra input (its turn may have just ended).');
+    const m = this.d.repo.addMessage({ conversationId, role: 'user', content: [{ type: 'text', text: t }, { type: 'notice', text: 'Added while the agent was working.' }], status: 'complete', profileId: run.profile.id, providerId: run.profile.providerId });
+    this.bus.publish('message.created', { conversationId, message: m });
+    return m;
+  }
+
+  // ------------------------------------------------------------------ switching profiles (handoff)
+
+  async previewSwitch(conversationId: string, toProfileId: string, strategy?: HandoffStrategy): Promise<HandoffPreview> {
+    const { repo } = this.d;
+    const conv = this.mustConv(conversationId);
+    const to = repo.getProfile(toProfileId);
+    if (!to) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
+    return previewHandoff(repo, conv, repo.getProfile(conv.activeProfileId), to, strategy);
+  }
+
+  /** Moves the conversation to another profile with the text the user saw (and maybe edited) in the preview. */
+  async switchProfile(conversationId: string, input: { toProfileId: string; strategy?: HandoffStrategy; text?: string; model?: string; confirm?: boolean }, who: Who): Promise<Conversation> {
+    const { repo } = this.d;
+    const conv = this.mustConv(conversationId);
+    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'Wait for the reply to finish, or stop it, before switching.');
+    const to = repo.getProfile(input.toProfileId);
+    if (!to) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
+    const adapter = this.adapter(to.providerId);
+    if (!adapter) throw new WorkspaceError(400, 'no_adapter', 'That provider is not available.');
+    if (conv.mode === 'agent' && !adapter.capabilities(to).agent) throw new WorkspaceError(400, 'no_agent', `${to.displayName} can only chat. Switch this conversation to chat mode first.`);
+    const from = repo.getProfile(conv.activeProfileId);
+    const model = input.model ? String(input.model).slice(0, 100) : undefined;
+    if (model && !/^[\w.:/@[\]-]{1,100}$/.test(model)) throw new WorkspaceError(400, 'bad_model', 'That model name is not valid.');
+    const hasMessages = repo.listMessages(conversationId).some((m) => m.role === 'user' || m.role === 'assistant');
+
+    if (!hasMessages) {
+      repo.closeSessions(conversationId);
+      const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model })!;
+      this.bus.publish('conversation.updated', { conversationId, conversation: out });
+      return out;
+    }
+    const preview = await previewHandoff(repo, conv, from, to, input.strategy);
+    if (preview.strategy === 'native') {
+      const out = repo.updateConversation(conversationId, { model })!;
+      this.bus.publish('conversation.updated', { conversationId, conversation: out });
+      return out;
+    }
+    if (input.confirm !== true) throw new WorkspaceError(400, 'needs_confirm', 'Review what will be sent to the other profile, then confirm.');
+    const text = typeof input.text === 'string' ? input.text.slice(0, MAX_TEXT) : preview.text;
+
+    const lastSeq = repo.listMessages(conversationId).reduce((m, x) => Math.max(m, x.seq), 0);
+    repo.closeSessions(conversationId);
+    repo.createSession({
+      conversationId,
+      profileId: to.id,
+      providerId: to.providerId,
+      workingDir: conv.workingDir,
+      mode: conv.mode,
+      startSeq: lastSeq + 1,
+      capabilities: adapter.capabilities(to),
+      seedContext: text.trim() || undefined,
+    });
+    if (preview.strategy === 'checkpoint' && preview.checkpoint) {
+      const task = repo.getTask(conversationId) ?? repo.upsertTask(conversationId, preview.checkpoint.objective);
+      repo.addCheckpoint(task.id, preview.checkpoint);
+    }
+    const m = repo.addMessage({
+      conversationId,
+      role: 'event',
+      status: 'complete',
+      content: [
+        {
+          type: 'handoff',
+          strategy: preview.strategy,
+          fromProfileId: from?.id,
+          toProfileId: to.id,
+          fromLabel: from?.displayName,
+          toLabel: to.displayName,
+          newSession: true,
+          contextChars: text.length,
+          note:
+            (preview.strategy === 'checkpoint' ? 'A checkpoint summary' : 'The recent conversation text') +
+            ` (${text.length.toLocaleString()} characters) will be sent with the next message. Nothing else was carried over.`,
+        },
+      ],
+      profileId: to.id,
+      providerId: to.providerId,
+    });
+    void who;
+    const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model })!;
+    this.bus.publish('message.created', { conversationId, message: m });
+    this.bus.publish('conversation.updated', { conversationId, conversation: out });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ attachments
+
+  addAttachment(conversationId: string | undefined, name: string, mime: string, data: Buffer): { id: string; name: string; mime: string; size: number } {
+    if (!IMAGE_MIME.has(mime)) throw new WorkspaceError(415, 'bad_type', 'Attach a PNG, JPEG, GIF or WebP image.');
+    if (!looksLike(mime, data)) throw new WorkspaceError(415, 'bad_type', 'That file is not the image type it says it is.');
+    if (conversationId) this.mustConv(conversationId);
+    const dir = path.join(this.d.dataDir, 'attachments');
+    fs.mkdirSync(dir, { recursive: true });
+    const ext = mime.split('/')[1].replace('jpeg', 'jpg');
+    const file = path.join(dir, `${crypto.randomUUID()}.${ext}`);
+    fs.writeFileSync(file, data);
+    const clean = name.replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || `image.${ext}`;
+    const id = this.d.repo.addAttachment({ conversationId, name: clean, mime, size: data.length, path: file });
+    return { id, name: clean, mime, size: data.length };
+  }
+
+  // ------------------------------------------------------------------ helpers
+
+  private mustConv(id: string): Conversation {
+    const c = this.d.repo.getConversation(id);
+    if (!c) throw new WorkspaceError(404, 'not_found', 'That conversation no longer exists.');
+    return c;
+  }
+
+  private publishRuns(): void {
+    this.bus.publish('runs.updated', { runs: this.activeRuns() });
+  }
+
+  private disposed = false;
+
+  dispose(): void {
+    this.disposed = true;
+    for (const r of this.runs.values()) r.abort.abort();
+    for (const a of Object.values(this.d.adapters)) a?.dispose();
+  }
+
+  /** Like dispose, but first lets the stopped replies record that they were stopped (for at most maxMs). */
+  async shutdown(maxMs = 3000): Promise<void> {
+    this.disposed = true;
+    for (const r of this.runs.values()) r.abort.abort();
+    await this.settle(maxMs);
+    for (const a of Object.values(this.d.adapters)) a?.dispose();
+  }
+}
+
+export function plainText(m: Message): string {
+  return m.content
+    .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n\n')
+    .trim();
+}
+
+function firstError(m: Message): string | undefined {
+  const e = m.content.find((b): b is Extract<ContentBlock, { type: 'error' }> => b.type === 'error');
+  return e?.message;
+}
+
+function titleFrom(text: string): string {
+  const line = text.split(/\r?\n/).find((l) => l.trim()) ?? text;
+  const t = line.replace(/\s+/g, ' ').trim();
+  return t.length > 60 ? t.slice(0, 57) + '…' : t;
+}
+
+function tail(s: string, n: number): string {
+  return s.length > n ? '…' + s.slice(s.length - n) : s;
+}
+
+function safeName(id: string): string {
+  return id.replace(/[^a-zA-Z0-9-]/g, '');
+}
+
+/** Merges consecutive same-role turns (user/assistant must alternate, starting with the user). */
+function alternate(h: { role: 'user' | 'assistant'; text: string }[]): { role: 'user' | 'assistant'; text: string }[] {
+  const out: { role: 'user' | 'assistant'; text: string }[] = [];
+  for (const x of h) {
+    const last = out[out.length - 1];
+    if (last && last.role === x.role) last.text += '\n\n' + x.text;
+    else out.push({ ...x });
+  }
+  while (out.length && out[0].role !== 'user') out.shift();
+  return out;
+}
+
+function looksLike(mime: string, b: Buffer): boolean {
+  if (mime === 'image/png') return b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (mime === 'image/jpeg') return b[0] === 0xff && b[1] === 0xd8;
+  if (mime === 'image/gif') return b.subarray(0, 4).toString('latin1') === 'GIF8';
+  if (mime === 'image/webp') return b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP';
+  return false;
+}

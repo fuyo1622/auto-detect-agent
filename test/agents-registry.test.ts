@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { CodexProbe } from '../src/agents/codex-rpc.ts';
-import { Agents, type RemoteChange, type TailscaleLike } from '../src/agents/registry.ts';
+import { Agents, type RemoteChange, type TailscaleLike, type VersionChange } from '../src/agents/registry.ts';
+import { fetchLatest, lastLines, runUpdater } from '../src/agents/updates.ts';
 import { loadConfig } from '../src/config.ts';
 import type { CliResult } from '../src/launch.ts';
 import { Store } from '../src/store.ts';
@@ -16,7 +19,7 @@ import { baseView, memoryLog, tempDir } from './helpers.ts';
 
 type Answer = Partial<CliResult> | ((args: string[]) => Partial<CliResult>);
 
-function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[] } = {}) {
+function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error> } = {}) {
   const dir = tempDir(t);
   const cfg = loadConfig(path.join(dir, 'no-config.json'));
   cfg.paths.claudeJson = path.join(dir, '.claude.json');
@@ -78,8 +81,17 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
   };
   const store = new Store(path.join(dir, 'state.json'), cfg.defaults);
   const sessions = [baseView({ key: 'a', agent: 'claude', rc: { expected: true, state: 'on' } }), baseView({ key: 'b', agent: 'claude', rc: { expected: false, state: 'off' } })];
-  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, isScratch: () => false });
-  return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store };
+  // Newest versions: the installed ones, unless a test says otherwise.
+  const newest: Record<string, string | Error> = { '@anthropic-ai/claude-code@latest': '2.1.328', '@openai/codex@latest': '0.160.0', '@opencode/cli@latest': '2.3.2', ...opts.latest };
+  const asked: string[] = [];
+  const fetchLatest = async (pkg: string, tag: string) => {
+    asked.push(`${pkg}@${tag}`);
+    const v = newest[`${pkg}@${tag}`];
+    if (v instanceof Error) throw v;
+    return v;
+  };
+  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, fetchLatest, isScratch: () => false });
+  return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked };
 }
 
 test('every installed agent: version, plan, quota, remote control and actions', async (t) => {
@@ -142,7 +154,7 @@ test('Codex: versions with the Windows daemon bug are told to update', async (t)
   await agents.refresh();
   assert.deepEqual(probed, [['app-server', 'proxy'], ['app-server']]);
   assert.match(agents.get('codex')!.remote.detail!, /update it to 0\.157\.1/);
-  assert.deepEqual(agents.get('codex')!.actions, ['refresh'], 'no Turn on button that would fail');
+  assert.deepEqual(agents.get('codex')!.actions, ['refresh', 'update'], 'no Turn on button that would fail; an Update button instead');
 });
 
 test('not signed in: shown as a problem with what to run', async (t) => {
@@ -266,4 +278,136 @@ test('folders: trusted by each agent, started from here, existing only, newest f
   const after = agents.folders();
   assert.equal(after[0].path, launched, 'started from here just now: first');
   assert.deepEqual(after[0].trustedBy, []);
+});
+
+// ---------------------------------------------------------------- updates
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+
+test('updates: a newer version is offered; the newest one is not; Antigravity can only check for itself', async (t) => {
+  const { agents, asked } = setup(t, { latest: { '@openai/codex@latest': '0.180.0' } });
+  await agents.refresh();
+  await settle();
+  const codex = agents.get('codex')!;
+  assert.deepEqual(codex.update, { latest: '0.180.0', available: true, state: 'idle' });
+  assert.ok(codex.actions.includes('update'));
+  assert.equal(agents.get('claude')!.update!.available, false);
+  assert.ok(!agents.get('claude')!.actions.includes('update'), 'nothing to do');
+  const agy = agents.get('antigravity')!;
+  assert.deepEqual([agy.update!.latest, agy.update!.available], [undefined, false]);
+  assert.ok(agy.actions.includes('update'), 'its own updater is the check');
+  assert.deepEqual(asked.sort(), ['@anthropic-ai/claude-code@latest', '@openai/codex@latest', '@opencode/cli@latest']);
+  await agents.refresh();
+  assert.equal(asked.length, 3, 'not asked again on every check');
+});
+
+test('updates: Claude Code follows its own channel; a failed lookup breaks nothing; lookups can be turned off', async (t) => {
+  const a = setup(t, { latest: { '@anthropic-ai/claude-code@stable': '2.1.400', '@openai/codex@latest': new Error('offline') } });
+  a.cfg.paths.claudeHome = path.join(a.dir, 'claude-home');
+  fs.mkdirSync(a.cfg.paths.claudeHome);
+  fs.writeFileSync(path.join(a.cfg.paths.claudeHome, 'settings.json'), JSON.stringify({ autoUpdatesChannel: 'stable' }));
+  await a.agents.refresh();
+  await settle();
+  assert.equal(a.agents.get('claude')!.update!.latest, '2.1.400');
+  assert.equal(a.agents.get('codex')!.update!.latest, undefined);
+  assert.equal(a.agents.get('codex')!.problem, undefined);
+
+  const b = setup(t);
+  b.cfg.checkUpdates = false;
+  await b.agents.refresh(true);
+  await settle();
+  assert.deepEqual(b.asked, []);
+});
+
+test('updating runs the vendor’s own command, shows it running, and reports the version change once', async (t) => {
+  let installed = '0.160.0';
+  let finish = () => {};
+  const { agents, ran, answers } = setup(t, { latest: { '@openai/codex@latest': '0.180.0' }, answers: { 'codex.exe --version': () => ({ stdout: `codex-cli ${installed}` }) } });
+  await agents.refresh();
+  await settle();
+  const changes: VersionChange[] = [];
+  agents.on('version-changed', (c: VersionChange) => changes.push(c));
+  let staleDone = false;
+  agents.on('update', () => (staleDone ||= agents.get('codex')!.update!.state === 'done' && agents.get('codex')!.version !== '0.180.0'));
+  const gate = new Promise<void>((r) => (finish = r));
+  answers['codex.exe update'] = { stdout: 'Update ran successfully!' };
+  const run = agents['runUpdate'];
+  (agents as any).runUpdate = async (file: string, args: string[]) => {
+    const r = await run(file, args);
+    await gate;
+    installed = '0.180.0';
+    return r;
+  };
+  const work = agents.update('codex');
+  await settle();
+  assert.equal(agents.get('codex')!.update!.state, 'running');
+  assert.ok(!agents.get('codex')!.actions.includes('update'));
+  await assert.rejects(agents.update('codex'), /already being updated/);
+  await agents.refresh();
+  assert.equal(agents.get('codex')!.update!.state, 'running', 'a check meanwhile does not hide it');
+  finish();
+  assert.equal(await work, 'Codex was updated from 0.160.0 to 0.180.0.');
+  const codex = agents.get('codex')!;
+  assert.deepEqual([codex.version, codex.update!.state, codex.update!.available], ['0.180.0', 'done', false]);
+  assert.ok(!codex.actions.includes('update'));
+  assert.deepEqual(changes, [{ id: 'codex', name: 'Codex', from: '0.160.0', to: '0.180.0' }]);
+  assert.equal(staleDone, false, 'never "done" next to the old version');
+  assert.equal(ran.filter((r) => r === 'codex.exe update').length, 1);
+});
+
+test('updating: an error, no change, and "already the newest" each say so', async (t) => {
+  const { agents, answers } = setup(t, { latest: { '@openai/codex@latest': '0.180.0' }, answers: { 'agy.exe update': { stdout: 'Already up to date' } } });
+  await agents.refresh();
+  await settle();
+  answers['codex.exe update'] = { code: 1, stderr: '\u001b[31mError:\u001b[0m no route to host' };
+  await assert.rejects(agents.update('codex'), /could not be updated: Error: no route to host.*codex update/);
+  answers['codex.exe update'] = { code: null, stdout: 'Downloading 40%', error: 'it is still not finished after 20 minutes', stillRunning: true };
+  await assert.rejects(agents.update('codex'), (e: Error) => /still running, so wait/.test(e.message) && !/could not be updated/.test(e.message));
+  assert.equal(agents.get('codex')!.update!.state, 'failed');
+  assert.ok(agents.get('codex')!.actions.includes('update'), 'can be tried again');
+  answers['codex.exe update'] = { code: 0, stdout: 'Nothing to do' };
+  await assert.rejects(agents.update('codex'), /still 0\.160\.0.*Nothing to do/);
+  assert.equal(await agents.update('antigravity'), 'Antigravity 1.5.27 is already the newest version.');
+});
+
+test('a version that changed outside Agent Monitor is noticed too', async (t) => {
+  const { agents, answers, cfg } = setup(t);
+  await agents.refresh();
+  const changes: VersionChange[] = [];
+  agents.on('version-changed', (c: VersionChange) => changes.push(c));
+  answers['claude.exe --version'] = { stdout: '2.1.400 (Claude Code)' };
+  fs.utimesSync(cfg.agents.claude!.command!, new Date(), new Date(Date.now() + 60_000)); // a new file
+  await agents.refresh();
+  assert.deepEqual(changes, [{ id: 'claude', name: 'Claude Code', from: '2.1.328', to: '2.1.400' }]);
+});
+
+test('looking up a version: only the package name is sent, and only a real version is accepted', async (t) => {
+  const seen: string[] = [];
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    if (req.url!.includes('moved')) return res.writeHead(302, { Location: 'http://127.0.0.1:1/' }).end();
+    if (req.url!.includes('missing')) return res.writeHead(404).end('{}');
+    res.end(JSON.stringify({ latest: '0.180.0', beta: '1.0.0-beta.2', odd: '1.0.0; rm -rf', list: ['1.0.0'] }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  assert.equal(await fetchLatest(base, '@openai/codex', 'latest'), '0.180.0');
+  assert.equal(seen[0], 'GET /-/package/@openai%2Fcodex/dist-tags');
+  assert.equal(await fetchLatest(base, 'x', 'beta'), '1.0.0-beta.2');
+  for (const tag of ['odd', 'list', 'none']) assert.equal(await fetchLatest(base, 'x', tag), undefined, tag);
+  await assert.rejects(fetchLatest(base, 'missing', 'latest'), /404/);
+  await assert.rejects(fetchLatest(base, 'moved', 'latest'));
+  await assert.rejects(fetchLatest('http://registry.example.com', 'x', 'latest'), /https/);
+});
+
+test('an updater that asks a question gets no input, one that hangs is reported and not killed', async () => {
+  const node = process.execPath;
+  const asks = await runUpdater(node, ['-e', "process.stdin.on('data',()=>{}).on('end',()=>{console.log('no answer');process.exit(3)})"]);
+  assert.deepEqual([asks.code, asks.stdout.trim()], [3, 'no answer']);
+  const slow = await runUpdater(node, ['-e', "setTimeout(()=>{},1500)"], 200);
+  assert.equal(slow.code, null);
+  assert.match(slow.error!, /still not finished/);
+  assert.match((await runUpdater('C:\\nope\\missing.exe', [])).error!, /ENOENT/);
+  assert.equal(lastLines({ stdout: 'a\r\u001b[32m50%\u001b[0m\r100%\nDone   now\n', stderr: '' }, 2), '100% Done now');
 });

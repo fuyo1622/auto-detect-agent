@@ -1,0 +1,94 @@
+# Universal AI Workspace — MVP v1 checklist
+
+The working checklist for the MVP, kept so work can resume in a later session. Update it whenever something
+changes.
+
+Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note) · `[ ]` not done.
+Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
+monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
+
+Last updated 2026-12-24, version 0.6.0. `npm test`: 216/216. `npm run e2e:workspace:exe`: 41/41.
+`npm run e2e:exe`: 40/40. On a very busy PC some tests time out; run them again alone before looking for a bug.
+
+## Phase A — Foundation
+
+| | Item | Evidence |
+|---|---|---|
+| [x] | Repository inspected, test baseline recorded (0.4.0: 162 tests, all passing) | U |
+| [x] | Provider capability matrix | [architecture/provider-capabilities.md](architecture/provider-capabilities.md) |
+| [x] | Separate concepts: provider, account, service, profile, auth method, billing, runtime, session, conversation, task | `src/workspace/types.ts`, DB schema |
+| [x] | SQLite persistence (`node:sqlite`, no new native dependency), versioned migrations, backup before upgrade, newer DB refused | U (`ws-units`) |
+| [x] | Upgrade from 0.4.0 keeps config, paired devices and session history (`state.json` untouched, workspace in its own DB) | U (`server.test`, `ws-units`), M |
+| [x] | Adapter interface with optional capabilities and normalized events | `adapters/types.ts`, U |
+| [x] | Secrets never in the DB in plain text (DPAPI store) | U (`ws-server`: scans every data file for the key) |
+
+## Phase B — Functional chat
+
+| | Item | Evidence |
+|---|---|---|
+| [x] | Unified chat UI: sidebar (new, search, projects, active, pinned, recent, archived, accounts, usage, import, settings), header, messages, composer | B, L |
+| [x] | Persistence of conversations, messages, drafts (per conversation, in the browser) | U, B |
+| [x] | Streaming with reconnect and replay (SSE, epoch + sequence, reset after a restart) | U, B |
+| [x] | Provider, profile, model and billing labels on every reply | B, L 2026-12-21 |
+| [x] | Real subscription-backed integration: Codex with a ChatGPT login | L 2026-12-21 (Plus) |
+| [~] | Claude Code headless chat (opt-in) | U, B, S. Live check blocked: the Claude Code login on this PC has expired |
+| [~] | Optional API integrations: OpenAI-compatible and Anthropic (official SDK, server-side fallback on by default) | U against local servers. No live call (needs a key and paid usage) |
+| [x] | Markdown, syntax highlighting, copy code, tables, math (MathML), collapsible tool output, timestamps | U (`ws-units`), B, L |
+| [x] | Stop, Retry, auto-scroll that respects manual scrolling, "Latest" button | B, L |
+| [x] | Untrusted Markdown can't inject HTML or script (allowlist test) | U |
+| [x] | Image attachments (byte-checked; only for providers that take images) | U |
+
+## Phase C — Coding agent
+
+| | Item | Evidence |
+|---|---|---|
+| [x] | Working-directory selection: known folders, typed path (PC only), unsafe folders refused, phones limited to known folders | U, B, L |
+| [x] | Codex agent mode: commands, streamed output, exit codes | L 2026-12-21, U, B |
+| [x] | Approvals: ask before anything not read-only by default; "auto inside the folder" opt-in with confirmation | L 2026-12-21 (Allow once), U |
+| [x] | Codex file-change approvals | L 2026-12-24 (Allow once, Codex 0.180.0), U, B |
+| [~] | Claude Code agent mode through the permission MCP server (Allow once / Deny) | U, B (real MCP server and bridge, stand-in CLI). Not live (login expired) |
+| [x] | Claude Code terminal fallback (Remote Control) | M (0.4.0 launcher), button in the new-conversation form |
+| [x] | Tool-execution UI: tool cards, permission cards, "Needs approval" in the sidebar, push to phones | U, B, L |
+| [~] | Interrupt (Stop) and steer ("Add to turn") | Stop: L 2026-12-24 (Codex, then continued the conversation), U, B. Steer: S, not live |
+| [x] | Resume: native session resume after a service restart | L 2026-12-21 (Codex `thread/resume`), U |
+| [x] | Git status and diff, including new files | U, B |
+
+## Phase D — Unified workspace
+
+| | Item | Evidence |
+|---|---|---|
+| [x] | Chat → agent transition in the same conversation, with folder and confirmation | U |
+| [x] | Manual provider/profile switching with preview, editable context, consent; sent exactly once | U, B |
+| [x] | Checkpoint handoff (objective, requirements, constraints, decisions, completed, failed, remaining, files, git, tests, next action), saved after each agent turn | U, B |
+| [~] | Multi-account profiles: create, rename, remove, default, per-project default, choose per conversation, isolated config folders | U, B. Isolation not verified with two real logins |
+| [x] | Usage dashboard: tokens, cost (or unavailable), plan limits, budgets, policy, resume | U, L (Codex limits) |
+| [x] | Budgets and policy: API off by default, daily/monthly budgets with the user's prices, notify near limits, pause when exhausted, optional resume after reset | U |
+| [x] | Background execution and reconnect: replies run in the service; stopped cleanly at shutdown | U, B |
+
+## Phase E — Polish
+
+| | Item | Evidence |
+|---|---|---|
+| [x] | Responsive layout: desktop, overlay panel at 900–1199px, drawer below 900px, 16px inputs on phones | B (390×844), manual check at 375×812 and 1024 |
+| [x] | PWA: service worker caches the workspace files; the monitor PWA still works | M, B |
+| [~] | iPhone PWA on a real device | Not checked (needs the phone) |
+| [x] | Errors and empty states (no profiles, signed out, limits, folder errors, offline banner) | B, manual |
+| [x] | Keyboard shortcuts (Enter, Shift+Enter, Esc, Ctrl+K, Alt+N, Alt+↑/↓, Ctrl+/, Ctrl+J, ?) | manual |
+| [x] | Accessibility basics: labels, roles, focus trap in dialogs, live region, aria-current | manual |
+| [x] | Light and dark themes (system or chosen) | manual |
+| [x] | Migration verification | U |
+| [x] | Packaging: `npm run build` bundles the workspace into `AgentMonitor.exe` | build output (see the final report) |
+| [x] | Docs: README, architecture docs, this checklist, roadmap | — |
+
+## After the MVP
+
+| | Item | Evidence |
+|---|---|---|
+| [~] | Program updates from the app: installed and newest version, Update with confirmation (PC only), new models without a restart | U, B with a stand-in updater. Real versions looked up 2026-12-24; `codex update` run for real in a terminal, the others not |
+
+## Still to verify (needs the user)
+
+1. Claude Code live: renew the login (`claude auth login`), then send one chat turn and one agent turn.
+2. API providers live: put a key in a profile, allow API usage, send one short message (paid).
+3. A second Codex or Claude Code login in an isolated profile.
+4. The PWA on the iPhone: open the workspace, send a message, answer an approval from a push notification.

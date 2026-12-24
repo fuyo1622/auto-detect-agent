@@ -4,12 +4,12 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { Config } from '../config.ts';
+import { NODE_FOR_SCRIPTS, type Config } from '../config.ts';
 import { runCli, type CliResult } from '../launch.ts';
 import type { Logger } from '../log.ts';
 import type { Store } from '../store.ts';
 import type { TailscaleStatus } from '../tailscale.ts';
-import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type AgentStatus, type FolderOption, type ModelOption, type QuotaWindow, type SessionView } from '../types.ts';
+import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type AgentStatus, type AgentUpdate, type FolderOption, type ModelOption, type QuotaWindow, type SessionView } from '../types.ts';
 import { baseName, normPath, readJsonFile } from '../util.ts';
 import { probeCodex, type CodexProbe } from './codex-rpc.ts';
 import { AGENTS, CLAUDE_MODELS, findProgram, parseVersion, versionLess } from './defs.ts';
@@ -26,6 +26,7 @@ import {
   parseOpencodePair,
   parseOpencodeService,
 } from './parse.ts';
+import { fetchLatest, lastLines, runUpdater, UPDATERS } from './updates.ts';
 
 export type Runner = (file: string, args: string[], timeoutMs?: number) => Promise<CliResult>;
 export type CodexProber = (exe: string, args: string[], timeoutMs?: number) => Promise<CodexProbe>;
@@ -46,6 +47,8 @@ export interface AgentsDeps {
   sessions?: () => SessionView[];
   run?: Runner;
   probeCodex?: CodexProber;
+  /** Looks up the newest version of an npm package. */
+  fetchLatest?: (pkg: string, tag: string) => Promise<string | undefined>;
   /** Folders not worth offering (temp and scratch folders). Tests replace it, since their folders are in temp. */
   isScratch?: (p: string) => boolean;
 }
@@ -60,16 +63,27 @@ export interface RemoteChange {
   expected: boolean;
 }
 
+/** The installed version changed, by an update from here or by the user or the program itself. */
+export interface VersionChange {
+  id: AgentId;
+  name: string;
+  from: string;
+  to: string;
+}
+
 /** Codex releases before this can't start the remote-control daemon on Windows (openai/codex#44503). */
 export const CODEX_REMOTE_MIN = '0.157.1';
 const MODELS_TTL_MS = 6 * 3600_000;
 const FOLDERS_TTL_MS = 30_000;
 const EXPECT_CHANGE_MS = 3 * 60_000;
+const LATEST_TTL_MS = 6 * 3600_000;
+const LATEST_RETRY_MS = 30 * 60_000;
 
 export class Agents extends EventEmitter {
   list: AgentStatus[] = [];
   private readonly d: AgentsDeps;
   private readonly run: Runner;
+  private readonly runUpdate: Runner;
   private readonly probe: CodexProber;
   private refreshing: Promise<void> | undefined;
   private again = false;
@@ -81,12 +95,16 @@ export class Agents extends EventEmitter {
   /** Agent -> until when a remote-control change is ours (from an action), not a drop. */
   private readonly expectChange = new Map<AgentId, number>();
   private opencodePort: number | undefined;
+  private readonly latest = new Map<AgentId, { at: number; version?: string }>();
+  private readonly updates = new Map<AgentId, Pick<AgentUpdate, 'state' | 'message' | 'at'>>();
 
   constructor(d: AgentsDeps) {
     super();
     this.d = d;
-    this.run = d.run ?? runCli;
-    this.probe = d.probeCodex ?? probeCodex;
+    // A .js/.mjs program is a stand-in (tests and dry-run copies): run it with Node.
+    this.run = d.run ?? ((file, args, ms) => runCli(...viaNode(file, args), ms));
+    this.runUpdate = d.run ?? ((file, args, ms) => runUpdater(...viaNode(file, args), ms));
+    this.probe = d.probeCodex ?? ((exe, args, ms) => probeCodex(...viaNode(exe, args), ms));
     this.list = this.enabled().map((id) => ({ ...blank(id, Date.now()), pending: true }));
   }
 
@@ -116,6 +134,7 @@ export class Agents extends EventEmitter {
       if (Date.now() - this.lastForcedAt < 10_000 && this.refreshing) return this.refreshing;
       this.lastForcedAt = Date.now();
     }
+    void this.lookUpLatest(force);
     if (this.refreshing) {
       this.again = true;
       return this.refreshing;
@@ -193,6 +212,106 @@ export class Agents extends EventEmitter {
     return link;
   }
 
+  // ------------------------------------------------------------- updates
+
+  updating(id: AgentId): boolean {
+    return this.updates.get(id)?.state === 'running';
+  }
+
+  /** Open terminal sessions of this agent: they keep the old version until they are restarted. */
+  openSessions(id: AgentId): number {
+    return (this.d.sessions?.() ?? []).filter((s) => s.agent === id && s.alive).length;
+  }
+
+  /** The vendor's own command, e.g. "codex update". */
+  updateCommand(id: AgentId): string {
+    return [AGENTS[id].image.replace('.exe', ''), ...UPDATERS[id].args].join(' ');
+  }
+
+  /** Runs the vendor's own updater and reports what changed. Throws when it did not work. */
+  async update(id: AgentId): Promise<string> {
+    const { name } = AGENTS[id];
+    const exe = this.exe(id);
+    if (!exe) throw new Error(`${name} is not installed.`);
+    if (this.updating(id)) throw new Error(`${name} is already being updated.`);
+    this.setUpdate(id, 'running', `Updating with ${this.updateCommand(id)}…`);
+    let message: string;
+    try {
+      const from = await this.version(exe);
+      const r = await this.runUpdate(exe, UPDATERS[id].args);
+      this.versions.clear();
+      const to = await this.version(this.exe(id) ?? exe);
+      const latest = this.latest.get(id)?.version;
+      const said = lastLines(r);
+      if (from && to && from !== to) {
+        message = `${name} was updated from ${from} to ${to}.`;
+        if (id === 'codex' && this.get(id)?.remote.state === 'on') message += ' Turn its remote control off and on to use the new version there.';
+      } else if (r.stillRunning) {
+        throw new Error(`${name}: ${r.error}. Its updater is still running, so wait before you try again.`);
+      } else if (r.code !== 0) {
+        throw new Error(`${name} could not be updated${said ? `: ${said}` : '.'} You can also run "${this.updateCommand(id)}" in a terminal.`);
+      } else if (to && latest && versionLess(to, latest)) {
+        throw new Error(`The updater finished, but ${name} is still ${to}.${said ? ` It said: ${said}` : ''}`);
+      } else {
+        message = `${name}${to ? ` ${to}` : ''} is already the newest version.`;
+      }
+    } catch (e) {
+      this.setUpdate(id, 'failed', (e as Error).message);
+      void this.refresh();
+      throw e;
+    }
+    // Checked again first, so "updated" never shows next to the old version.
+    await this.refresh();
+    this.setUpdate(id, 'done', message);
+    return message;
+  }
+
+  private setUpdate(id: AgentId, state: AgentUpdate['state'], message: string): void {
+    this.updates.set(id, { state, message, at: Date.now() });
+    this.list = this.list.map((a) => (a.id === id ? this.withUpdate(a) : a));
+    this.emit('update', this.list);
+  }
+
+  /** Adds what is known about newer versions, and the Update action when there is something to do. */
+  private withUpdate(a: AgentStatus): AgentStatus {
+    if (!a.installed) return a;
+    const latest = this.latest.get(a.id)?.version;
+    const available = !!(latest && a.version && versionLess(a.version, latest));
+    const last = this.updates.get(a.id);
+    const update: AgentUpdate = { latest, available, state: 'idle', ...last };
+    const actions: AgentAction[] = a.actions.filter((x) => x !== 'update');
+    // With no version to compare, the vendor's updater is the one that checks.
+    if (update.state !== 'running' && (available || !latest)) actions.push('update');
+    return { ...a, update, actions };
+  }
+
+  /** Asks for the newest versions when the last answer is old. Never delays or fails the other checks. */
+  private async lookUpLatest(force: boolean): Promise<void> {
+    if (!this.d.cfg.checkUpdates) return;
+    const ask = this.d.fetchLatest ?? ((pkg, tag) => fetchLatest(this.d.cfg.updateRegistry, pkg, tag));
+    const found = await Promise.all(
+      this.enabled().map(async (id) => {
+        const exe = this.exe(id);
+        const src = exe && UPDATERS[id].source?.(exe, this.d.cfg);
+        const c = this.latest.get(id);
+        const ttl = force ? 60_000 : c?.version ? LATEST_TTL_MS : LATEST_RETRY_MS;
+        if (!src || (c && Date.now() - c.at < ttl)) return false;
+        this.latest.set(id, { at: Date.now(), version: c?.version }); // also keeps a second check from asking again
+        try {
+          const version = await ask(src.pkg, src.tag);
+          if (version) this.latest.set(id, { at: Date.now(), version });
+          return !!version && version !== c?.version;
+        } catch (e) {
+          this.d.log.info(`could not look up the newest ${AGENTS[id].name}: ${(e as Error).message}`);
+          return false;
+        }
+      }),
+    );
+    if (!found.some(Boolean)) return;
+    this.list = this.list.map((a) => this.withUpdate(a));
+    this.emit('update', this.list);
+  }
+
   // ------------------------------------------------------------- folders
 
   /** Folders to start agents in: the ones the agents trust, plus the ones started from here. Existing ones only. */
@@ -261,9 +380,13 @@ export class Agents extends EventEmitter {
       }),
     );
     const before = new Map(this.list.map((a) => [a.id, a]));
-    this.list = next;
+    this.list = next.map((a) => this.withUpdate(a));
     for (const a of next) {
       const prev = before.get(a.id);
+      if (prev?.version && a.version && prev.version !== a.version) {
+        const change: VersionChange = { id: a.id, name: a.name, from: prev.version, to: a.version };
+        this.emit('version-changed', change);
+      }
       if (!prev || prev.pending || prev.remote.state === a.remote.state) continue;
       const until = this.expectChange.get(a.id) ?? 0;
       const change: RemoteChange = { id: a.id, name: a.name, from: prev.remote.state, to: a.remote.state, detail: a.remote.detail, expected: Date.now() < until };
@@ -442,6 +565,10 @@ export class Agents extends EventEmitter {
     if (list.length) this.models.set(id, { at: Date.now(), list });
     return list.length ? list : (c?.list ?? []);
   }
+}
+
+function viaNode(file: string, args: string[]): [string, string[]] {
+  return /\.m?js$/i.test(file) ? [NODE_FOR_SCRIPTS, [file, ...args]] : [file, args];
 }
 
 function blank(id: AgentId, now: number): AgentStatus {

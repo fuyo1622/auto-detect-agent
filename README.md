@@ -16,6 +16,12 @@ Antigravity, opencode         ├─ dashboard  http://127.0.0.1:7421 (this PC o
 Each agent's own remote control ─────────────────────────────────────────────► Claude / ChatGPT / Antigravity apps
 ```
 
+It has two parts, and a button in each switches to the other:
+
+- **Workspace** (opens first): chat and coding-agent conversations with Codex, Claude Code or your own API keys in one
+  window, kept on this PC. See [AI workspace](#ai-workspace).
+- **Monitor:** the sessions and agents running on this PC, and the phone setup.
+
 Agent Monitor never signs in to an agent or reuses its login. It starts each agent's own program, which uses your own
 subscription, and reads the status that program reports.
 
@@ -51,6 +57,46 @@ Settings → Apps → Installed apps → **Agent Monitor** → Uninstall, or tra
 removes the program, its shortcuts and its phone address. Paired phones and settings stay in
 `%LOCALAPPDATA%\AgentMonitor`; delete that folder too (or run `AgentMonitor.exe uninstall --purge`) to remove them.
 
+## AI workspace
+
+- **Chat** needs no project: no commands, no file changes. **Agent** mode works in a folder you choose, shows each
+  command and file change, and asks before anything that isn't read-only. Each profile can allow "auto inside the
+  folder" instead, after a confirmation.
+- **Profiles** say who answers and who pays. Codex and Claude Code run through your own installed program and its
+  login. OpenAI and Anthropic API profiles use your own key and are off until you turn on paid usage.
+- **Claude Code** is off in the workspace until you allow headless use for its profile. Without that, it opens in a
+  terminal with Remote Control.
+- **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
+- **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets.
+- **Import** reads the export files of ChatGPT and Claude. Nothing is synced with their websites.
+- For the Anthropic API, server-side fallback is on: if the model declines a request, Anthropic may answer with
+  another model, and the reply names it. Each profile can turn this off.
+
+More: [overview](docs/architecture/overview.md), [what works with each provider](docs/architecture/provider-capabilities.md),
+[sessions and handoff](docs/architecture/session-and-handoff.md),
+[sign-in and billing](docs/architecture/authentication-and-billing.md), [checklist](docs/mvp-checklist.md),
+[roadmap](docs/roadmap.md).
+
+## Updating the agents
+
+**Agents & accounts** in the workspace, and the **Agents** tab of the monitor, show the installed and the newest version
+of each program. **Update** asks first, then runs the vendor's own updater without a window:
+
+| Agent | Runs | Newest version from |
+|---|---|---|
+| Codex | `codex update` | npm (`@openai/codex`) |
+| Claude Code | `claude update` | npm (`@anthropic-ai/claude-code`, the channel in your Claude Code settings) |
+| opencode | `opencode upgrade` | npm (`@opencode/cli`) |
+| Antigravity | `agy update` | not published there: **Check for update** runs its updater, which checks |
+
+- Only the PC can start an update. A phone just sees that there is one.
+- Nothing is updated without a click. Claude Code may still update itself, as its own settings say.
+- New models appear in the workspace without a restart, also after an update in a terminal (within `agentRefreshMinutes`).
+  A reply that is running finishes on the old version. Open terminal sessions keep the old version until restarted.
+- The check asks the public npm registry for a version number, every 6 hours or when you refresh, and sends nothing
+  about you beyond a normal web request. `"checkUpdates": false` turns it off.
+- Agent Monitor itself is updated by building it again (see Install).
+
 ## Agents
 
 The **Agents** tab has a card for each agent: version, plan, remote control, and usage left.
@@ -73,8 +119,8 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
   8443, never `funnel`). Then **Phone link** makes a one-time sign-in link (it expires after 5 minutes) to open
   opencode in Safari. Needs Tailscale connected on the PC.
 - Codex before 0.157.1 can't start its remote control on Windows ("host Job Object prevents daemon detachment",
-  [openai/codex#44503](https://github.com/openai/codex/issues/44503)). Update it with `codex update`. Sessions started
-  from here run without the shared server (`--no-daemon`) unless its remote control is on, so they work either way.
+  [openai/codex#44503](https://github.com/openai/codex/issues/44503)). Update it with the **Update**
+  button or `codex update`. Sessions started from here run without the shared server (`--no-daemon`) unless its remote control is on, so they work either way.
 - Not installed agents show an install link. To sign in, run the agent once in a terminal on the PC.
 
 ## What the statuses mean
@@ -144,6 +190,8 @@ npm run check          type-check
 npm run build          build dist\AgentMonitor.exe
 npm run e2e:exe        end-to-end test of dist\AgentMonitor.exe with real actions on fake sessions (about 5 minutes;
                        self-closing Windows Terminal tabs open). npm run e2e does the same from source.
+npm run e2e:workspace  browser test of the workspace with stand-in programs (about a minute; e2e:workspace:exe tests
+                       dist\AgentMonitor.exe).
 npm run e2e:agents     starts each installed agent (not Claude Code; add -- --with-claude) in this folder with remote
                        control off, checks it is listed, then closes it. About a minute; console windows open and close.
 npm run dev            a dry-run copy on ports 17420/17421: sees real sessions, never closes or opens anything
@@ -158,6 +206,10 @@ node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone,
 |---|---|---|
 | Program | `%LOCALAPPDATA%\Programs\AgentMonitor\AgentMonitor.exe` | this folder |
 | Settings and paired phones | `%LOCALAPPDATA%\AgentMonitor\data\state.json` | `data\state.json` |
+| Conversations, profiles, usage | `%LOCALAPPDATA%\AgentMonitor\data\workspace.db` | `data\workspace.db` |
+| Attachments and working files | `%LOCALAPPDATA%\AgentMonitor\data\workspace\` | `data\workspace\` |
+| API keys (encrypted for your Windows user) | `%LOCALAPPDATA%\AgentMonitor\data\secrets\` | `data\secrets\` |
+| Separate Codex and Claude Code logins | `%LOCALAPPDATA%\AgentMonitor\data\profiles\` | `data\profiles\` |
 | Log | `%LOCALAPPDATA%\AgentMonitor\data\agent.log` | `data\agent.log` |
 | Configuration (optional) | `%LOCALAPPDATA%\AgentMonitor\config.json` | `config.json` |
 
@@ -175,6 +227,7 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
 - `agents`: per agent (`claude`, `codex`, `antigravity`, `opencode`), `enabled` (true) and `command` (the program, when
   it isn't found by itself). Example: `"agents": { "opencode": { "enabled": false } }`
 - `agentRefreshMinutes` (5): how often versions, sign-ins, usage and remote control are checked
+- `checkUpdates` (true): look up the newest versions of the agents, at `updateRegistry` (https://registry.npmjs.org)
 - `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
 - `tray`, `publicUrl` (empty = ask Tailscale), `vapidSubject`, `dryRun` (plan actions, never close or open anything)
 - `defaults`: starting values of the in-app settings (`keepAwake`, `autoReconnect`)
@@ -210,16 +263,21 @@ tailnet.
   published to the internet (that would need `tailscale funnel`, which this project doesn't use).
 - **Pairing:** each phone gets a random token for a single-use 6-digit code that expires after 15 minutes. Only a
   SHA-256 hash of the token is stored, and you can remove phones on the Phone setup page.
-- **What the phone can do:** only the listed actions (reconnect or resume known sessions, restart or start the Claude
+- **What the phone can do in the monitor:** only the listed actions (reconnect or resume known sessions, restart or start the Claude
   app, start an agent, turn an agent's remote control on or off) and the settings above, except Start when you sign
   in. It can never run arbitrary commands: it starts only the four agents' own programs, in a folder from the list,
-  with a model from the agent's list, and nothing else on the command line.
+  with a model from the agent's list, and nothing else on the command line. It can't install or update programs.
+- **What the phone can do in the workspace:** read and write conversations, use agent mode in folders from the list, and
+  answer approvals. An approval lets the agent run that command on this PC, so pair only phones you trust. Profiles, API
+  keys, budgets, imports and new folders are PC-only.
+- **API keys** are encrypted for your Windows user (DPAPI) and are never sent to the page, the phone or the log.
 - **Remote control is each agent's own.** Turning it on lets that agent's app on your account reach this PC, through
   the agent maker's service. Agent Monitor asks before turning it on, tells you when it stops by itself, and never
   turns it on without you.
 
 ## Not covered
 
+- Your chat history on chatgpt.com and claude.ai: the workspace links to those sites and imports their export files.
 - Reconnecting Codex, Antigravity or opencode sessions: their remote control is the agent's own, so there is nothing
   to reconnect per session. Only Claude Code sessions get the reconnect and resume buttons.
 - Busy or idle for the other agents: they don't report it, so they show Running.

@@ -14,6 +14,7 @@ import type { Notifier } from './notify.ts';
 import type { Pairing } from './pairing.ts';
 import type { Device, Store } from './store.ts';
 import type { Tailscale } from './tailscale.ts';
+import { HttpError, readJson, readRaw, type Ctx, type Handler, type Route } from './http-util.ts';
 import {
   AGENT_IDS,
   PROBLEM_HEALTHS,
@@ -43,39 +44,14 @@ export interface ServerDeps {
   shutdown: () => void;
   /** Checks, or turns on or off, starting at sign-in. Missing when this is not the installed copy. */
   startAtSignIn?: (on?: boolean) => Promise<boolean>;
-}
-
-interface Ctx {
-  req: http.IncomingMessage;
-  res: http.ServerResponse;
-  url: URL;
-  admin: boolean;
-  device?: Device;
-  params: string[];
-  body: any;
-  who: string;
-}
-
-type Handler = (c: Ctx) => Promise<unknown> | unknown;
-interface Route {
-  method: string;
-  pattern: RegExp;
-  scope: 'any' | 'admin' | 'device' | 'public';
-  handler: Handler;
-}
-
-class HttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
+  /** The AI workspace's routes (chat, agents, profiles); missing when it could not start. */
+  workspace?: { routes(): Route[]; close(): Promise<void> | void };
 }
 
 const SESSION_ACTIONS = new Set<SessionAction>(['reconnect', 'resume', 'restart-app', 'start-app', 'dismiss']);
 const APP_IDS = new Set<AppId>(['claude-desktop']);
 const APP_ACTIONS = new Set<AppAction>(['restart', 'start']);
-const AGENT_ACTIONS = new Set<AgentAction>(['remote-on', 'remote-off', 'phone-link', 'refresh']);
+const AGENT_ACTIONS = new Set<AgentAction>(['remote-on', 'remote-off', 'phone-link', 'refresh', 'update']);
 const KEEP_AWAKE = new Set<KeepAwakeMode>(['off', 'while-working', 'always']);
 
 const TYPES: Record<string, string> = {
@@ -91,7 +67,7 @@ const TYPES: Record<string, string> = {
 };
 
 const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; " +
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; " +
   "manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 export class Servers {
@@ -120,11 +96,14 @@ export class Servers {
     await listenOn(this.phone, cfg.phonePort, cfg.listenHost);
   }
 
-  close(): void {
+  /** Stops listening at once; the promise settles once the workspace has saved what was running. */
+  close(): Promise<void> {
     clearInterval(this.heartbeat);
     for (const res of this.clients) res.end();
+    const ws = this.d.workspace?.close();
     this.phone.close();
     this.admin.close();
+    return Promise.resolve(ws);
   }
 
   /** Push the latest state to every open event stream (at most a few times per second). */
@@ -178,7 +157,7 @@ export class Servers {
     } catch (e) {
       const status = e instanceof HttpError ? e.status : 500;
       if (status === 500) this.d.log.error('request failed:', req.method, req.url, e);
-      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? 'Something went wrong on the PC.' : (e as Error).message });
+      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? 'Something went wrong on the PC.' : (e as Error).message, code: e instanceof HttpError ? e.code : undefined });
       else res.end();
     }
   }
@@ -217,7 +196,7 @@ export class Servers {
     if (route.scope === 'admin' && !admin) throw new HttpError(404, 'Not found');
     if (route.scope === 'device' && !device) throw new HttpError(400, 'Only a paired phone can do this.');
 
-    const body = method === 'GET' || method === 'HEAD' ? undefined : await readJson(req);
+    const body = method === 'GET' || method === 'HEAD' ? undefined : route.raw ? await readRaw(req, route.raw) : await readJson(req, route.json);
     const ctx: Ctx = { req, res, url, admin, device, params, body, who: device?.name ?? 'PC' };
     const out = await route.handler(ctx);
     if (out !== undefined && !res.headersSent) sendJson(res, 200, out);
@@ -356,6 +335,7 @@ export class Servers {
         setTimeout(() => d.shutdown(), 200);
         return { ok: true };
       }),
+      ...(d.workspace?.routes() ?? []),
     ];
   }
 
@@ -432,7 +412,7 @@ function publicDevice(d: Device) {
 
 function pickPrefs(p: any) {
   const out: Record<string, boolean> = {};
-  for (const k of ['problems', 'system']) if (typeof p?.[k] === 'boolean') out[k] = p[k];
+  for (const k of ['problems', 'system', 'workspace']) if (typeof p?.[k] === 'boolean') out[k] = p[k];
   return out;
 }
 
@@ -447,31 +427,6 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   const data = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(data);
-}
-
-function readJson(req: http.IncomingMessage): Promise<any> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => {
-      size += c.length;
-      if (size > 64 * 1024) {
-        reject(new HttpError(413, 'Request too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch {
-        reject(new HttpError(400, 'Invalid JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
 }
 
 function listenOn(server: http.Server, port: number, host: string): Promise<void> {

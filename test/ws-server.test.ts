@@ -1,0 +1,597 @@
+// The AI workspace through its HTTP API, end to end: real servers, database, engine, Windows key encryption and
+// permission bridge, with stand-in programs for Codex (app-server protocol) and Claude Code (stream-json + MCP).
+// Nothing here reaches a real provider or spends anything.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { after, before, test } from 'node:test';
+import { loadConfig } from '../src/config.ts';
+import { Notifier } from '../src/notify.ts';
+import { Pairing } from '../src/pairing.ts';
+import { Servers, type ServerDeps } from '../src/server.ts';
+import { Store } from '../src/store.ts';
+import type { NotifyPayload } from '../src/workspace/engine.ts';
+import { Workspace } from '../src/workspace/service.ts';
+import { freePort, memoryLog, request, tempDir, type Reply } from './helpers.ts';
+
+const FIXTURES = path.join(import.meta.dirname, 'fixtures');
+const dir = tempDir(undefined, 'ws-server-test-');
+
+const cfg = loadConfig(path.join(dir, 'no-config.json'));
+cfg.paths.data = path.join(dir, 'data');
+fs.mkdirSync(cfg.paths.data, { recursive: true });
+cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') } };
+const log = memoryLog();
+const store = new Store(path.join(dir, 'state.json'), cfg.defaults);
+const notifier = new Notifier(cfg, store, log);
+notifier.init();
+const pairing = new Pairing(store);
+
+// A git repository the agent may work in.
+const project = path.join(dir, 'project');
+fs.mkdirSync(project);
+const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: project, stdio: 'pipe' });
+git('init', '-q');
+fs.writeFileSync(path.join(project, 'README.md'), '# test\n');
+git('add', '.');
+git('commit', '-qm', 'init');
+
+const notes: NotifyPayload[] = [];
+const codexLog = path.join(dir, 'codex-requests.log');
+process.env.FAKE_CODEX_LOG = codexLog; // the stand-in records what Codex is asked to do
+const tailscaleOff = { installed: false, running: false, serving: false, checkedAt: Date.now() };
+let ws: Workspace;
+let agents: EventEmitter & { list: unknown[]; exe: () => undefined; folders: () => { path: string; name: string; trustedBy: string[] }[] };
+const codexState = path.join(dir, 'codex-version.txt');
+process.env.FAKE_CODEX_STATE = codexState; // which version the stand-in says it is
+const codexProgram = (version: string, latest: string) => ({
+  id: 'codex', name: 'Codex', vendor: 'OpenAI', installed: true, version, actions: version === latest ? ['refresh'] : ['refresh', 'update'],
+  update: { latest, available: version !== latest, state: 'idle' }, problem: 'kept to the monitor',
+});
+let servers: Servers;
+let ADMIN = 0;
+let PHONE = 0;
+let phoneToken = '';
+const H = { 'X-Agent-Client': 'test' };
+
+before(async () => {
+  cfg.adminPort = ADMIN = await freePort();
+  cfg.phonePort = PHONE = await freePort();
+  agents = Object.assign(new EventEmitter(), {
+    exe: () => undefined,
+    list: [codexProgram('0.1.0', '0.2.0')],
+    folders: () => [
+      { path: project, name: 'project', trustedBy: ['codex'] },
+      { path: os.homedir(), name: 'home', trustedBy: ['claude'] },
+    ],
+  });
+  ws = new Workspace({ cfg, log, agents: agents as never, notify: (p) => notes.push(p) });
+  const deps: ServerDeps = {
+    cfg,
+    log,
+    store,
+    notifier,
+    pairing,
+    monitor: { sessions: [], apps: [], lastWakeAt: undefined, refreshSoon() {} } as never,
+    agents: { withSessions: () => [], folders: agents.folders, refreshed: 0, async refresh() {} } as never,
+    actions: { history: [], async start() { return { ok: true, message: 'started' }; } } as never,
+    tailscale: { status: tailscaleOff, async refresh() { return tailscaleOff; } } as never,
+    awake: { active: false, async update() {} } as never,
+    version: '0.0.0-test',
+    startedAt: Date.now(),
+    helperMode: () => 'ok',
+    shutdown: () => {},
+    workspace: ws,
+  };
+  servers = new Servers(deps);
+  await servers.listen();
+  const p = await request(ADMIN, 'POST', '/api/admin/pairing', { headers: H });
+  const r = await request(PHONE, 'POST', '/api/pair', { body: { code: p.json.code, name: 'Test iPhone' } });
+  phoneToken = r.json.token;
+});
+after(async () => {
+  await ws.engine.settle();
+  await servers.close();
+  await sleep(300); // let the stand-in programs exit before their folder goes
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+});
+
+const admin = (method: string, p: string, body?: unknown) => request(ADMIN, method, p, { headers: H, body });
+const phone = (method: string, p: string, body?: unknown) => request(PHONE, method, p, { headers: { ...H, Authorization: `Bearer ${phoneToken}` }, body });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until<T>(what: string, fn: () => Promise<T | undefined | false>, ms = 15000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+}
+const conv = async (id: string) => (await admin('GET', `/api/ws/conversations/${id}`)).json;
+const settled = (id: string) => until(`conversation ${id} to finish`, async () => {
+  const c = await conv(id);
+  return !c.running && c.messages.at(-1)?.role === 'assistant' && c.messages.at(-1).status !== 'streaming' ? c : undefined;
+});
+const lastText = (c: any) => (c.messages.at(-1)?.content ?? []).filter((b: any) => b.type === 'text').map((b: any) => b.text).join('');
+const profileOf = async (providerId: string) => (await admin('GET', '/api/ws/profiles')).json.profiles.find((p: any) => p.providerId === providerId);
+const pendingPermission = (id: string) => until('a permission request', async () => {
+  const c = await conv(id);
+  for (const m of c.messages) for (const b of m.content) if (b.type === 'permission' && b.state === 'pending') return b;
+  return undefined;
+});
+
+// ---------------------------------------------------------------- access
+
+test('bootstrap: the PC sees admin rights; a paired phone does not; an unpaired one is refused', async () => {
+  const a = await admin('GET', '/api/ws/bootstrap');
+  assert.equal(a.status, 200);
+  assert.equal(a.json.admin, true);
+  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['claude-code', 'codex']);
+  const p = await phone('GET', '/api/ws/bootstrap');
+  assert.equal(p.status, 200);
+  assert.equal(p.json.admin, false);
+  const anon = await request(PHONE, 'GET', '/api/ws/bootstrap');
+  assert.equal(anon.status, 401);
+});
+
+test('account administration is PC-only; the PC port still needs the app header for changes', async () => {
+  // The phone port does not serve these routes at all.
+  const body = { providerId: 'openai-api', displayName: 'From phone' };
+  const refused = (r: Reply) => assert.ok(r.status === 403 || r.status === 404, `${r.status} ${r.text}`);
+  refused(await phone('POST', '/api/ws/profiles', body));
+  const codex = await profileOf('codex');
+  refused(await phone('PATCH', `/api/ws/profiles/${codex.id}`, { displayName: 'x' }));
+  refused(await phone('PUT', `/api/ws/profiles/${codex.id}/key`, { key: 'sk-x' }));
+  refused(await phone('POST', '/api/ws/import', {}));
+  refused(await phone('PATCH', '/api/ws/policy', { notifyAtPercent: 5 }));
+  const noHeader = await request(ADMIN, 'POST', '/api/ws/conversations', { body: {} });
+  assert.equal(noHeader.status, 403);
+});
+
+test('the permission bridge only answers on the PC port and only with a live run token', async () => {
+  const p = await phone('POST', '/api/ws/bridge/permission', { tool_name: 'Bash', input: {} });
+  assert.ok(p.status === 403 || p.status === 404, String(p.status));
+  const r = await request(ADMIN, 'POST', '/api/ws/bridge/permission', { headers: { ...H, Authorization: 'Bearer not-a-token' }, body: { tool_name: 'Bash', input: {} } });
+  assert.ok(r.status >= 400 && r.status < 500, String(r.status));
+});
+
+test('the folder list leaves out folders agent mode would refuse', async () => {
+  const r = await admin('GET', '/api/ws/projects');
+  const paths = r.json.folders.map((f: any) => f.path);
+  assert.ok(paths.includes(project));
+  assert.ok(!paths.includes(os.homedir()));
+});
+
+// ---------------------------------------------------------------- Codex
+
+test('Codex chat: a reply streams in, live and replayable, with usage and the plan label', async () => {
+  const codex = await profileOf('codex');
+  assert.equal(codex.status.signedIn, true);
+  assert.equal(codex.status.plan, 'ChatGPT Plus');
+  assert.ok(codex.status.rateLimits.windows.length === 2);
+  const models = (await admin('GET', `/api/ws/profiles/${codex.id}/models`)).json.models;
+  assert.equal(models.find((m: any) => m.isDefault).id, 'fake-model');
+
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  const boot = (await admin('GET', '/api/ws/bootstrap')).json;
+  const events = collectEvents(`/api/ws/events`);
+  await sleep(100);
+  const sent = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Say hello' });
+  assert.equal(sent.status, 200, sent.text);
+  const done = await settled(c.id);
+  assert.match(lastText(done), /Hello from \*\*fake\*\* Codex\. \(got \d+ chars\)/);
+  const reply = done.messages.at(-1);
+  assert.equal(reply.status, 'complete');
+  assert.equal(reply.model, 'fake-model');
+  assert.equal(reply.usage.inputTokens, 100);
+  assert.equal(reply.usage.outputTokens, 20);
+  const live = await events.stop();
+  assert.ok(live.some((e) => e.type === 'message.delta' && e.conversationId === c.id), 'deltas arrive live');
+
+  // A client that missed events gets them again; one from another epoch is told to reload.
+  const replay = await readEvents(`/api/ws/events?epoch=${boot.epoch}&since=${boot.seq}`, (list) => list.some((e) => e.type === 'message.updated'));
+  assert.ok(replay.some((e) => e.type === 'message.delta' && e.conversationId === c.id));
+  const reset = await readRaw(`/api/ws/events?epoch=stale&since=5`, (t) => t.includes('event: reset'));
+  assert.match(reset, /event: reset/);
+
+  const usage = (await admin('GET', '/api/ws/usage')).json.profiles.find((p: any) => p.profileId === codex.id);
+  assert.equal(usage.today.inputTokens >= 100, true);
+  assert.equal(usage.today.unknownCost, usage.today.events, 'Codex reports no cost: unknown, not $0');
+});
+
+test('Codex agent mode: the phone approves a command, denies a file change; changes show in the diff', async () => {
+  const codex = await profileOf('codex');
+  const proj = (await admin('POST', '/api/ws/projects', { path: project })).json;
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: codex.id, projectId: proj.id, mode: 'agent', workingDir: project })).json;
+  assert.equal(c.mode, 'agent');
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Please run the tests and edit the file' });
+
+  const cmd = await pendingPermission(c.id);
+  assert.equal(cmd.kind, 'command');
+  assert.match(cmd.title, /echo hello-from-fake/);
+  const runs = (await admin('GET', '/api/ws/conversations')).json.runs;
+  assert.equal(runs.find((r: any) => r.conversationId === c.id).waiting, 1, 'the run shows as waiting for an answer');
+  assert.ok(notes.some((n) => n.kind === 'approval' && n.url.includes(c.id)), 'a push notification asked for approval');
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(cmd.id)}`, { decision: 'maybe' })).status, 400);
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(cmd.id)}`, { decision: 'allow' })).status, 200);
+
+  const edit = await until('the file change request', async () => {
+    const v = await conv(c.id);
+    for (const m of v.messages) for (const b of m.content) if (b.type === 'permission' && b.kind === 'file_change' && b.state === 'pending') return b;
+    return undefined;
+  });
+  await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(edit.id)}`, { decision: 'deny' });
+  const done = await settled(c.id);
+  const blocks = done.messages.at(-1).content;
+  const tool = blocks.find((b: any) => b.type === 'tool_call' && b.tool === 'command');
+  assert.equal(tool.status, 'completed');
+  assert.match(tool.output, /hello-from-fake/);
+  assert.equal(blocks.find((b: any) => b.type === 'tool_call' && b.tool === 'file_change').status, 'declined');
+  assert.equal(fs.existsSync(path.join(project, 'hello.txt')), false, 'a denied change is not made');
+
+  // Allowed this time: the file appears, and the diff shows its content.
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'edit it now' });
+  const again = await pendingPermission(c.id);
+  await admin('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(again.id)}`, { decision: 'allow-session' });
+  await settled(c.id);
+  const turns = fs.readFileSync(codexLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((m) => m.method === 'turn/start');
+  assert.ok(turns.length >= 2);
+  for (const t of turns.slice(-2)) {
+    assert.equal(t.params.approvalPolicy, 'untrusted', 'agent mode asks before anything not read-only by default');
+    assert.equal(t.params.sandboxPolicy.type, 'workspaceWrite');
+    assert.deepEqual(t.params.sandboxPolicy.writableRoots, [project]);
+    assert.equal(t.params.sandboxPolicy.networkAccess, false);
+  }
+  const auto = await admin('PATCH', `/api/ws/profiles/${codex.id}`, { settings: { agentApprovals: 'auto' } });
+  assert.equal(auto.json.code, 'needs_confirm', 'loosening approvals needs confirmation');
+  const diff = (await phone('GET', `/api/ws/conversations/${c.id}/diff`)).json;
+  assert.equal(diff.repo, true);
+  assert.deepEqual(diff.changes, [{ path: 'hello.txt', status: '??' }]);
+  assert.match(diff.diff, /\+hello from fake codex/);
+  await ws.engine.settle();
+  const withTask = await conv(c.id);
+  assert.ok(withTask.checkpoint?.data.relevantFiles.includes('hello.txt'), 'the checkpoint lists the changed file');
+});
+
+test('Codex: reaching the plan limit pauses the profile once; resuming lets it run again', async () => {
+  const codex = await profileOf('codex');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'hit the limit' });
+  const done = await settled(c.id);
+  const errors = done.messages.at(-1).content.filter((b: any) => b.type === 'error');
+  assert.equal(errors.length, 1, 'shown once');
+  assert.equal(errors[0].code, 'limit_reached');
+  const refused = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'again' });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.json.code, 'limit_reached');
+  assert.match(refused.json.error, /resets/);
+  assert.equal((await phone('POST', `/api/ws/profiles/${codex.id}/resume`, {})).status, 200);
+  const ok = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'fine now' });
+  assert.equal(ok.status, 200, ok.text);
+  await settled(c.id);
+});
+
+test('Codex: Stop interrupts a streaming reply and keeps what arrived', async () => {
+  const codex = await profileOf('codex');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'something slow' });
+  await until('some output', async () => lastText(await conv(c.id)).length > 10 || undefined);
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/interrupt`, {})).status, 200);
+  const done = await settled(c.id);
+  assert.equal(done.messages.at(-1).status, 'interrupted');
+  assert.match(lastText(done), /word0/);
+  assert.ok(!lastText(done).includes('word59'));
+});
+
+// ---------------------------------------------------------------- Claude Code
+
+test('Claude Code headless needs an explicit opt-in, then chats through the user’s own CLI', async () => {
+  const claude = await profileOf('claude-code');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: claude.id })).json;
+  const off = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'hi' });
+  assert.equal(off.status, 400);
+  assert.match(off.json.error, /headless/i);
+
+  const noConfirm = await admin('PATCH', `/api/ws/profiles/${claude.id}`, { settings: { allowHeadless: true } });
+  assert.equal(noConfirm.status, 400);
+  assert.equal(noConfirm.json.code, 'needs_confirm');
+  assert.notEqual((await phone('PATCH', `/api/ws/profiles/${claude.id}`, { settings: { allowHeadless: true }, confirm: true })).status, 200);
+  assert.equal((await admin('PATCH', `/api/ws/profiles/${claude.id}`, { settings: { allowHeadless: true }, confirm: true })).status, 200);
+
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'hi' });
+  const done = await settled(c.id);
+  assert.equal(lastText(done), 'Hi from fake Claude.');
+  const reply = done.messages.at(-1);
+  assert.equal(reply.usage.costUsd, 0.0123);
+  assert.equal(reply.usage.costSource, 'provider');
+  assert.equal(done.sessions.at(-1).nativeSessionId.length, 36);
+});
+
+test('Claude Code agent mode asks through the permission server, and the answer reaches the CLI', async () => {
+  const claude = await profileOf('claude-code');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: claude.id, mode: 'agent', workingDir: project })).json;
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'run something' });
+  const perm = await pendingPermission(c.id);
+  assert.equal(perm.kind, 'command');
+  assert.deepEqual(perm.options, ['allow', 'deny']);
+  await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'allow' });
+  const done = await settled(c.id);
+  const tool = done.messages.at(-1).content.find((b: any) => b.type === 'tool_call');
+  assert.equal(tool.status, 'completed');
+  assert.equal(tool.output, 'hi-from-fake-claude');
+
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'run it again' });
+  const second = await pendingPermission(c.id);
+  await admin('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(second.id)}`, { decision: 'deny' });
+  const after2 = await settled(c.id);
+  assert.equal(after2.messages.at(-1).content.find((b: any) => b.type === 'tool_call').status, 'declined');
+});
+
+test('Claude Code with an API key behind a subscription profile is stopped before anything is sent', async () => {
+  const claude = await profileOf('claude-code');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: claude.id })).json;
+  process.env.FAKE_CLAUDE_KEY_SOURCE = 'ANTHROPIC_API_KEY';
+  try {
+    await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'hi' });
+    const done = await settled(c.id);
+    const err = done.messages.at(-1).content.find((b: any) => b.type === 'error');
+    assert.equal(err.code, 'api_key_in_use');
+    assert.ok(!lastText(done).includes('Hi from fake Claude'));
+  } finally {
+    delete process.env.FAKE_CLAUDE_KEY_SOURCE;
+  }
+});
+
+// ---------------------------------------------------------------- handoff
+
+test('switching provider: preview, consent, and exactly the previewed text goes to the new provider once', async () => {
+  const codex = await profileOf('codex');
+  const claude = await profileOf('claude-code');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'remember the word PELICAN' });
+  await settled(c.id);
+  const pv = (await admin('POST', `/api/ws/conversations/${c.id}/handoff/preview`, { toProfileId: claude.id })).json;
+  assert.equal(pv.crossProvider, true);
+  assert.equal(pv.needsConsent, true);
+  assert.match(pv.text, /PELICAN/);
+  const refused = await admin('POST', `/api/ws/conversations/${c.id}/handoff`, { toProfileId: claude.id, strategy: pv.strategy, text: pv.text });
+  assert.equal(refused.status, 400);
+  const ok = await admin('POST', `/api/ws/conversations/${c.id}/handoff`, { toProfileId: claude.id, strategy: pv.strategy, text: 'EDITED CONTEXT', confirm: true });
+  assert.equal(ok.status, 200, ok.text);
+  const v = await conv(c.id);
+  assert.equal(v.conversation.activeProfileId, claude.id);
+  assert.ok(v.messages.some((m: any) => m.content.some((b: any) => b.type === 'handoff')));
+});
+
+// ---------------------------------------------------------------- API keys
+
+test('API keys: stored encrypted, never returned, never in the database; API usage is off until confirmed', { skip: process.platform !== 'win32' }, async () => {
+  const created = await admin('POST', '/api/ws/profiles', { providerId: 'openai-api', displayName: 'Test API', settings: { apiEnabled: true } });
+  assert.equal(created.status, 200, created.text);
+  assert.equal(created.json.settings.apiEnabled, false, 'a new API profile never starts with billing on');
+  const id = created.json.id;
+  const key = 'sk-test-' + 'x'.repeat(40);
+  const put = await admin('PUT', `/api/ws/profiles/${id}/key`, { key });
+  assert.equal(put.status, 200, put.text);
+  assert.ok(!put.text.includes(key));
+  const all = await admin('GET', '/api/ws/profiles');
+  assert.ok(!all.text.includes(key) && !all.text.includes('credentialRef') && !all.text.includes('configDir'));
+  assert.equal(all.json.profiles.find((p: any) => p.id === id).hasKey, true);
+  ws.repo.db.exec('pragma wal_checkpoint(full)');
+  const files = [...walk(cfg.paths.data)];
+  for (const f of files) assert.ok(!fs.readFileSync(f).includes(key), `${path.relative(cfg.paths.data, f)} must not contain the key`);
+
+  const bad = await admin('PATCH', `/api/ws/profiles/${id}`, { settings: { baseUrl: 'javascript:alert(1)' } });
+  assert.equal(bad.status, 400);
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: id })).json;
+  const off = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'hi' });
+  assert.equal(off.json.code, 'api_disabled');
+  assert.equal((await admin('PATCH', `/api/ws/profiles/${id}`, { settings: { apiEnabled: true } })).json.code, 'needs_confirm');
+});
+
+// ---------------------------------------------------------------- import and validation
+
+test('import: a ChatGPT export (zip) becomes local copies, once', async () => {
+  const exportJson = JSON.stringify([
+    {
+      id: 'chat-1',
+      title: 'Trip plans',
+      create_time: 1700000000,
+      current_node: 'n2',
+      mapping: {
+        n0: { id: 'n0', message: null, parent: null, children: ['n1'] },
+        n1: { id: 'n1', parent: 'n0', children: ['n2'], message: { author: { role: 'user' }, create_time: 1700000001, content: { content_type: 'text', parts: ['Plan a trip <script>x</script>'] } } },
+        n2: { id: 'n2', parent: 'n1', children: [], message: { author: { role: 'assistant' }, create_time: 1700000002, content: { content_type: 'text', parts: ['Sure.'] } } },
+      },
+    },
+  ]);
+  const zip = makeZip([{ name: 'conversations.json', data: Buffer.from(exportJson) }]);
+  const r1 = await request(ADMIN, 'POST', '/api/ws/import', { headers: { ...H, 'Content-Type': 'application/zip' }, raw: zip });
+  assert.equal(r1.status, 200, r1.text);
+  assert.equal(r1.json.kind, 'chatgpt');
+  assert.equal(r1.json.imported, 1);
+  const r2 = await request(ADMIN, 'POST', '/api/ws/import', { headers: { ...H, 'Content-Type': 'application/zip' }, raw: zip });
+  assert.equal(r2.json.imported, 0);
+  assert.equal(r2.json.duplicates, 1);
+  const found = (await admin('GET', '/api/ws/conversations?q=Trip')).json.conversations;
+  assert.equal(found.length, 1);
+  assert.equal(found[0].source, 'import:chatgpt:chat-1');
+  const bad = await request(ADMIN, 'POST', '/api/ws/import', { headers: { ...H, 'Content-Type': 'application/zip' }, raw: Buffer.from('not a zip') });
+  assert.equal(bad.status, 400);
+});
+
+test('inputs are checked: unknown ids, bad modes, unsafe folders, wrong image bytes', async () => {
+  assert.equal((await admin('GET', '/api/ws/conversations/00000000-0000-4000-8000-000000000000')).status, 404);
+  const c = (await admin('POST', '/api/ws/conversations', {})).json;
+  assert.equal((await admin('POST', `/api/ws/conversations/${c.id}/mode`, { mode: 'root' })).status, 400);
+  const sys = await admin('POST', `/api/ws/conversations/${c.id}/mode`, { mode: 'agent', workingDir: process.env.SystemRoot ?? 'C:\\Windows', confirm: true });
+  assert.equal(sys.status, 400);
+  const home = await admin('POST', `/api/ws/conversations/${c.id}/mode`, { mode: 'agent', workingDir: os.homedir(), confirm: true });
+  assert.equal(home.status, 400);
+  const fromPhone = await phone('POST', `/api/ws/conversations/${c.id}/mode`, { mode: 'agent', workingDir: dir, confirm: true });
+  assert.ok(fromPhone.status === 400 || fromPhone.status === 403, 'a phone can only pick folders the PC already knows');
+  assert.match(fromPhone.json.error, /phone|known|this PC/i);
+  const notImage = await request(ADMIN, 'POST', `/api/ws/attachments?name=x.png&conversationId=${c.id}`, { headers: { ...H, 'Content-Type': 'image/png' }, raw: Buffer.from('<svg onload=alert(1)>') });
+  assert.ok(notImage.status === 400 || notImage.status === 415, String(notImage.status));
+  const tooLong = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'x'.repeat(200_001) });
+  assert.equal(tooLong.status, 400);
+});
+
+test('an updated Codex: a running reply finishes on the old one, then its new models are there without a restart', async () => {
+  const boot = (await phone('GET', '/api/ws/bootstrap')).json;
+  assert.deepEqual(boot.programs, [{ id: 'codex', name: 'Codex', vendor: 'OpenAI', version: '0.1.0', update: { latest: '0.2.0', available: true, state: 'idle' }, canUpdate: true }]);
+  const codex = await profileOf('codex');
+  const models = async () => (await admin('GET', `/api/ws/profiles/${codex.id}/models`)).json.models.map((m: any) => m.id);
+  assert.deepEqual(await models(), ['fake-model', 'fake-mini']);
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'a slow answer please' });
+  await until('the reply to start', async () => ws.engine.isRunning(c.id));
+  const seen: string[] = [];
+  const stop = ws.engine.bus.subscribe((e) => seen.push(e.type));
+  await sleep(300);
+
+  fs.writeFileSync(codexState, '0.2.0');
+  agents.list = [codexProgram('0.2.0', '0.2.0')];
+  agents.emit('version-changed', { id: 'codex', name: 'Codex', from: '0.1.0', to: '0.2.0' });
+  agents.emit('update', agents.list);
+  agents.emit('update', agents.list);
+  assert.deepEqual(await models(), ['fake-model', 'fake-mini', 'fake-next'], 'asked the new program');
+  assert.ok(ws.engine.isRunning(c.id), 'the reply was not cut off');
+  const done = await settled(c.id);
+  stop();
+  assert.equal(done.messages.at(-1).status, 'complete');
+  assert.equal(seen.filter((t) => t === 'programs.updated').length, 1, 'told once, not on every check');
+  assert.equal(seen.filter((t) => t === 'models.updated').length, 1);
+  await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'and hello again' });
+  assert.equal((await settled(c.id)).messages.at(-1).status, 'complete', 'the conversation goes on with the new program');
+});
+
+test('closing the workspace during a reply records it as interrupted, without errors', async () => {
+  const codex = await profileOf('codex');
+  const file = path.join(dir, 'close-test.db');
+  const other = new Workspace({ cfg, log, agents: { exe: () => undefined, folders: () => [] } as never, dbFile: file });
+  const c = other.engine.createConversation({ profileId: other.repo.listProfiles().find((p) => p.providerId === 'codex')!.id }, { admin: true, name: 'PC' });
+  await other.engine.send(c.id, { text: 'something slow' }, { admin: true, name: 'PC' });
+  await until('streaming', async () => (other.repo.listMessages(c.id)[1]?.content[0] as any)?.text?.includes('word2') || undefined);
+  const t0 = Date.now();
+  await other.close();
+  assert.ok(Date.now() - t0 < 3500, 'close waits a few seconds at most');
+  const { openDb } = await import('../src/workspace/db.ts');
+  const { Repo } = await import('../src/workspace/repo.ts');
+  const db = openDb(file);
+  const m = new Repo(db).listMessages(c.id)[1];
+  db.close();
+  assert.equal(m.status, 'interrupted');
+  assert.ok(codex);
+});
+
+test('no errors were logged', () => {
+  const errors = log.lines.filter((l) => l.startsWith('ERROR'));
+  assert.deepEqual(errors, []);
+});
+
+// ---------------------------------------------------------------- helpers
+
+function* walk(d: string): Generator<string> {
+  for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+    const p = path.join(d, e.name);
+    if (e.isDirectory()) yield* walk(p);
+    else yield p;
+  }
+}
+
+function makeZip(entries: { name: string; data: Buffer }[]): Buffer {
+  const locals: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const comp = zlib.deflateRawSync(e.data);
+    const name = Buffer.from(e.name);
+    const crc = zlib.crc32(e.data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(e.data.length, 22);
+    lh.writeUInt16LE(name.length, 26);
+    locals.push(lh, name, comp);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(8, 10);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(comp.length, 20);
+    ch.writeUInt32LE(e.data.length, 24);
+    ch.writeUInt16LE(name.length, 28);
+    ch.writeUInt32LE(offset, 42);
+    central.push(ch, name);
+    offset += 30 + name.length + comp.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+function parseSse(text: string): any[] {
+  const out: any[] = [];
+  for (const block of text.split('\n\n')) {
+    const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('');
+    if (block.includes('event: ws') && data) out.push(JSON.parse(data));
+  }
+  return out;
+}
+
+function readRaw(p: string, done: (text: string) => boolean, ms = 5000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    const req = http.get({ host: '127.0.0.1', port: ADMIN, path: p, headers: { Host: `127.0.0.1:${ADMIN}` } }, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (c) => {
+        text += c;
+        if (done(text)) {
+          req.destroy();
+          resolve(text);
+        }
+      });
+    });
+    req.on('error', (e) => (text ? resolve(text) : reject(e)));
+    setTimeout(() => {
+      req.destroy();
+      resolve(text);
+    }, ms);
+  });
+}
+
+function readEvents(p: string, done: (list: any[]) => boolean): Promise<any[]> {
+  return readRaw(p, (t) => done(parseSse(t))).then(parseSse);
+}
+
+function collectEvents(p: string): { stop: () => Promise<any[]> } {
+  let text = '';
+  const req = http.get({ host: '127.0.0.1', port: ADMIN, path: p, headers: { Host: `127.0.0.1:${ADMIN}` } }, (res) => {
+    res.setEncoding('utf8');
+    res.on('data', (c) => (text += c));
+  });
+  req.on('error', () => {});
+  return {
+    stop: async () => {
+      await sleep(50);
+      req.destroy();
+      return parseSse(text);
+    },
+  };
+}

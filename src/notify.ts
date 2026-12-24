@@ -13,7 +13,7 @@ export interface PushPayload {
   url?: string;
 }
 
-export const DEFAULT_PREFS: NotifyPrefs = { problems: true, system: true };
+export const DEFAULT_PREFS: NotifyPrefs = { problems: true, system: true, workspace: true };
 
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX = 30;
@@ -75,7 +75,8 @@ export class Notifier {
       this.log.warn('push rate limit reached, dropping:', payload.title);
       return { sent: 0, failed: 0 };
     }
-    const targets = (only ? [only] : this.store.data.devices).filter((d) => d.push && (only || d.push.prefs[category]));
+    // A category added after the phone subscribed counts as on until the phone turns it off.
+    const targets = (only ? [only] : this.store.data.devices).filter((d) => d.push && (only || (d.push.prefs[category] ?? DEFAULT_PREFS[category])));
     let sent = 0;
     let failed = 0;
     await Promise.all(

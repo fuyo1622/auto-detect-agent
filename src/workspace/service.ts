@@ -1,0 +1,633 @@
+// The workspace as the servers see it: opens the database, builds the adapters and the engine, and serves /api/ws/*.
+// Account administration (profiles, keys, budgets, imports, new folders) is PC-only. A paired phone can chat,
+// answer permission requests and switch profiles of its conversations, as the PC can.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import type http from 'node:http';
+import path from 'node:path';
+import type { Agents, VersionChange } from '../agents/registry.ts';
+import { NODE_FOR_SCRIPTS, PACKAGED, ROOT, type Config } from '../config.ts';
+import { HttpError, type Ctx, type Route } from '../http-util.ts';
+import type { Logger } from '../log.ts';
+import { AnthropicAdapter } from './adapters/anthropic.ts';
+import { ClaudeCodeAdapter, PermissionBridge } from './adapters/claude-code.ts';
+import { CodexAdapter } from './adapters/codex.ts';
+import { OpenAICompatAdapter } from './adapters/openai-compat.ts';
+import type { AgentAdapter } from './adapters/types.ts';
+import { cleanPolicy, getPolicy, startOfDay, startOfMonth } from './budget.ts';
+import { openDb } from './db.ts';
+import { Engine, WorkspaceError, type NotifyPayload, type Who, type WsEvent } from './engine.ts';
+import { FolderError } from './folders.ts';
+import { gitState } from './git.ts';
+import { ImportError, parseExport, saveImport } from './importers.ts';
+import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
+import { isMetered, PROVIDERS, billingLabel } from './providers.ts';
+import { cleanSettings, Repo } from './repo.ts';
+import { SecretStore } from './secrets.ts';
+import { seedProfiles } from './profiles.ts';
+import type { Conversation, HandoffStrategy, Message, Mode, Profile, ProviderId } from './types.ts';
+import { PROVIDER_IDS } from './types.ts';
+
+export interface WorkspaceDeps {
+  cfg: Config;
+  log: Logger;
+  agents: Agents;
+  notify?: (p: NotifyPayload) => void;
+  /** Tests: replace adapters. */
+  adapters?: Partial<Record<ProviderId, AgentAdapter>>;
+  secrets?: SecretStore;
+  dbFile?: string;
+}
+
+const ATTACH_LIMIT = 10 * 1024 * 1024;
+const IMPORT_LIMIT = 300 * 1024 * 1024;
+const STRATEGIES = new Set<HandoffStrategy>(['native', 'replay', 'checkpoint']);
+const BIG_JSON = 2 * 1024 * 1024;
+
+function str(v: unknown, max: number, what: string, required = true): string | undefined {
+  if (v === undefined || v === null || v === '') {
+    if (required) throw new HttpError(400, `${what} is missing.`);
+    return undefined;
+  }
+  if (typeof v !== 'string' || v.length > max) throw new HttpError(400, `${what} is not valid.`);
+  return v;
+}
+
+function bool(v: unknown): boolean | undefined {
+  return typeof v === 'boolean' ? v : undefined;
+}
+
+export class Workspace {
+  readonly repo: Repo;
+  readonly engine: Engine;
+  readonly secrets: SecretStore;
+  readonly bridge: PermissionBridge;
+  readonly dataDir: string;
+  readonly profilesDir: string;
+  private readonly d: WorkspaceDeps;
+  private readonly streams = new Set<http.ServerResponse>();
+  private readonly heartbeat: NodeJS.Timeout;
+  private readonly unsubscribe: () => void;
+
+  constructor(d: WorkspaceDeps) {
+    this.d = d;
+    const { cfg, log } = d;
+    this.dataDir = path.join(cfg.paths.data, 'workspace');
+    this.profilesDir = path.join(cfg.paths.data, 'profiles');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.repo = new Repo(openDb(d.dbFile ?? path.join(cfg.paths.data, 'workspace.db')));
+    seedProfiles(this.repo);
+    this.secrets = d.secrets ?? new SecretStore(path.join(cfg.paths.data, 'secrets'));
+    this.bridge = new PermissionBridge(() => `http://127.0.0.1:${cfg.adminPort}/api/ws/bridge/permission`);
+
+    let engine: Engine | undefined;
+    const adapters: Partial<Record<ProviderId, AgentAdapter>> = d.adapters ?? {
+      codex: new CodexAdapter({
+        command: () => {
+          const c = cfg.agents.codex?.command;
+          // Tests and the dry-run copy may point Codex at another program, e.g. "node fake-codex.mjs".
+          if (c && /\.m?js$/i.test(c)) return [NODE_FOR_SCRIPTS, path.isAbsolute(c) ? c : path.resolve(ROOT, c)];
+          const exe = d.agents.exe('codex');
+          return exe ? [exe] : undefined;
+        },
+        log,
+        onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
+      }),
+      'claude-code': new ClaudeCodeAdapter({
+        exe: () => {
+          const c = cfg.agents.claude?.command;
+          if (c && /\.m?js$/i.test(c)) return path.isAbsolute(c) ? c : path.resolve(ROOT, c);
+          return d.agents.exe('claude');
+        },
+        log,
+        bridge: this.bridge,
+        runsDir: path.join(this.dataDir, 'runs'),
+        permissionServer: () => (PACKAGED ? { command: process.execPath, args: ['mcp-permission'] } : { command: process.execPath, args: [path.join(ROOT, 'src', 'main.ts'), 'mcp-permission'] }),
+      }),
+      'openai-api': new OpenAICompatAdapter(),
+      'anthropic-api': new AnthropicAdapter(),
+    };
+    engine = new Engine({
+      repo: this.repo,
+      secrets: this.secrets,
+      adapters,
+      log,
+      dataDir: this.dataDir,
+      appDataDir: cfg.paths.data,
+      notify: d.notify,
+      knownFolders: () => d.agents.folders().map((f) => f.path),
+    });
+    this.engine = engine;
+    const stop = engine.bus.subscribe((e) => this.write(e));
+    let shown = JSON.stringify(this.programs());
+    const onAgents = () => {
+      const programs = this.programs();
+      const now = JSON.stringify(programs);
+      if (now === shown) return;
+      shown = now;
+      this.engine.bus.publish('programs.updated', { programs });
+    };
+    const onVersion = (c: VersionChange) => this.programUpdated(c);
+    d.agents.on?.('update', onAgents);
+    d.agents.on?.('version-changed', onVersion);
+    this.unsubscribe = () => {
+      stop();
+      d.agents.off?.('update', onAgents);
+      d.agents.off?.('version-changed', onVersion);
+    };
+    this.heartbeat = setInterval(() => {
+      for (const res of this.streams) res.write(`: ping ${Date.now()}\n\n`);
+    }, 15000);
+    this.heartbeat.unref();
+  }
+
+  /** The agents' programs on this PC, with their versions and whether a newer one exists. */
+  private programs() {
+    return (this.d.agents.list ?? [])
+      .filter((a) => a.installed)
+      .map(({ id, name, vendor, version, update, actions }) => ({ id, name, vendor, version, update, canUpdate: actions.includes('update') }));
+  }
+
+  /** Codex or Claude Code was updated, from here or in a terminal: use the new version and offer its models without a restart. */
+  private programUpdated(c: VersionChange): void {
+    const providerId: ProviderId | undefined = c.id === 'codex' ? 'codex' : c.id === 'claude' ? 'claude-code' : undefined;
+    if (!providerId) return;
+    this.d.log.info(`${c.name} changed from ${c.from} to ${c.to}: the workspace uses the new version from the next turn`);
+    this.engine.adapter(providerId)?.reload?.();
+    this.engine.forgetStatus();
+    this.engine.bus.publish('models.updated', { providerId });
+  }
+
+  /** Folders agents used recently, minus any agent mode would refuse (the home folder itself, system folders…). */
+  private safeFolders(): { path: string; name: string }[] {
+    return this.d.agents.folders().filter((f) => {
+      try {
+        this.engine.checkFolder(f.path, { admin: true, name: 'PC' });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  /** Stops running replies, lets them record that they were stopped (for at most a few seconds), then closes the database. */
+  async close(): Promise<void> {
+    clearInterval(this.heartbeat);
+    this.unsubscribe();
+    for (const res of this.streams) res.end();
+    this.streams.clear();
+    await this.engine.shutdown(3000);
+    try {
+      this.repo.db.close();
+    } catch {
+      /* already closed */
+    }
+  }
+
+  private write(e: WsEvent): void {
+    if (!this.streams.size) return;
+    const data = `id: ${e.seq}\nevent: ws\ndata: ${JSON.stringify(e)}\n\n`;
+    for (const res of this.streams) res.write(data);
+  }
+
+  // ------------------------------------------------------------------ views
+
+  publicProfile(p: Profile) {
+    const { credentialRef, configDir, ...rest } = p;
+    const def = PROVIDERS[p.providerId];
+    return {
+      ...rest,
+      isolated: !!configDir,
+      hasKey: this.secrets.has(credentialRef),
+      providerName: def.name,
+      billingLabel: billingLabel(p.billingType),
+      metered: isMetered(p.billingType),
+      capabilities: this.engine.adapter(p.providerId)?.capabilities(p) ?? def.capabilities,
+    };
+  }
+
+  private conversationView(conv: Conversation) {
+    const sessions = this.repo.listSessions(conv.id).map(({ seedContext, ...s }) => ({ ...s, seedChars: seedContext?.length ?? 0 }));
+    const task = this.repo.getTask(conv.id);
+    return {
+      conversation: conv,
+      messages: this.repo.listMessages(conv.id),
+      sessions,
+      task,
+      checkpoint: task ? this.repo.latestCheckpoint(task.id) : undefined,
+      running: this.engine.isRunning(conv.id),
+    };
+  }
+
+  private usage() {
+    const now = Date.now();
+    const policy = getPolicy(this.repo);
+    return {
+      policy,
+      profiles: this.repo.listProfiles().map((p) => ({
+        profileId: p.id,
+        name: p.displayName,
+        providerId: p.providerId,
+        billingType: p.billingType,
+        metered: isMetered(p.billingType),
+        apiEnabled: !!p.settings.apiEnabled,
+        today: this.repo.usageSince(p.id, startOfDay(now)),
+        month: this.repo.usageSince(p.id, startOfMonth(now)),
+        dailyBudgetUsd: p.settings.dailyBudgetUsd,
+        monthlyBudgetUsd: p.settings.monthlyBudgetUsd,
+        rateLimits: this.repo.getRateLimits(p.id),
+        usageKind: PROVIDERS[p.providerId].capabilities.usage,
+      })),
+    };
+  }
+
+  // ------------------------------------------------------------------ routes
+
+  routes(): Route[] {
+    const who = (c: Ctx): Who => ({ admin: c.admin, name: c.who });
+    const wrap =
+      (fn: (c: Ctx) => unknown) =>
+      async (c: Ctx): Promise<unknown> => {
+        try {
+          return await fn(c);
+        } catch (e) {
+          if (e instanceof WorkspaceError) throw new HttpError(e.status, e.message, e.code);
+          if (e instanceof FolderError || e instanceof ImportError) throw new HttpError(400, e.message);
+          throw e;
+        }
+      };
+    const r = (method: string, pattern: RegExp, scope: Route['scope'], handler: (c: Ctx) => unknown, body?: { raw?: number; json?: number }): Route => ({ method, pattern, scope, handler: wrap(handler), ...body });
+    const conv = (id: string) => {
+      const c = this.repo.getConversation(id);
+      if (!c) throw new HttpError(404, 'That conversation no longer exists.');
+      return c;
+    };
+    const profile = (id: string) => {
+      const p = this.repo.getProfile(id);
+      if (!p) throw new HttpError(404, 'That profile no longer exists.');
+      return p;
+    };
+    const ID = '([0-9a-f-]{36})';
+
+    return [
+      r('GET', /^\/api\/ws\/bootstrap$/, 'any', (c) => ({
+        epoch: this.engine.bus.epoch,
+        seq: this.engine.bus.lastSeq,
+        admin: c.admin,
+        providers: PROVIDER_IDS.map((id) => {
+          const def = PROVIDERS[id];
+          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, available: !!this.engine.adapter(id) };
+        }),
+        profiles: this.repo.listProfiles().map((p) => this.publicProfile(p)),
+        projects: this.repo.listProjects(),
+        programs: this.programs(),
+        policy: getPolicy(this.repo),
+        runs: this.engine.activeRuns(),
+        dryRun: this.d.cfg.dryRun,
+      })),
+      r('GET', /^\/api\/ws\/events$/, 'any', (c) => this.openStream(c)),
+
+      // ---------------------------------------------------------- conversations
+      r('GET', /^\/api\/ws\/conversations$/, 'any', (c) => {
+        const q = c.url.searchParams;
+        const list = this.repo.listConversations({
+          query: q.get('q')?.slice(0, 200) || undefined,
+          projectId: q.get('projectId') || undefined,
+          archived: q.get('archived') === '1',
+          limit: Number(q.get('limit')) || 200,
+        });
+        return { conversations: list, runs: this.engine.activeRuns() };
+      }),
+      r('POST', /^\/api\/ws\/conversations$/, 'any', (c) => {
+        const b = c.body ?? {};
+        return this.engine.createConversation(
+          {
+            title: str(b.title, 200, 'Title', false),
+            projectId: str(b.projectId, 40, 'Project', false),
+            profileId: str(b.profileId, 40, 'Profile', false),
+            mode: b.mode === 'agent' ? 'agent' : 'chat',
+            workingDir: str(b.workingDir, 1000, 'Folder', false),
+            model: str(b.model, 100, 'Model', false),
+          },
+          who(c),
+        );
+      }),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => this.conversationView(conv(c.params[0]))),
+      r('PATCH', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => {
+        const b = c.body ?? {};
+        return this.engine.updateConversation(c.params[0], {
+          title: str(b.title, 200, 'Title', false),
+          pinned: bool(b.pinned),
+          archived: bool(b.archived),
+          projectId: b.projectId === null ? null : str(b.projectId, 40, 'Project', false),
+          model: b.model === null ? null : str(b.model, 100, 'Model', false),
+          profileId: str(b.profileId, 40, 'Profile', false),
+        });
+      }),
+      r('DELETE', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => ({ ok: this.engine.deleteConversation(c.params[0]) })),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => {
+        const b = c.body ?? {};
+        const ids = Array.isArray(b.attachmentIds) ? b.attachmentIds.filter((x: unknown) => typeof x === 'string' && x.length <= 40).slice(0, 8) : [];
+        return this.engine.send(c.params[0], { text: str(b.text, 200_000, 'Message')!, attachmentIds: ids, model: str(b.model, 100, 'Model', false) }, who(c));
+      }, { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', (c) => this.engine.retry(c.params[0], who(c))),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0]) })),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/steer$`), 'any', (c) => this.engine.steer(c.params[0], str(c.body?.text, 200_000, 'Message')!), { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/permissions/([^/]{1,200})$`), 'any', (c) => {
+        this.engine.decidePermission(c.params[0], c.params[1], c.body?.decision, who(c));
+        return { ok: true };
+      }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/mode$`), 'any', (c) => {
+        const b = c.body ?? {};
+        if (b.mode !== 'chat' && b.mode !== 'agent') throw new HttpError(400, 'Mode must be chat or agent.');
+        return this.engine.setMode(c.params[0], { mode: b.mode as Mode, workingDir: str(b.workingDir, 1000, 'Folder', false), confirm: b.confirm === true }, who(c));
+      }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/handoff/preview$`), 'any', (c) => {
+        const b = c.body ?? {};
+        const strategy = STRATEGIES.has(b.strategy) ? (b.strategy as HandoffStrategy) : undefined;
+        return this.engine.previewSwitch(c.params[0], str(b.toProfileId, 40, 'Profile')!, strategy);
+      }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/handoff$`), 'any', (c) => {
+        const b = c.body ?? {};
+        const strategy = STRATEGIES.has(b.strategy) ? (b.strategy as HandoffStrategy) : undefined;
+        return this.engine.switchProfile(
+          c.params[0],
+          { toProfileId: str(b.toProfileId, 40, 'Profile')!, strategy, text: str(b.text, 200_000, 'Context', false), model: str(b.model, 100, 'Model', false), confirm: b.confirm === true },
+          who(c),
+        );
+      }, { json: BIG_JSON }),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}/diff$`), 'any', async (c) => {
+        const cv = conv(c.params[0]);
+        if (cv.mode !== 'agent' || !cv.workingDir) return { repo: false, changes: [], diff: '', truncated: false };
+        return gitState(cv.workingDir, c.url.searchParams.get('diff') !== '0');
+      }),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}/export$`), 'any', (c) => {
+        const cv = conv(c.params[0]);
+        const md = exportMarkdown(cv, this.repo.listMessages(cv.id), (id) => this.repo.getProfile(id)?.displayName);
+        c.res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${cv.title.replace(/[^\w .-]/g, '_').slice(0, 60) || 'conversation'}.md"`,
+          'Cache-Control': 'no-store',
+        });
+        c.res.end(md);
+        return undefined;
+      }),
+
+      // ---------------------------------------------------------- attachments
+      r('POST', /^\/api\/ws\/attachments$/, 'any', (c) => {
+        const mime = String(c.req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+        const name = (c.url.searchParams.get('name') ?? 'image').slice(0, 120);
+        const convId = c.url.searchParams.get('conversationId') || undefined;
+        if (convId && !/^[0-9a-f-]{36}$/.test(convId)) throw new HttpError(400, 'Bad conversation');
+        if (!(c.body instanceof Buffer) || !c.body.length) throw new HttpError(400, 'The file is empty.');
+        return this.engine.addAttachment(convId, name, mime, c.body);
+      }, { raw: ATTACH_LIMIT }),
+      r('GET', /^\/api\/ws\/attachments\/([0-9a-f-]{36})$/, 'any', (c) => {
+        const a = this.repo.getAttachment(c.params[0]);
+        if (!a) throw new HttpError(404, 'Not found');
+        let data: Buffer;
+        try {
+          data = fs.readFileSync(a.path);
+        } catch {
+          throw new HttpError(404, 'Not found');
+        }
+        c.res.writeHead(200, { 'Content-Type': a.mime, 'Content-Length': data.length, 'Cache-Control': 'private, max-age=86400', 'Content-Disposition': 'inline' });
+        c.res.end(data);
+        return undefined;
+      }),
+
+      // ---------------------------------------------------------- profiles (status for all; changes on the PC only)
+      r('GET', /^\/api\/ws\/profiles$/, 'any', async (c) => {
+        const force = c.url.searchParams.get('refresh') === '1';
+        const list = this.repo.listProfiles();
+        const out = await Promise.all(
+          list.map(async (p) => {
+            const status = p.enabled ? await this.engine.profileStatus(p, force) : { billing: 'unknown' as const, detail: 'Turned off.' };
+            return { ...this.publicProfile(p), status };
+          }),
+        );
+        return { profiles: out };
+      }),
+      r('GET', new RegExp(`^/api/ws/profiles/${ID}/models$`), 'any', async (c) => {
+        const p = profile(c.params[0]);
+        const a = this.engine.adapter(p.providerId);
+        if (!a) return { models: [] };
+        const key = p.credentialRef ? await this.secrets.get(p.credentialRef) : undefined;
+        try {
+          return { models: await a.listModels(p, key) };
+        } catch (e) {
+          return { models: [], error: (e as Error).message };
+        }
+      }),
+      r('POST', /^\/api\/ws\/profiles$/, 'admin', (c) => {
+        const b = c.body ?? {};
+        if (!PROVIDER_IDS.includes(b.providerId)) throw new HttpError(400, 'Unknown provider.');
+        const p = createProfile(this.repo, this.profilesDir, {
+          providerId: b.providerId,
+          displayName: str(b.displayName, 80, 'Name')!,
+          isolated: b.isolated === true,
+          // Whatever loosens a safety setting is switched on afterwards, with an explicit confirmation.
+          settings: cleanSettings({ ...(b.settings ?? {}), apiEnabled: false, allowHeadless: false, agentApprovals: 'ask' }),
+          accountName: str(b.accountName, 80, 'Account', false),
+          subscription: str(b.subscription, 60, 'Plan', false),
+        });
+        this.engine.bus.publish('profiles.updated', {});
+        return this.publicProfile(p);
+      }),
+      r('PATCH', new RegExp(`^/api/ws/profiles/${ID}$`), 'admin', (c) => {
+        const p = profile(c.params[0]);
+        const b = c.body ?? {};
+        const patch: Parameters<Repo['updateProfile']>[1] = {};
+        if (b.displayName !== undefined) patch.displayName = str(b.displayName, 80, 'Name')!.trim() || p.displayName;
+        if (typeof b.enabled === 'boolean') patch.enabled = b.enabled;
+        if (b.settings && typeof b.settings === 'object') {
+          const merged: Record<string, unknown> = { ...p.settings };
+          for (const [k, v] of Object.entries(b.settings)) {
+            if (v === null) delete merged[k];
+            else merged[k] = v;
+          }
+          const next = cleanSettings(merged);
+          const rejected = Object.entries(b.settings).filter(([k, v]) => v !== null && v !== '' && !(k in next)).map(([k]) => k);
+          if (rejected.length) throw new HttpError(400, `Not a valid value for: ${rejected.join(', ')}.`, 'bad_setting');
+          // Turning on per-token billing, or headless Claude Code, needs the user's explicit confirmation.
+          if (next.apiEnabled && !p.settings.apiEnabled && b.confirm !== true) throw new HttpError(400, 'Confirm that this profile may use paid API usage.', 'needs_confirm');
+          if (next.allowHeadless && !p.settings.allowHeadless && b.confirm !== true) throw new HttpError(400, 'Confirm that the workspace may run Claude Code headless with your login.', 'needs_confirm');
+          if (next.agentApprovals === 'auto' && p.settings.agentApprovals !== 'auto' && b.confirm !== true) throw new HttpError(400, 'Confirm that agents may change files in the chosen folder without asking.', 'needs_confirm');
+          if (next.agentApprovals && p.providerId !== 'codex' && p.providerId !== 'claude-code') delete next.agentApprovals;
+          if (next.allowHeadless && p.providerId !== 'claude-code') delete next.allowHeadless;
+          patch.settings = next;
+        }
+        const out = this.repo.updateProfile(p.id, patch)!;
+        if (b.isDefault === true) this.repo.setDefaultProfile(p.id);
+        this.engine.forgetStatus(p.id);
+        this.engine.bus.publish('profiles.updated', {});
+        return this.publicProfile(this.repo.getProfile(out.id)!);
+      }),
+      r('DELETE', new RegExp(`^/api/ws/profiles/${ID}$`), 'admin', (c) => {
+        const p = profile(c.params[0]);
+        if (this.engine.activeRuns().some((x) => x.profileId === p.id)) throw new HttpError(409, 'This profile is answering right now. Stop it first.');
+        this.secrets.remove(p.credentialRef);
+        removeProfileDir(p, this.profilesDir);
+        this.repo.deleteProfile(p.id);
+        this.engine.forgetStatus(p.id);
+        this.engine.bus.publish('profiles.updated', {});
+        return { ok: true };
+      }),
+      r('PUT', new RegExp(`^/api/ws/profiles/${ID}/key$`), 'admin', async (c) => {
+        const p = profile(c.params[0]);
+        if (p.authType !== 'api_key') throw new HttpError(400, 'This profile signs in through its own program, not with a key.');
+        const key = str(c.body?.key, 500, 'Key')!.trim();
+        if (/\s/.test(key) || key.length < 8) throw new HttpError(400, 'That does not look like an API key.');
+        const ref = await this.secrets.put(key, p.credentialRef);
+        this.repo.updateProfile(p.id, { credentialRef: ref });
+        this.engine.forgetStatus(p.id);
+        this.engine.bus.publish('profiles.updated', {});
+        return { ok: true, hint: SecretStore.hint(key) };
+      }),
+      r('DELETE', new RegExp(`^/api/ws/profiles/${ID}/key$`), 'admin', (c) => {
+        const p = profile(c.params[0]);
+        this.secrets.remove(p.credentialRef);
+        this.repo.updateProfile(p.id, { credentialRef: undefined });
+        this.engine.forgetStatus(p.id);
+        this.engine.bus.publish('profiles.updated', {});
+        return { ok: true };
+      }),
+      r('POST', new RegExp(`^/api/ws/profiles/${ID}/login$`), 'admin', async (c) => {
+        const p = profile(c.params[0]);
+        return this.openLogin(p);
+      }),
+      // The user says a paused plan limit has reset. If it has not, the provider refuses the next turn and pauses it again.
+      r('POST', new RegExp(`^/api/ws/profiles/${ID}/resume$`), 'any', (c) => {
+        const p = profile(c.params[0]);
+        const rl = this.repo.getRateLimits(p.id);
+        if (rl?.reached) {
+          const snap = { ...rl, reached: false, reachedUntil: undefined, updatedAt: Date.now() };
+          this.repo.setRateLimits(p.id, snap);
+          this.engine.bus.publish('rate_limits.updated', { profileId: p.id, snapshot: snap });
+        }
+        this.engine.forgetStatus(p.id);
+        return { ok: true };
+      }),
+
+      // ---------------------------------------------------------- projects
+      r('GET', /^\/api\/ws\/projects$/, 'any', () => ({ projects: this.repo.listProjects(), folders: this.safeFolders() })),
+      r('POST', /^\/api\/ws\/projects$/, 'any', (c) => {
+        const b = c.body ?? {};
+        const dir = this.engine.checkFolder(str(b.path, 1000, 'Folder'), who(c));
+        const name = str(b.name, 80, 'Name', false)?.trim() || path.basename(dir);
+        const p = this.repo.createProject(name, dir);
+        this.engine.bus.publish('projects.updated', {});
+        return p;
+      }),
+      r('PATCH', new RegExp(`^/api/ws/projects/${ID}$`), 'admin', (c) => {
+        const b = c.body ?? {};
+        if (!this.repo.getProject(c.params[0])) throw new HttpError(404, 'That project no longer exists.');
+        const def = b.defaultProfileId === null ? null : str(b.defaultProfileId, 40, 'Profile', false);
+        if (def && !this.repo.getProfile(def)) throw new HttpError(400, 'That profile no longer exists.');
+        this.repo.updateProject(c.params[0], { name: str(b.name, 80, 'Name', false)?.trim() || undefined, defaultProfileId: def });
+        this.engine.bus.publish('projects.updated', {});
+        return this.repo.getProject(c.params[0]);
+      }),
+      r('DELETE', new RegExp(`^/api/ws/projects/${ID}$`), 'admin', (c) => {
+        const ok = this.repo.deleteProject(c.params[0]);
+        this.engine.bus.publish('projects.updated', {});
+        return { ok };
+      }),
+
+      // ---------------------------------------------------------- usage and policy
+      r('GET', /^\/api\/ws\/usage$/, 'any', () => this.usage()),
+      r('PATCH', /^\/api\/ws\/policy$/, 'admin', (c) => {
+        const next = cleanPolicy({ ...getPolicy(this.repo), ...(c.body ?? {}) });
+        this.repo.setSetting('usagePolicy', next);
+        this.engine.bus.publish('usage.updated', {});
+        return next;
+      }),
+
+      // ---------------------------------------------------------- import (the user's own export file)
+      r('POST', /^\/api\/ws\/import$/, 'admin', (c) => {
+        if (!(c.body instanceof Buffer) || !c.body.length) throw new HttpError(400, 'Choose the export file first.');
+        const { kind, conversations } = parseExport(c.body);
+        const res = saveImport(this.repo, kind, conversations);
+        this.engine.bus.publish('conversations.imported', { result: res });
+        return res;
+      }, { raw: IMPORT_LIMIT }),
+
+      // ---------------------------------------------------------- Claude Code permission prompts (this PC only)
+      r('POST', /^\/api\/ws\/bridge\/permission$/, 'admin', async (c) => {
+        const auth = String(c.req.headers.authorization ?? '');
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        const out = token ? await this.bridge.handle(token, c.body) : undefined;
+        if (!out) throw new HttpError(403, 'Unknown run');
+        return out;
+      }, { json: 16 * 1024 * 1024 }),
+    ];
+  }
+
+  private openStream(c: Ctx): undefined {
+    const { res, req, url } = c;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const bus = this.engine.bus;
+    const epoch = url.searchParams.get('epoch');
+    const since = Number(url.searchParams.get('since') ?? req.headers['last-event-id']);
+    res.write('retry: 2000\n\n');
+    const replay = epoch === bus.epoch && Number.isFinite(since) ? bus.since(since) : undefined;
+    if (replay) {
+      for (const e of replay) res.write(`id: ${e.seq}\nevent: ws\ndata: ${JSON.stringify(e)}\n\n`);
+    } else {
+      // A new server, or too far behind: the client reloads what it shows, then follows from here.
+      res.write(`event: reset\ndata: ${JSON.stringify({ epoch: bus.epoch, seq: bus.lastSeq })}\n\n`);
+    }
+    this.streams.add(res);
+    req.on('close', () => this.streams.delete(res));
+    return undefined;
+  }
+
+  /** Opens the provider's own sign-in in a console window, with this profile's config folder. */
+  private async openLogin(p: Profile): Promise<{ ok: boolean; message: string }> {
+    const id = p.providerId === 'codex' ? 'codex' : p.providerId === 'claude-code' ? 'claude' : undefined;
+    if (!id) throw new HttpError(400, 'API profiles use a key: paste it in the profile instead.');
+    const exe = this.d.agents.exe(id);
+    if (!exe) throw new HttpError(400, `${PROVIDERS[p.providerId].name} is not installed on this PC.`);
+    const args = id === 'codex' ? ['login'] : ['auth', 'login'];
+    const label = `${path.basename(exe)} ${args.join(' ')}`;
+    if (this.d.cfg.dryRun) return { ok: true, message: `Dry run: would open "${label}" for ${p.displayName}.` };
+    const q = (s: string) => `"${s.replace(/"/g, '')}"`;
+    // The window title is the only user text on this command line: plain characters only, so cmd can't expand or split it.
+    const title = `Sign in: ${p.displayName}`.replace(/[^\p{L}\p{N} ._:()@-]/gu, ' ').slice(0, 100);
+    const line = ['/c', 'start', q(title), '/D', q(this.dataDir), q(exe), ...args.map(q)].join(' ');
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn('cmd.exe', [line], { detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true, env: profileEnv(p), cwd: this.dataDir });
+      child.once('error', reject);
+      child.once('spawn', () => {
+        child.unref();
+        resolve();
+      });
+    });
+    this.engine.forgetStatus(p.id);
+    return { ok: true, message: `Opened ${PROVIDERS[p.providerId].name}'s own sign-in in a new window. Come back here when it says you're signed in.` };
+  }
+}
+
+export function exportMarkdown(conv: Conversation, messages: Message[], profileName: (id: string) => string | undefined): string {
+  const lines = [`# ${conv.title}`, '', `Exported from Agent Monitor on ${new Date().toISOString()}.${conv.source.startsWith('import:') ? ' This is a local copy of an imported conversation.' : ''}`, ''];
+  for (const m of messages) {
+    const who = m.role === 'user' ? 'You' : m.role === 'assistant' ? `${(m.profileId && profileName(m.profileId)) || 'Assistant'}${m.model ? ` · ${m.model}` : ''}` : 'Event';
+    lines.push(`## ${who} — ${new Date(m.createdAt).toISOString()}`, '');
+    for (const b of m.content) {
+      if (b.type === 'text') lines.push(b.text, '');
+      else if (b.type === 'code') lines.push('```' + (b.language ?? ''), b.code, '```', '');
+      else if (b.type === 'tool_call') lines.push(`> Tool: ${b.title} (${b.status})`, '');
+      else if (b.type === 'permission') lines.push(`> Permission: ${b.title} — ${b.state}`, '');
+      else if (b.type === 'error') lines.push(`> Error: ${b.message}`, '');
+      else if (b.type === 'notice') lines.push(`> ${b.text}`, '');
+      else if (b.type === 'handoff') lines.push(`> Switched from ${b.fromLabel ?? '?'} to ${b.toLabel} (${b.strategy})`, '');
+      else if (b.type === 'image') lines.push(`> [image: ${b.name ?? b.attachmentId}]`, '');
+    }
+  }
+  return lines.join('\n');
+}

@@ -141,7 +141,19 @@ export interface QuotaWindow {
 export type RemoteKind = 'session' | 'daemon' | 'phone-link';
 export type RemoteState = 'on' | 'off' | 'starting' | 'error' | 'unknown';
 
-export type AgentAction = 'remote-on' | 'remote-off' | 'phone-link' | 'refresh';
+export type AgentAction = 'remote-on' | 'remote-off' | 'phone-link' | 'refresh' | 'update';
+
+/** Whether a newer version of the agent's program exists, and how its last update from here went. */
+export interface AgentUpdate {
+  /** The newest version the vendor publishes, when it can be looked up. */
+  latest?: string;
+  /** `latest` is newer than the installed version. */
+  available: boolean;
+  state: 'idle' | 'running' | 'done' | 'failed';
+  message?: string;
+  /** When `state` last changed. */
+  at?: number;
+}
 
 export interface AgentRemote {
   kind: RemoteKind;
@@ -165,6 +177,7 @@ export interface AgentStatus {
   vendor: string;
   installed: boolean;
   version?: string;
+  update?: AgentUpdate;
   /** Signed in to the subscription (undefined: could not tell). */
   signedIn?: boolean;
   /** Plan or login kind, e.g. "Claude Pro", "ChatGPT Plus", "Google account". */
@@ -214,4 +227,6 @@ export interface NotifyPrefs {
   problems: boolean;
   /** The PC woke up or came back online. */
   system: boolean;
+  /** Workspace: an agent needs approval, a long reply finished, a usage limit was reached. Missing: on. */
+  workspace?: boolean;
 }

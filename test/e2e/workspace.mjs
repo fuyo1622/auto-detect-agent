@@ -1,0 +1,288 @@
+// Browser test of the AI workspace: the real app from source in headless Edge, with stand-in programs for Codex and
+// Claude Code (test/fixtures), its own data folder and ports 17440/17441. Nothing reaches a real provider or account.
+// It checks a chat reply, agent mode with an approval and a file change, Stop, provider switching with consent,
+// updating a program (a stand-in registry and updater), the phone view, the monitor switch, and that the page logs no errors. About a minute. `npm run e2e:workspace` tests the
+// source, `npm run e2e:workspace:exe` the built dist\AgentMonitor.exe (it unpacks into a sandbox, not the installed copy).
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { connectBrowser, openPage, ownEdge, sleep, startEdge, stopEdge } from './cdp.mjs';
+
+ownEdge(17498);
+
+const ROOT = path.resolve(import.meta.dirname, '..', '..');
+const EXE = process.argv.includes('--exe') ? path.join(ROOT, 'dist', 'AgentMonitor.exe') : undefined;
+const HERE = path.join(os.tmpdir(), 'agent-monitor-ws-e2e');
+const DATA = path.join(HERE, 'data');
+const PROJECT = path.join(HERE, 'project');
+const ADMIN = 'http://127.0.0.1:17441';
+const results = [];
+const check = (name, ok, extra = '') => {
+  results.push({ name, ok: !!ok });
+  console.log(`${ok ? '  PASS' : '  FAIL'}  ${name}${extra ? `  (${String(extra).slice(0, 300)})` : ''}`);
+};
+const step = (s) => console.log(`\n== ${s}`);
+
+fs.rmSync(HERE, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+fs.mkdirSync(PROJECT, { recursive: true });
+const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: PROJECT, stdio: 'pipe' });
+git('init', '-q');
+fs.writeFileSync(path.join(PROJECT, 'README.md'), '# e2e\n');
+fs.copyFileSync(path.join(ROOT, 'test', 'fixtures', 'fake-codex.mjs'), path.join(HERE, 'fake-codex.mjs')); // a copy, so it can look updated
+git('add', '.');
+git('commit', '-qm', 'init');
+// The version list Agent Monitor asks (a stand-in for the npm registry).
+const lookups = [];
+const registry = http.createServer((req, res) => {
+  lookups.push(req.url);
+  res.end(JSON.stringify({ latest: req.url.includes('codex') ? '0.2.0' : '2.0.0', stable: '2.0.0' }));
+});
+await new Promise((r) => registry.listen(0, '127.0.0.1', r));
+const CODEX_STATE = path.join(HERE, 'codex-version.txt');
+fs.writeFileSync(
+  path.join(HERE, 'config.json'),
+  JSON.stringify({
+    phonePort: 17440,
+    adminPort: 17441,
+    dryRun: false, // the update really runs, on the stand-in; the real agents are off or replaced below
+    updateRegistry: `http://127.0.0.1:${registry.address().port}`,
+    tray: false,
+    paths: { data: DATA, claudeHome: path.join(HERE, 'claude-home'), claudeAppData: path.join(HERE, 'claude-appdata') },
+    agents: { codex: { command: path.join(HERE, 'fake-codex.mjs') }, claude: { command: path.join(ROOT, 'test', 'fixtures', 'fake-claude.mjs') }, antigravity: { enabled: false }, opencode: { enabled: false } },
+  }),
+);
+
+step(EXE ? 'start the packaged app' : 'start the app from source');
+const logFile = path.join(HERE, 'console.txt');
+const env = { ...process.env, FAKE_CODEX_STATE: CODEX_STATE, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
+const app = EXE
+  ? spawn(EXE, ['--foreground'], { cwd: path.dirname(EXE), env, stdio: ['ignore', 'pipe', 'pipe'] })
+  : spawn(process.execPath, [path.join(ROOT, 'src', 'main.ts'), '--foreground'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+app.stdout.on('data', (d) => fs.appendFileSync(logFile, d));
+app.stderr.on('data', (d) => fs.appendFileSync(logFile, d));
+const api = async (method, p, body) => {
+  const r = await fetch(ADMIN + p, { method, headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e' }, body: body ? JSON.stringify(body) : undefined }).catch(() => undefined);
+  return r && { status: r.status, json: await r.json().catch(() => ({})) };
+};
+for (let i = 0; i < 100 && (await api('GET', '/api/ws/bootstrap'))?.status !== 200; i++) await sleep(200);
+check('the workspace answers', (await api('GET', '/api/ws/bootstrap'))?.status === 200);
+
+let page;
+let browser;
+try {
+  await startEdge();
+  browser = await connectBrowser();
+  page = await openPage(browser, 'about:blank');
+  await page.page('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await page.navigate(`${ADMIN}/`);
+  const $text = (sel) => page.evaluate(`document.querySelector(${JSON.stringify(sel)})?.innerText ?? ''`);
+  const click = (sel) => page.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) throw new Error('no ' + ${JSON.stringify(sel)}); e.click(); return true; })()`);
+  const type = (sel, text) => page.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(text)}; e.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  const sendText = async (text) => {
+    await type('#ws-input', text);
+    await click('#ws-composer button[type=submit]');
+  };
+  const lastReply = () => page.evaluate(`[...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? ''`);
+  const idle = () => page.waitFor(`!document.querySelector('[data-w=stop]') || document.querySelector('[data-w=stop]').hidden`, 20000);
+
+  step('chat with Codex (stand-in)');
+  await page.waitFor(`!!document.querySelector('#ws-input') && !document.body.classList.contains('v-monitor')`);
+  check('the workspace is the default view', await page.evaluate(`getComputedStyle(document.querySelector('#app')).display === 'none'`));
+  const side = await $text('#ws-side');
+  check('the sidebar has new conversation, search and accounts', /\bNew\b/.test(side) && !!(await page.evaluate(`!!document.querySelector('#ws-search')`)) && /Agents|Accounts/i.test(side), side.replace(/\s+/g, ' ').slice(0, 200));
+  const checked = await page.evaluate(`document.querySelector('input[name=ws-new-profile]:checked')?.getAttribute('aria-label')`);
+  check('the default profile is preselected', /Codex/i.test(checked ?? ''), checked);
+  await sendText('Say hello please');
+  await page.waitFor(`[...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText.includes('Hello from fake Codex')`, 20000);
+  await idle();
+  const reply = await lastReply();
+  check('the reply arrives, rendered as Markdown', await page.evaluate(`!![...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.querySelector('strong')`), reply.slice(0, 120));
+  check('the reply says which model and that it is the subscription', /fake-model/.test(reply) && /Subscription/i.test(reply), reply.replace(/\s+/g, ' ').slice(0, 200));
+  const title = await page.evaluate(`document.querySelector('#ws-title')?.value ?? document.querySelector('#ws-title')?.innerText`);
+  check('the conversation is named after the first message', /Say hello/.test(title ?? ''), title);
+  check('it is listed in the sidebar', /Say hello/.test(await $text('#ws-side')));
+
+  step('agent mode in a project folder, with approvals');
+  await click('[data-w=new]');
+  await page.waitFor(`!!document.querySelector('input[name=ws-new-mode][value=agent]')`);
+  await page.evaluate(`(() => { const r = document.querySelector('input[name=ws-new-mode][value=agent]'); r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await page.waitFor(`!!document.querySelector('#ws-new-path')`);
+  await type('#ws-new-path', PROJECT);
+  await click('[data-w=add-folder]');
+  await page.waitFor(`[...document.querySelectorAll('#ws-new-folder option')].some(o => o.selected && o.value === ${JSON.stringify(PROJECT)})`, 10000).catch(() => undefined);
+  const folderOk = await page.evaluate(`document.querySelector('#ws-new-folder')?.value === ${JSON.stringify(PROJECT)}`);
+  check('a typed project folder is accepted and selected', folderOk);
+  await sendText('run the tests then edit the file');
+  await page.waitFor(`!!document.querySelector('[data-w=perm][data-d=allow]')`, 20000);
+  const card = await page.evaluate(`document.querySelector('[data-w=perm]').closest('.ws-perm, .ws-block, div').parentElement.innerText`);
+  check('a command approval card shows what will run', /echo hello-from-fake/.test(card), card.replace(/\s+/g, ' ').slice(0, 200));
+  check('the sidebar shows it needs approval', /Needs approval/i.test(await $text('#ws-side')));
+  await click('[data-w=perm][data-d=allow]');
+  await page.waitFor(`document.querySelectorAll('[data-w=perm][data-d=allow]').length === 1 && /hello\\.txt/.test(document.querySelector('[data-w=perm]').closest('div').parentElement.innerText)`, 20000).catch(() => undefined);
+  await page.waitFor(`!!document.querySelector('[data-w=perm][data-d=allow]')`, 20000);
+  await click('[data-w=perm][data-d=allow]');
+  await idle();
+  await sleep(300);
+  check('the allowed change was made', fs.existsSync(path.join(PROJECT, 'hello.txt')));
+  const msgs = await page.evaluate(`document.querySelector('#ws-msgs').innerText`);
+  check('the command output is shown', /hello-from-fake/.test(msgs));
+  await page.evaluate(`document.body.classList.contains('ws-panel-open') || document.querySelector('[data-w=panel]').click(), true`);
+  await page.waitFor(`!!document.querySelector('[data-w=panel-tab][data-tab=changes]')`);
+  await click('[data-w=panel-tab][data-tab=changes]');
+  await page.waitFor(`/hello\\.txt/.test(document.querySelector('#ws-panel').innerText)`, 10000).catch(() => undefined);
+  const panel = await $text('#ws-panel');
+  check('the Changes panel lists the new file and its diff', /hello\.txt/.test(panel) && /hello from fake codex/.test(panel), panel.replace(/\s+/g, ' ').slice(0, 200));
+  await click('[data-w=panel-tab][data-tab=task]');
+  await page.waitFor(`/Next|Remaining|Objective/i.test(document.querySelector('#ws-panel').innerText)`, 10000).catch(() => undefined);
+  check('the Task panel shows the checkpoint', /Objective|Next/i.test(await $text('#ws-panel')));
+
+  step('Stop a slow reply');
+  await sendText('something slow');
+  await page.waitFor(`/word3/.test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 15000);
+  await click('[data-w=stop]');
+  await idle();
+  const stopped = await lastReply();
+  check('Stop keeps what arrived and marks it interrupted', /word3/.test(stopped) && !/word59/.test(stopped) && /Interrupted|Stopped/i.test(stopped), stopped.replace(/\s+/g, ' ').slice(-120));
+
+  step('switch the conversation to Claude Code (stand-in) with consent');
+  const claude = (await api('GET', '/api/ws/profiles')).json.profiles.find((p) => p.providerId === 'claude-code');
+  await api('PATCH', `/api/ws/profiles/${claude.id}`, { settings: { allowHeadless: true }, confirm: true });
+  await click('[data-w=switch]');
+  await page.waitFor(`!!document.querySelector('#ws-sw-profile')`);
+  await page.evaluate(`(() => { const s = document.querySelector('#ws-sw-profile'); s.value = ${JSON.stringify(claude.id)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await page.waitFor(`(document.querySelector('#ws-sw-text')?.value ?? '').length > 20`, 10000);
+  const preview = await page.evaluate(`document.querySelector('#ws-sw-text').value`);
+  check('the handoff preview shows the context that will be sent', /hello/i.test(preview), preview.slice(0, 120));
+  await click('[data-w=sw-go]');
+  await sleep(500);
+  const convId = await page.evaluate(`localStorage.getItem('ws.current')`);
+  const before = (await api('GET', `/api/ws/conversations/${convId}`))?.json?.conversation;
+  check('without consent nothing is switched', !!before && before.activeProfileId !== claude.id && !!(await page.evaluate(`!!document.querySelector('#ws-sw-text')`)));
+  await page.evaluate(`(() => { const c = document.querySelector('#ws-sw-consent'); if (c) { c.checked = true; c.dispatchEvent(new Event('change', { bubbles: true })); } return true; })()`);
+  await click('[data-w=sw-go]');
+  await page.waitFor(`!document.querySelector('#ws-sw-text')`, 10000);
+  // The handed-over context mentions "run", so the Claude Code stand-in asks to run a command first.
+  await sendText('and now?');
+  await page.waitFor(`!!document.querySelector('[data-w=perm][data-d=allow]')`, 20000);
+  const opts = await page.evaluate(`[...document.querySelectorAll('[data-w=perm]')].map(b => b.dataset.d).join(',')`);
+  check('Claude Code asks through the permission server, with Allow once and Deny only', opts === 'allow,deny', opts);
+  await click('[data-w=perm][data-d=allow]');
+  await page.waitFor(`/Hi from fake Claude/.test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 20000);
+  await idle();
+  const after = await page.evaluate(`document.querySelector('#ws-msgs').innerText`);
+  check('Claude Code answers after the switch, and the handoff is recorded', /Hi from fake Claude/.test(after) && /hi-from-fake-claude/.test(after) && /Switched|handoff|Handed/i.test(after), after.replace(/\s+/g, ' ').slice(-200));
+
+  step('a project gets its own profile');
+  await page.evaluate(`document.querySelector('[data-w=view][data-view=accounts]').click(), true`);
+  await page.waitFor(`!!document.querySelector('[data-w-change=project-profile]')`, 10000);
+  await page.evaluate(`(() => { const s = document.querySelector('[data-w-change=project-profile]'); s.value = ${JSON.stringify(claude.id)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await sleep(500);
+  const proj = (await api('GET', '/api/ws/projects')).json.projects.find((p) => p.path === PROJECT);
+  check('choosing a profile for a project saves it', proj?.defaultProfileId === claude.id, JSON.stringify(proj));
+  await click('[data-w=new]');
+  await page.waitFor(`!!document.querySelector('input[name=ws-new-mode][value=agent]')`);
+  await page.evaluate(`(() => { const r = document.querySelector('input[name=ws-new-mode][value=agent]'); r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await page.waitFor(`!!document.querySelector('#ws-new-folder')`);
+  await page.evaluate(`(() => { const s = document.querySelector('#ws-new-folder'); s.value = ${JSON.stringify(PROJECT)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await sleep(300);
+  const picked = await page.evaluate(`document.querySelector('input[name=ws-new-profile]:checked')?.value`);
+  check('picking that folder preselects its profile', picked === claude.id, picked);
+  await click(`[data-w=open][data-id="${convId}"]`);
+  await page.waitFor(`/Hi from fake Claude/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 10000);
+
+  step('update Codex from the app (stand-in updater)');
+  const program = async () => (await api('GET', '/api/ws/bootstrap')).json.programs.find((p) => p.id === 'codex');
+  const row = () => page.evaluate(`[...document.querySelectorAll('#ws-programs tbody tr')].find(r => /Codex/.test(r.innerText))?.innerText.replace(/\\s+/g, ' ') ?? ''`);
+  const modelNames = () => page.evaluate(`[...document.querySelectorAll('#ws-composer select option')].map(o => o.textContent.trim()).join(',')`);
+  const pickCodex = async () => {
+    await click('[data-w=new]');
+    await page.waitFor(`!!document.querySelector('input[name=ws-new-profile]')`);
+    await page.evaluate(`(() => { const r = [...document.querySelectorAll('input[name=ws-new-profile]')].find(x => /^Codex/.test(x.getAttribute('aria-label'))); r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await page.waitFor(`/Fake mini/.test(document.querySelector('#ws-composer select')?.innerText ?? '')`, 10000);
+  };
+  await pickCodex();
+  check('before the update its new model is not offered', !/Fake next/.test(await modelNames()), await modelNames());
+  check('the sidebar says an update is waiting', /Agents & accounts\s+Update/.test(await $text('.ws-side-nav')), await $text('.ws-side-nav'));
+  await click('[data-w=view][data-view=accounts]');
+  await page.waitFor(`!!document.querySelector('[data-w=update-program][data-id=codex]')`);
+  check('installed and newest versions are shown with an Update button', /0\.1\.0 0\.2\.0 Update to 0\.2\.0/.test(await row()), await row());
+  check('only the packages were looked up', lookups.length > 0 && lookups.every((u) => /^\/-\/package\/@(openai%2Fcodex|anthropic-ai%2Fclaude-code)\/dist-tags$/.test(u)), lookups.join(' '));
+  const modal = `[...document.querySelectorAll('[role=dialog]')].at(-1)`;
+  const confirmUpdate = async () => {
+    await click('[data-w=update-program][data-id=codex]');
+    await page.waitFor(`/Update Codex/.test(${modal}?.innerText ?? '')`, 10000);
+    const text = await page.evaluate(`${modal}.innerText`);
+    await page.evaluate(`[...${modal}.querySelectorAll('button')].find(b => b.textContent.trim() === 'Update').click()`);
+    return text;
+  };
+  fs.writeFileSync(`${CODEX_STATE}.how`, 'fail');
+  const asked = await confirmUpdate();
+  check('it asks first, naming the versions and the command', /from 0\.1\.0 to 0\.2\.0/.test(asked) && /codex update/.test(asked), asked.replace(/\s+/g, ' '));
+  await page.waitFor(`/could not be updated/.test(document.querySelector('#ws-programs')?.innerText ?? '')`, 15000);
+  check('a failed update says why and can be tried again', /no route to host/.test(await row()) && /Update to 0\.2\.0/.test(await row()), await row());
+  fs.rmSync(`${CODEX_STATE}.how`);
+  await confirmUpdate();
+  await page.waitFor(`/Updating…/.test(document.querySelector('#ws-programs')?.innerText ?? '')`, 10000);
+  check('it shows that it is updating', (await program()).update.state === 'running');
+  await page.waitFor(`/was updated from 0\\.1\\.0 to 0\\.2\\.0/.test(document.querySelector('#ws-programs')?.innerText ?? '')`, 15000);
+  check('then the new version, with nothing left to do', /0\.2\.0 0\.2\.0 Up to date/.test(await row()) && !/Update$/m.test((await $text('.ws-side-nav')).split('\n')[0]), await row());
+  await pickCodex();
+  await page.waitFor(`/Fake next/.test(document.querySelector('#ws-composer select')?.innerText ?? '')`, 10000).catch(() => undefined);
+  check('its new model is offered without a restart or reload', /Fake next/.test(await modelNames()), await modelNames());
+  const code = (await api('POST', '/api/admin/pairing', {})).json.code;
+  const phoneApi = (p, body, token) => fetch(`http://127.0.0.1:17440${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) }).then((r) => r.json());
+  const { token } = await phoneApi('/api/pair', { code, name: 'e2e phone' });
+  fs.writeFileSync(CODEX_STATE, '0.1.0');
+  fs.utimesSync(path.join(HERE, 'fake-codex.mjs'), new Date(), new Date());
+  await phoneApi('/api/agents/refresh', {}, token);
+  const fromPhone = await phoneApi('/api/agents/codex/update', { force: true }, token);
+  check('a phone cannot start an update', fromPhone.ok === false && /on the PC/.test(fromPhone.message) && fs.readFileSync(CODEX_STATE, 'utf8') === '0.1.0', JSON.stringify(fromPhone));
+  await click(`[data-w=open][data-id="${convId}"]`);
+  await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg')`, 10000);
+
+  step('phone layout');
+  await page.page('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await sleep(600);
+  const mobile = await page.evaluate(`(() => { const s = document.querySelector('#ws-side'); const r = s.getBoundingClientRect(); return { sideHidden: r.right <= 0 || getComputedStyle(s).visibility === 'hidden' || r.left >= innerWidth, overflow: document.documentElement.scrollWidth > innerWidth + 1, input: getComputedStyle(document.querySelector('#ws-input')).fontSize }; })()`);
+  check('on a phone the sidebar is a drawer and nothing overflows sideways', mobile.sideHidden && !mobile.overflow, JSON.stringify(mobile));
+  check('inputs use 16px text on a phone (no zoom on focus)', mobile.input === '16px', mobile.input);
+  await click('[data-w=drawer]');
+  await sleep(400);
+  check('the drawer opens', await page.evaluate(`(() => { const r = document.querySelector('#ws-side').getBoundingClientRect(); return r.left >= 0 && r.right > 100; })()`));
+  await click('.ws-scrim');
+  await page.page('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+
+  step('monitor switch and reload');
+  await click('[data-w=monitor]');
+  await sleep(300);
+  await page.evaluate(`location.hash = '#agents', true`);
+  await page.waitFor(`!!document.querySelector('#agent-codex')`, 10000).catch(() => undefined);
+  const agentCard = await $text('#agent-codex');
+  check('the monitor’s Codex card shows the version and offers the update too', /0\.1\.0/.test(agentCard) && /Update to 0\.2\.0/.test(agentCard), agentCard.replace(/\s+/g, ' ').slice(0, 250));
+  check('the monitor view opens', await page.evaluate(`document.body.classList.contains('v-monitor') && getComputedStyle(document.querySelector('#app')).display !== 'none'`));
+  await page.evaluate(`document.querySelector('[data-ws-open]')?.click(), true`);
+  await sleep(300);
+  check('and back to the workspace', await page.evaluate(`!document.body.classList.contains('v-monitor')`));
+  await page.reload();
+  await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg')`, 15000);
+  check('after a reload the conversation is still there', /Hi from fake Claude/.test(await page.evaluate(`document.querySelector('#ws-msgs').innerText`)));
+
+  check('no errors in the page console', page.consoleErrors.length === 0, page.consoleErrors.join(' ; '));
+} catch (e) {
+  check(`unexpected failure: ${e.message}`, false);
+} finally {
+  registry.close();
+  browser?.close();
+  await stopEdge();
+  await api('POST', '/api/admin/shutdown');
+  for (let i = 0; i < 50 && app.exitCode === null; i++) await sleep(200);
+  if (app.exitCode === null) app.kill();
+}
+const logText = fs.existsSync(path.join(DATA, 'agent.log')) ? fs.readFileSync(path.join(DATA, 'agent.log'), 'utf8') : '';
+const errors = logText.split('\n').filter((l) => / ERROR /.test(l));
+check('no errors in the app log', errors.length === 0, errors.join(' | '));
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed${failed.length ? `; FAILED: ${failed.map((f) => f.name).join('; ')}` : ''}`);
+process.exitCode = failed.length ? 1 : 0;

@@ -1,0 +1,121 @@
+# Architecture overview
+
+Agent Monitor is one Node.js program for Windows (run from source, or packaged as `AgentMonitor.exe`). Since 0.5.0 it
+has two parts that share the same background service, ports, pairing and push notifications:
+
+- **The session monitor** (0.1–0.4): watches Claude Code, Codex, Antigravity and opencode sessions on the PC,
+  reconnects Remote Control, starts sessions in Windows Terminal. Unchanged by the workspace.
+- **The AI workspace** (0.5): a chat and coding-agent UI. Conversations live in a local SQLite database. Replies come
+  from the user's own subscription programs (Codex, Claude Code) or, if the user opts in, from their own API keys.
+
+```
+ Browser (PC dashboard, 127.0.0.1:7421)        iPhone PWA (Tailscale HTTPS → 127.0.0.1:7420, device token)
+        │  /ws/main.js  (workspace UI)                │  same files; account administration hidden
+        │  /app.js      (monitor UI)                  │
+        └──────────── HTTP JSON + SSE (/api/ws/events) ──────────────┘
+                                 │
+                       src/server.ts  (Host/Origin checks, X-Agent-Client header, Bearer tokens, CSP)
+                                 │
+                 src/workspace/service.ts  (routes, validation, admin-only scopes)
+                                 │
+                 src/workspace/engine.ts   (runs, permissions, sessions, usage gate, event bus)
+          ┌──────────────┬───────┴─────────┬──────────────────────┬──────────────────┐
+     repo.ts + db.ts   secrets.ts      budget.ts             handoff.ts           git.ts
+     (SQLite,          (DPAPI-encrypted (policy, budgets,     (replay, checkpoint) (status + diff)
+      migrations)       API keys)        plan limits)
+                                 │
+                        adapters/  (one per provider, normalized events)
+     codex.ts ─── codex app-server (JSON-RPC over stdio, the user's Codex and its login)
+     claude-code.ts ─ claude -p --output-format stream-json (the user's Claude Code) + permission MCP server
+     openai-compat.ts ─ HTTPS /chat/completions (user's key; OpenAI or a compatible endpoint)
+     anthropic.ts ─── official @anthropic-ai/sdk, Messages API (user's key)
+```
+
+## Concepts kept separate
+
+| Concept | What it is | Where |
+|---|---|---|
+| Provider | Who makes the model or agent (Codex, Claude Code, OpenAI API, Anthropic API) | `providers.ts` |
+| Account | The person's account at a provider (personal, work); optional label on a profile | `accounts` table |
+| Service | The interface used (codex app-server, claude-code CLI, chat completions, messages) | `Profile.serviceId` |
+| Profile | One way to use a provider: account + login or key + billing + settings | `profiles` table |
+| Auth method | `external_cli` (the CLI's own login), `api_key` (encrypted key), `none` | `Profile.authType` |
+| Billing | `subscription`, `pay_as_you_go`, `api_credit`, `local` | `Profile.billingType` |
+| Runtime | The running program for a profile (one codex app-server per profile; one claude process per turn) | adapters |
+| Session | A provider-side session or thread inside a conversation (Codex thread id, Claude session id) | `agent_sessions` table |
+| Conversation | What the user sees: messages made of content blocks, possibly across several sessions and profiles | `conversations`, `messages` |
+| Task | The objective of an agent conversation, with checkpoints | `tasks`, `checkpoints` |
+
+## Adapters
+
+Every adapter implements `AgentAdapter` (`src/workspace/adapters/types.ts`): `capabilities`, `status`,
+`listModels`, `run`, plus optional `steer` and `blocked`. `run` gets a `RunInput` (text, images, history for
+stateless providers, the provider session to continue, an abort signal, a `requestPermission` callback and, for API
+profiles only, the decrypted key in memory). It reports progress as normalized `AgentEvent`s:
+`session.created/resumed`, `message.started/delta/completed`, `tool.started/output/completed`,
+`file.changed`, `diff.updated`, `usage.updated`, `rate_limit.updated/reached`, `notice`, `error`.
+
+The engine turns those events into content blocks (`text`, `tool_call`, `permission`, `error`, `notice`, `handoff`,
+`image`) on one assistant message. It writes the message to SQLite at most every `flushMs` (and always at the end).
+It publishes each change on the event bus. Adding a provider means writing one adapter and one entry in
+`providers.ts`; the UI reads capabilities from the server and shows only what the provider can do.
+
+## Live updates and reconnect
+
+`EventBus` gives every event a sequence number and keeps the last 5000 in memory. It also has a random epoch per
+process start. The browser reads `/api/ws/events?epoch=…&since=…` as Server-Sent Events, through `fetch`, so it can
+send the phone's Bearer token. Reconnects back off from 1 s to 15 s and resend the last epoch and sequence:
+
+- same epoch, sequence still in the buffer → the missed events are replayed;
+- other epoch (the service restarted) or too old → `event: reset`, and the client reloads the conversation from the
+  database.
+
+Replies keep running when the browser closes. The run belongs to the service, not to the page. After a crash or
+reboot, replies that were streaming are marked "interrupted" at the next start, keeping the text that had arrived.
+At a normal shutdown, running replies are stopped and have up to 3 seconds to record that before the database closes.
+
+## Storage and upgrade
+
+- `data/workspace.db`: SQLite (`node:sqlite`, WAL mode), schema version in `pragma user_version`.
+  Migrations are applied one by one inside a transaction. Before upgrading an existing file, a consistent copy is
+  written next to it (`workspace.db.bak-v<old>`). A database from a newer version is refused and left untouched.
+- `data/secrets/`: API keys, each encrypted with Windows DPAPI for the current user. The database holds only an
+  opaque reference.
+- `data/profiles/<id>/`: config folders of isolated profiles (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`).
+- `data/workspace/`: attachments, per-turn MCP config files, and an empty scratch folder per chat-mode conversation
+  (the working directory the CLI gets when it must not touch a project).
+- `data/state.json`: the monitor's settings and paired phones. The workspace never writes to it, so upgrading from
+  0.4.0 keeps settings, paired devices and session history.
+
+## Program updates
+
+`src/agents/updates.ts` knows each vendor's update command and where its newest version number is published.
+`Agents` (`registry.ts`) adds `update` to each agent's status and runs the updater when asked. `Actions` allows it only
+from the PC and only after a confirmation. Agent Monitor downloads nothing itself, and doesn't stop an updater that
+takes long, because half an installation is worse than a slow one.
+
+Every version change, whether made here or in a terminal, raises `version-changed`. The workspace then calls the adapter's
+`reload()`: Codex's model list is forgotten, idle `codex app-server` processes are closed, and one with a running turn is
+closed when that turn ends. The page gets `models.updated` and `programs.updated`, so no restart or reload is needed.
+
+## Security model (summary)
+
+- Two ports, both on 127.0.0.1. The PC port (7421) checks Host and Origin headers, and changes need an
+  `X-Agent-Client` header. The phone port (7420) needs a device token from pairing and is reached only through
+  `tailscale serve` (tailnet only, never `funnel`).
+- Routes have a scope. `any`: PC or a paired phone. `admin`: PC only (profiles, keys, policy, import, project
+  settings, the permission bridge). A phone may pick only folders the PC already knows.
+- Inputs are validated on the server (lengths, ids, model names, URLs, settings keys; unknown setting values are
+  refused). Folders for agent mode must exist and be absolute. Drive roots, the user folder itself, Windows and
+  program folders, and Agent Monitor's data are refused.
+- No shell is ever built from user text. The CLIs are started with argument arrays, and the user's message goes to
+  the agent's stdin or protocol, not to a command line.
+- Provider sandboxes are kept: Codex runs read-only in chat mode and `workspace-write` (the chosen folder only, no
+  network) in agent mode. Claude Code chat mode has no tools and no MCP servers.
+- Secrets never reach the browser or the log. Keys stay in DPAPI files. Provider output is redacted (key patterns,
+  bearer tokens, JWTs, secret-named fields) before it is stored or logged.
+- Markdown from models is rendered by `web/ws/markdown.js`. It escapes everything first, writes only its own tags,
+  and allows only `http(s)`/`mailto` links. CSP `script-src 'self'` blocks inline script anyway.
+
+Details: [provider-capabilities.md](provider-capabilities.md), [session-and-handoff.md](session-and-handoff.md),
+[authentication-and-billing.md](authentication-and-billing.md).

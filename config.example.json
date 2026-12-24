@@ -9,6 +9,8 @@
   "claudeCommand": "claude",
   "agentRefreshMinutes": 5,
   "opencodePhonePort": 8443,
+  "checkUpdates": true,
+  "updateRegistry": "https://registry.npmjs.org",
   "agents": {},
   "tray": true,
   "publicUrl": "",

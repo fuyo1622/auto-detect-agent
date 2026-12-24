@@ -62,6 +62,13 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { dryRun?: boolean; statu
       calls.push(`phoneLink ${id}`);
       return 'https://pc.ts.net:8443/auth/connect/X';
     },
+    updateCommand: (id: AgentId) => `${id} update`,
+    openSessions: () => 2,
+    update: async (id: AgentId) => {
+      calls.push(`update ${id}`);
+      if (calls.includes('fail')) throw new Error('download failed');
+      return 'Codex was updated from 0.1.0 to 0.2.0.';
+    },
   } as unknown as Agents;
   const opened: ResumeSpec[] = [];
   const launcher: Launcher = { inTerminal: async (spec) => void opened.push(spec), packagedApp: async () => {} };
@@ -180,4 +187,32 @@ test('agent actions: only the ones the agent offers right now; failures are repo
   assert.equal(failed.ok, false);
   assert.equal(failed.message, 'agy said no');
   assert.equal(actions.history[0].ok, false);
+});
+
+test('update: only from the PC, only after a yes, then in the background with its result in the activity list', async (t) => {
+  const codex = status('codex', { vendor: 'OpenAI', version: '0.1.0', update: { latest: '0.2.0', available: true, state: 'idle' }, actions: ['refresh', 'update'] });
+  const { actions, calls } = setup(t, { statuses: [codex, status('claude')] });
+  const phone = await actions.agent('codex', 'update', { by: 'iPhone', admin: false, force: true });
+  assert.deepEqual([phone.ok, phone.needsConfirm], [false, undefined]);
+  assert.match(phone.message, /only be updated on the PC/);
+
+  const ask = await actions.agent('codex', 'update', { by: 'PC', admin: true });
+  assert.equal(ask.needsConfirm, true);
+  assert.match(ask.message, /Update Codex from 0\.1\.0 to 0\.2\.0\? This runs OpenAI’s own updater \(codex update\).*2 open sessions keep the old version/);
+  assert.deepEqual(calls, [], 'nothing ran yet');
+
+  assert.match((await actions.agent('codex', 'update', { by: 'PC', admin: true, dryRun: true })).plan![0], /Run codex update/);
+  assert.deepEqual(calls, []);
+
+  const go = await actions.agent('codex', 'update', { by: 'PC', admin: true, force: true });
+  assert.deepEqual([go.ok, go.message], [true, 'Updating Codex. This can take a few minutes.']);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(calls, ['update codex']);
+  assert.deepEqual([actions.history[0].ok, actions.history[0].message], [true, 'Codex was updated from 0.1.0 to 0.2.0.']);
+
+  (calls as string[]).push('fail');
+  await actions.agent('codex', 'update', { by: 'PC', admin: true, force: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual([actions.history[0].ok, actions.history[0].message], [false, 'download failed']);
+  assert.equal((await actions.agent('claude', 'update', { by: 'PC', admin: true, force: true })).ok, false, 'not offered, not run');
 });

@@ -20,6 +20,8 @@ import { Store } from './store.ts';
 import { Tailscale } from './tailscale.ts';
 import { sleep } from './util.ts';
 import { VERSION } from './version.ts';
+import { runPermissionMcp } from './workspace/permission-mcp.ts';
+import { Workspace } from './workspace/service.ts';
 
 const args = process.argv.slice(2);
 const command = args.find((a) => !a.startsWith('-'));
@@ -30,9 +32,15 @@ const USAGE = `Agent Monitor ${VERSION}
   --background     run in the background (what the sign-in shortcut does)
   --foreground     run in this console (Ctrl+C to stop)
   status | pair | stop
-  install | uninstall [--purge] [--quiet]`;
+  install | uninstall [--purge] [--quiet]
+  mcp-permission   (started by the workspace for Claude Code's permission prompts)`;
 
 async function entry(): Promise<void> {
+  // Claude Code starts this for one workspace turn: answer on stdio and exit, nothing else.
+  if (command === 'mcp-permission') {
+    await runPermissionMcp();
+    process.exit(0);
+  }
   const cfg = loadConfig();
 
   if (command && CLI_COMMANDS.has(command)) process.exit(await runCliCommand(cfg, command));
@@ -129,6 +137,18 @@ async function runAgent(cfg: Config): Promise<void> {
   const auto = new AutoReconnect(store, actions, notifier, log);
   const startedAt = Date.now();
 
+  let workspace: Workspace | undefined;
+  try {
+    workspace = new Workspace({
+      cfg,
+      log,
+      agents,
+      notify: (p) => void notifier.send('workspace', { title: p.title, body: p.body, tag: p.tag, url: p.url }),
+    });
+  } catch (e) {
+    log.error('the AI workspace could not start (the monitor keeps running):', e);
+  }
+
   let tray: ChildProcess | undefined;
   let stopping = false;
   const shutdown = async (why: string) => {
@@ -137,11 +157,12 @@ async function runAgent(cfg: Config): Promise<void> {
     log.info(`stopping (${why})`);
     monitor.stop();
     agents.stop();
-    servers.close();
+    const closing = servers.close();
     await awake.release();
     helper.stop();
     tray?.kill();
     store.saveNow();
+    await closing; // the workspace waits at most a few seconds for running replies to record that they stopped
     setTimeout(() => process.exit(0), 300);
   };
 
@@ -161,6 +182,7 @@ async function runAgent(cfg: Config): Promise<void> {
     helperMode: () => helper.mode,
     shutdown: () => void shutdown('requested'),
     startAtSignIn: isInstalledCopy() ? (on) => startAtSignIn(on) : undefined,
+    workspace,
   });
   try {
     await servers.listen();

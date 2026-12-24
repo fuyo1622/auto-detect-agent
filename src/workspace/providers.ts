@@ -1,0 +1,112 @@
+// The providers the workspace can talk to, what each one can do, and how its billing works.
+// These are static facts about each integration; a profile's live status comes from its adapter.
+import type { AuthType, BillingType, Capabilities, ProviderId } from './types.ts';
+
+export interface ProviderDef {
+  id: ProviderId;
+  name: string;
+  vendor: string;
+  serviceId: string;
+  /** How a new profile of this provider signs in, and who pays by default. */
+  authType: AuthType;
+  billingType: BillingType;
+  capabilities: Capabilities;
+  /** Plain-language description of what this integration is (and is not). */
+  about: string;
+  /** Honest limits, shown next to the provider. */
+  limits: string[];
+  /** Agent Monitor agent whose program this provider runs, if any. */
+  agentId?: 'claude' | 'codex';
+  /** Where the user continues in the vendor's own app. */
+  officialApp?: { name: string; url: string };
+}
+
+export const PROVIDERS: Record<ProviderId, ProviderDef> = {
+  codex: {
+    id: 'codex',
+    name: 'Codex',
+    vendor: 'OpenAI',
+    serviceId: 'codex-app-server',
+    authType: 'external_cli',
+    billingType: 'subscription',
+    agentId: 'codex',
+    officialApp: { name: 'ChatGPT', url: 'https://chatgpt.com/codex' },
+    capabilities: {
+      chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: true,
+      images: true, permissions: true, diff: true, usage: 'quota', models: 'live',
+    },
+    about:
+      'Runs your own Codex (codex app-server, OpenAI’s documented protocol) with the login Codex already has. With a ChatGPT login, turns count against your plan’s Codex limits.',
+    limits: [
+      'Codex is a coding agent, not ChatGPT: no ChatGPT memory, custom GPTs or ChatGPT history. Chat mode runs it read-only in an empty folder.',
+      'If Codex is signed in with an API key instead of ChatGPT, its turns are billed to that API account; the workspace refuses them unless you allow API usage for the profile.',
+    ],
+  },
+  'claude-code': {
+    id: 'claude-code',
+    name: 'Claude Code',
+    vendor: 'Anthropic',
+    serviceId: 'claude-code-cli',
+    authType: 'external_cli',
+    billingType: 'subscription',
+    agentId: 'claude',
+    officialApp: { name: 'Claude', url: 'https://claude.ai/code' },
+    capabilities: {
+      chat: true, agent: true, streaming: true, interrupt: true, steer: false, resume: true, fork: true,
+      images: false, permissions: true, diff: true, usage: 'cost', models: 'static',
+    },
+    about:
+      'Runs your own unmodified Claude Code program (claude -p, stream-json) with its own login. The workspace never reads, stores or forwards Claude credentials.',
+    limits: [
+      'Off until you allow it on the profile: Anthropic does not let third-party apps offer claude.ai login or route requests through plan credentials. This runs your own Claude Code on your own PC; with a claude.ai login, Anthropic says claude -p usage draws from your plan’s limits.',
+      'Each reply starts Claude Code again (resuming the same session), so the first output takes a few seconds. Stop ends the process; the session is resumed on the next message.',
+      'Claude Code is a coding agent, not Claude.ai: no claude.ai projects, memory or chat history.',
+    ],
+  },
+  'openai-api': {
+    id: 'openai-api',
+    name: 'OpenAI API',
+    vendor: 'OpenAI',
+    serviceId: 'openai-chat-completions',
+    authType: 'api_key',
+    billingType: 'pay_as_you_go',
+    capabilities: {
+      chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
+      images: true, permissions: false, diff: false, usage: 'tokens', models: 'live',
+    },
+    about: 'Your own API key, billed per token by the API account. Also works with OpenAI-compatible endpoints (set the base URL).',
+    limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],
+  },
+  'anthropic-api': {
+    id: 'anthropic-api',
+    name: 'Anthropic API',
+    vendor: 'Anthropic',
+    serviceId: 'anthropic-messages',
+    authType: 'api_key',
+    billingType: 'pay_as_you_go',
+    capabilities: {
+      chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
+      images: true, permissions: false, diff: false, usage: 'tokens', models: 'live',
+    },
+    about: 'Your own Claude Console API key, billed per token to that Console organization (not to a claude.ai plan).',
+    limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],
+  },
+};
+
+/** Billing as a short label for the UI. */
+export function billingLabel(b: BillingType): string {
+  switch (b) {
+    case 'subscription':
+      return 'Subscription';
+    case 'api_credit':
+      return 'API credits';
+    case 'pay_as_you_go':
+      return 'API (pay as you go)';
+    case 'local':
+      return 'Local';
+  }
+}
+
+export function isMetered(b: BillingType): boolean {
+  return b === 'api_credit' || b === 'pay_as_you_go';
+}

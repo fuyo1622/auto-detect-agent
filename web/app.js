@@ -424,7 +424,10 @@ function renderHeader() {
         <h1 class="hdr-title">${title}</h1>
         <div class="hdr-sub"><span class="conn ${S.conn}"></span><span>${esc(host)} · ${esc(text)}</span></div>
       </div>
-      <button class="icon-btn" data-act="refresh" aria-label="Refresh">${ICON.refresh}</button>
+      <div style="display:flex;gap:6px;align-items:center;flex:none">
+        <button class="btn small tinted" data-ws-open>Workspace</button>
+        <button class="icon-btn" data-act="refresh" aria-label="Refresh">${ICON.refresh}</button>
+      </div>
     </div>`;
 }
 
@@ -727,11 +730,24 @@ function agentCardHtml(a) {
   if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? 'Working…' : 'Turn on'}</button>`);
   if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? 'Working…' : 'Turn off'}</button>`);
   if (a.actions.includes('phone-link')) btns.push(`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
+  const u = a.update || { state: 'idle' };
+  if (u.state === 'running') btns.push('<button class="btn small busy" disabled>Updating…</button>');
+  else if (S.who?.admin && a.actions.includes('update')) btns.push(`<button class="btn small ${u.available ? 'tinted' : ''} ${busy('update') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="update">${u.available ? `Update to ${esc(u.latest)}` : 'Check for update'}</button>`);
+  const recent = u.message && Date.now() - (u.at || 0) < 15 * 60_000;
+  const updateNote =
+    u.state === 'failed' && recent
+      ? `<div class="detail warn-detail" role="status">${esc(u.message)}</div>`
+      : u.state !== 'idle' && recent
+        ? `<small class="note" role="status">${esc(u.message)}</small>`
+        : u.available && !S.who?.admin
+          ? `<small class="note">Version ${esc(u.latest)} is available. Update it on the PC.</small>`
+          : '';
   if (r.url && r.state === 'on') btns.push(`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
   const quota = a.quota.length ? `<div class="quotas">${a.quota.map(quotaHtml).join('')}</div>` : a.quotaNote ? `<small class="note">Usage: ${esc(a.quotaNote)}</small>` : '';
   return `<article class="agent-card" id="agent-${a.id}">
     <div class="agent-head">${logo(a.id)}<div class="grow"><b>${esc(a.name)}</b><small>${esc(a.vendor)}${a.version ? ` · ${esc(a.version)}` : ''}</small></div>${plan}</div>
     ${a.problem ? `<div class="detail warn-detail">${esc(a.problem)}</div>` : ''}
+    ${updateNote}
     <div class="remote-row"><span class="grow">${remoteLabel}</span><span class="state s-${esc(r.state)}">${esc(REMOTE_STATE[r.state] || r.state)}</span></div>
     ${r.detail ? `<small class="note">${esc(r.detail)}</small>` : ''}
     ${quota}
@@ -761,7 +777,8 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
   try {
     const r = await api(`/api/agents/${id}/${action}`, { method: 'POST', body: { force: force || confirmed } });
     if (r.needsConfirm) {
-      return openSheet({ type: 'confirm', title: 'Are you sure?', text: r.message, yes: 'Continue', danger: true, run: { kind: 'agent', id, action, force: true } });
+      const update = action === 'update';
+      return openSheet({ type: 'confirm', title: update ? `Update ${a.name}?` : 'Are you sure?', text: r.message, yes: update ? 'Update' : 'Continue', danger: !update, run: { kind: 'agent', id, action, force: true } });
     }
     if (r.link) openSheet({ type: 'result', title: r.ok ? a.name : 'Not done', text: r.message, link: r.link });
     else toast(r.message, r.ok ? 'ok' : 'error');
@@ -1138,6 +1155,7 @@ async function submitPair(form) {
     S.pairCode = '';
     await start();
     toast('Paired. Turn on notifications in Settings.');
+    dispatchEvent(new CustomEvent('agentmonitor:paired'));
   } catch (e) {
     errorEl.textContent = e.message === 'Failed to fetch' ? 'Can’t reach the PC. Is Tailscale on?' : e.message;
   } finally {
@@ -1154,6 +1172,7 @@ function unpaired(message) {
   storeSet(STATE_KEY, null);
   render();
   if (message) toast(message, 'error');
+  dispatchEvent(new CustomEvent('agentmonitor:unpaired'));
 }
 
 // ---------------------------------------------------------------- events
@@ -1336,7 +1355,9 @@ function handleUrl(url) {
     S.tab = 'sessions';
     openSheet({ type: 'session', key: params.get('s') });
   }
-  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+  // Leave the workspace's own links (#c=…, #usage, …) for it to handle.
+  const mine = hash === 'pc' || hash === 'agents' || params.has('pair') || params.has('s');
+  if (mine && location.hash) history.replaceState(null, '', location.pathname + location.search);
 }
 
 addEventListener('hashchange', () => {

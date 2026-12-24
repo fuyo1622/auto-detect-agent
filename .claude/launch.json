@@ -4,8 +4,20 @@
     {
       "name": "agent-dev",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
       "port": 17421
+    },
+    {
+      "name": "agent-fake",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "--env-file=scripts/fake.env",
+        "src/main.ts"
+      ],
+      "port": 17451
     }
   ]
 }

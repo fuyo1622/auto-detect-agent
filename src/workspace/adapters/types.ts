@@ -1,0 +1,90 @@
+// The contract between the workspace engine and one provider integration.
+// A run is one user turn: the adapter streams normalized AgentEvents and asks for permissions through callbacks.
+// Interrupting is aborting the signal; each adapter does it the way its provider supports.
+import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, RateLimitSnapshot } from '../types.ts';
+
+export interface ModelInfo {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+  images?: boolean;
+}
+
+export interface AccountStatus {
+  /** The provider's program is on this PC (CLI providers only). */
+  installed?: boolean;
+  /** Undefined: could not tell. */
+  signedIn?: boolean;
+  plan?: string;
+  /** What this login actually bills to, as the provider reports it ('unknown' if it can't be read). */
+  billing: BillingType | 'unknown';
+  detail?: string;
+  problem?: string;
+  rateLimits?: RateLimitSnapshot;
+  version?: string;
+}
+
+export interface PermissionRequest {
+  id: string;
+  kind: 'command' | 'file_change' | 'tool' | 'permissions';
+  title: string;
+  detail?: string;
+  cwd?: string;
+  options: PermissionDecision[];
+}
+
+export interface RunImage {
+  path: string;
+  mime: string;
+}
+
+export interface RunInput {
+  conversationId: string;
+  profile: Profile;
+  mode: Mode;
+  model?: string;
+  /** Agent mode: the authorized project folder. Chat mode: an empty scratch folder owned by the workspace. */
+  cwd: string;
+  /** The user's message, with any handoff context already in front of it. */
+  text: string;
+  images: RunImage[];
+  /** For stateless providers: earlier turns of this session, oldest first. */
+  history: { role: 'user' | 'assistant'; text: string }[];
+  /** The provider's session to continue, if there is one. */
+  nativeSessionId?: string;
+  signal: AbortSignal;
+  emit: (e: AgentEvent) => void;
+  requestPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
+  /** Decrypted API key for api_key profiles (only ever held in memory). */
+  apiKey?: string;
+}
+
+export interface RunResult {
+  status: 'completed' | 'interrupted' | 'failed';
+  nativeSessionId?: string;
+  /** The native session could not be continued (deleted, unknown): the engine starts a new one with replayed context. */
+  sessionLost?: boolean;
+}
+
+export interface AgentAdapter {
+  readonly providerId: ProviderId;
+  capabilities(profile: Profile): Capabilities;
+  status(profile: Profile, apiKey?: string): Promise<AccountStatus>;
+  listModels(profile: Profile, apiKey?: string): Promise<ModelInfo[]>;
+  run(input: RunInput): Promise<RunResult>;
+  /** Adds input to the turn that is running (Codex turn/steer). */
+  steer?(profile: Profile, nativeSessionId: string, text: string): Promise<boolean>;
+  /** Why this profile may not run at all right now (checked before a message is accepted), if anything. */
+  blocked?(profile: Profile): { code: string; message: string } | undefined;
+  /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
+  reload?(): void;
+  dispose(): void;
+}
+
+export class AdapterError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}

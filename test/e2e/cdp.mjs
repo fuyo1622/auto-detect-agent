@@ -5,13 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-export const DEBUG_PORT = 17497;
-const STATE = path.join(os.tmpdir(), 'agent-monitor-e2e-edge.json');
+export let DEBUG_PORT = 17497;
+let STATE = path.join(os.tmpdir(), 'agent-monitor-e2e-edge.json');
+let PREFIX = 'edge-pwa-test-';
+
+/** Gives a test its own browser, so it can run at the same time as another test. Call it before startEdge. */
+export function ownEdge(port) {
+  DEBUG_PORT = port;
+  STATE = path.join(os.tmpdir(), `agent-monitor-e2e-edge-${port}.json`);
+  PREFIX = `edge-test-${port}-`;
+}
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Ends every headless test Edge (all its processes), matched by its temporary profile folder. Never the user's Edge. */
-export function killTestEdges(match = 'edge-pwa-test-') {
+/** Ends this test's headless Edge (all its processes), matched by its temporary profile folder. Never the user's Edge. */
+export function killTestEdges(match = PREFIX) {
   const ps = `Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*${match}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
   execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'ignore' });
 }
@@ -29,7 +37,7 @@ export async function startEdge() {
   killTestEdges(); // a test browser left over from an interrupted run would answer on our port instead
   for (let i = 0; i < 25 && !(await portFree(DEBUG_PORT)); i++) await sleep(200);
   if (!(await portFree(DEBUG_PORT))) throw new Error(`port ${DEBUG_PORT} is still in use`);
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'edge-pwa-test-'));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PREFIX));
   const edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', 'about:blank'], {
     stdio: 'ignore',
     detached: true,

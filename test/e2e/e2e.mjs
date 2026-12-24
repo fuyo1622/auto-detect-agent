@@ -49,6 +49,7 @@ fs.writeFileSync(
     phonePort: 17430,
     adminPort: 17431,
     dryRun: false,
+    checkUpdates: false,
     tray: true,
     pollIntervalMs: 2000,
     alertDelaySeconds: 2,
@@ -154,7 +155,8 @@ const code = (await api('POST', '/api/admin/pairing')).json.code;
 const token = (await api('POST', '/api/pair', { code, name: 'Self-test phone' }, PHONE)).json.token;
 const phone = { Authorization: `Bearer ${token}` };
 const page = await openPage(browser, `${PHONE}/`);
-await page.evaluate(`localStorage.setItem('agentMonitor.token', ${JSON.stringify(token)}), true`);
+// The phone opens on the AI workspace by default; this test is about the session monitor.
+await page.evaluate(`localStorage.setItem('agentMonitor.token', ${JSON.stringify(token)}), localStorage.setItem('ws.surface', 'monitor'), true`);
 await page.reload();
 await page.waitFor(`document.querySelector('#hdr')?.innerText.includes('Live')`);
 await browser.send('Browser.grantPermissions', { origin: PHONE, permissions: ['notifications'] });

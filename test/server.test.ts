@@ -341,7 +341,7 @@ test('phone port: push subscription, preferences, test push and unsubscribe', as
   const ok = await request(PHONE, 'POST', '/api/push/subscribe', { headers: auth, body: { subscription: sub } });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.push, true);
-  assert.deepEqual(ok.json.prefs, { problems: true, system: true });
+  assert.deepEqual(ok.json.prefs, { problems: true, system: true, workspace: true });
 
   const prefs = await request(PHONE, 'PATCH', '/api/push/prefs', { headers: auth, body: { prefs: { system: false, problems: 'yes', bogus: true } } });
   assert.equal(prefs.json.prefs.system, false);
