@@ -1,5 +1,7 @@
 # Agent Monitor
 
+**English** | [繁體中文](README.zh-TW.md)
+
 One place on your iPhone and PC for the AI coding agents you subscribe to: **Claude Code, Codex, Antigravity and
 opencode**. It shows which ones are installed and signed in, how much of each plan's usage is left, and whether each
 one can be reached from your phone. You can start a session of any of them in a folder on the PC, from the PC or the
@@ -182,6 +184,9 @@ Remote Control**.
 
 ## Settings (in the app)
 
+- **Language:** English or Traditional Chinese, else that of the system. Each device has its own: push messages use the
+  language of the phone, the tray icon and the window that of the PC. Conversations, commands, paths and what agents or
+  providers write stay as they are. Console commands and the log are in English.
 - **Start when you sign in** (off by default, PC dashboard only): starts Agent Monitor in the background each time
   you sign in to Windows. Switching it off in Windows (Settings → Apps → Startup) turns it off here too.
 - **Notifications:** problems (Remote Control lost, stopped unexpectedly, an agent's always-on remote control stopped)
@@ -223,6 +228,7 @@ npm run start:bg       run in the background
 npm run status         list sessions (also: npm run pair, npm run stop)
 npm test               run the tests
 npm run check          type-check
+node scripts/i18n.ts   list texts of the interface that have no translation yet (npm test fails on them)
 npm run build          build dist\AgentMonitor.exe (the first time it fetches Microsoft's WebView2 library, 9.8 MB)
 npm run window         build the app's window into bin\window; without it, a copy run from source opens in the browser
 npm run e2e:exe        end-to-end test of dist\AgentMonitor.exe with real actions on fake sessions (about 5 minutes;

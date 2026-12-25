@@ -3,6 +3,8 @@
 // Supports: headings, paragraphs, emphasis, inline code, fenced code (with light highlighting and a copy button),
 // lists (nested, task items), block quotes, tables, rules, links, and TeX math ($…$, $$…$$) as MathML.
 
+import { T } from '../i18n/index.js';
+
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 function safeUrl(u) {
@@ -28,7 +30,7 @@ export function inline(src) {
   // Links and autolinks.
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, alt, url) => {
     const u = safeUrl(url);
-    return keep(u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer nofollow">[image: ${esc(alt || u)}]</a>` : esc(`[image: ${alt}]`));
+    return keep(u ? T`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer nofollow">[image: ${esc(alt || u)}]</a>` : esc(T`[image: ${alt}]`));
   });
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, text, url) => {
     const u = safeUrl(url);
@@ -98,7 +100,7 @@ export function renderMarkdown(src, opts = {}) {
       const id = `${opts.idPrefix ?? 'c'}${codeId++}`;
       out.push(
         `<div class="md-code"><div class="md-code-bar"><span>${esc(lang || 'text')}</span>` +
-          `<button type="button" class="md-copy" data-w="copy-code" data-code="${id}" aria-label="Copy code">Copy</button></div>` +
+          T`<button type="button" class="md-copy" data-w="copy-code" data-code="${id}" aria-label="Copy code">Copy</button></div>` +
           `<pre><code id="${id}" class="lang-${esc(lang)}">${highlight(code, lang)}</code></pre>${closed ? '' : ''}</div>`,
       );
       continue;

@@ -1,3 +1,5 @@
+import type { Lang } from './i18n.ts';
+
 export type Host = 'cli' | 'desktop';
 
 /** The coding agents Agent Monitor knows. Each runs through its own official program and subscription. */
@@ -220,6 +222,8 @@ export type KeepAwake = 'off' | 'while-working' | 'always';
 export interface Settings {
   keepAwake: KeepAwake;
   autoReconnect: boolean;
+  /** The language of the pages on this PC, for the tray icon. Missing: that of Windows. */
+  language?: Lang;
 }
 
 export interface NotifyPrefs {

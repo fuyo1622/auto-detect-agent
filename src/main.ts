@@ -9,6 +9,7 @@ import { KeepAwake } from './awake.ts';
 import { CLI_COMMANDS, runCliCommand } from './cli.ts';
 import { loadConfig, PACKAGED, ROOT, type Config } from './config.ts';
 import { install, isInstalledCopy, messageBox, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
+import { say, systemLang } from './i18n.ts';
 import { detectClaudeAppId } from './launch.ts';
 import { createLogger, type Logger } from './log.ts';
 import { Monitor } from './monitor.ts';
@@ -72,29 +73,37 @@ async function entry(): Promise<void> {
   await runAgent(cfg);
 }
 
+/** Setting up and removing have no page to translate what they say: the language that was picked, or that of Windows. */
+function inOwnLanguage(cfg: Config): (text: string) => string {
+  const lang = new Store(path.join(cfg.paths.data, 'state.json'), cfg.defaults).data.settings.language ?? systemLang();
+  return (text) => say(text, lang);
+}
+
 async function installCommand(cfg: Config, which: 'install' | 'uninstall'): Promise<number> {
   const quiet = args.includes('--quiet');
+  const own = inOwnLanguage(cfg);
   try {
-    if (which === 'install') await install(cfg, (s) => console.log(s), !quiet);
+    if (which === 'install') await install(cfg, (s) => console.log(own(s)), !quiet);
     else {
       let said = '';
-      await uninstall(cfg, { purge: args.includes('--purge') }, (s) => console.log((said = s)));
+      await uninstall(cfg, { purge: args.includes('--purge') }, (s) => console.log((said = own(s))));
       // From Settings > Apps there is no console to read the result in.
       if (!quiet) await messageBox(said);
     }
     return 0;
   } catch (e) {
-    console.error((e as Error).message);
-    if (!quiet) await messageBox((e as Error).message);
+    console.error(own((e as Error).message));
+    if (!quiet) await messageBox(own((e as Error).message));
     return 1;
   }
 }
 
 async function openOrInstall(cfg: Config): Promise<number> {
+  const own = inOwnLanguage(cfg);
   try {
     if (!isInstalledCopy()) {
-      console.log(`Setting up Agent Monitor ${VERSION}...`);
-      await install(cfg, (s) => console.log(s));
+      console.log(own(`Setting up Agent Monitor ${VERSION}...`));
+      await install(cfg, (s) => console.log(own(s)));
       await sleep(4000); // time to read the console before it closes
       return 0;
     }
@@ -105,8 +114,8 @@ async function openOrInstall(cfg: Config): Promise<number> {
     openWindow(cfg);
     return 0;
   } catch (e) {
-    console.error((e as Error).message);
-    await messageBox((e as Error).message);
+    console.error(own((e as Error).message));
+    await messageBox(own((e as Error).message));
     return 1;
   }
 }

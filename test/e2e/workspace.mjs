@@ -268,6 +268,13 @@ try {
   await page.reload();
   await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg')`, 15000);
   check('after a reload the conversation is still there', /Hi from fake Claude/.test(await page.evaluate(`document.querySelector('#ws-msgs').innerText`)));
+  await page.page('Network.enable');
+  await page.page('Network.setBypassServiceWorker', { bypass: true });
+  await page.page('Network.setBlockedURLs', { urls: ['*/api/ws/bootstrap'] });
+  await page.reload();
+  await sleep(1000);
+  await page.page('Network.setBlockedURLs', { urls: [] });
+  check('when its first request fails, it tries again and does not end up in the monitor', await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg') && !document.body.classList.contains('v-monitor')`, 12000).catch(() => false));
 
   check('no errors in the page console', page.consoleErrors.length === 0, page.consoleErrors.join(' ; '));
 } catch (e) {

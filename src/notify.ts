@@ -2,13 +2,14 @@ import os from 'node:os';
 import webpush, { type PushSubscription } from 'web-push';
 import type { Config } from './config.ts';
 import { minutes } from './health.ts';
+import { say, type Text } from './i18n.ts';
 import type { Logger } from './log.ts';
 import type { Device, Store } from './store.ts';
 import { PROBLEM_HEALTHS, type NotifyPrefs, type SessionView } from './types.ts';
 
 export interface PushPayload {
-  title: string;
-  body: string;
+  title: Text;
+  body: Text;
   tag?: string;
   url?: string;
 }
@@ -19,8 +20,8 @@ const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX = 30;
 
 const PROBLEM_LABEL: Record<string, string> = {
-  dead: 'Stopped unexpectedly',
-  'rc-lost': 'Remote Control lost',
+  dead: 'Stopped unexpectedly.',
+  'rc-lost': 'Remote Control lost.',
 };
 
 export class Notifier {
@@ -67,12 +68,12 @@ export class Notifier {
     this.store.saveNow();
   }
 
-  /** Sends to every device that wants this category (or only to `only`). */
+  /** Sends to every device that wants this category (or only to `only`), to each in its language. */
   async send(category: keyof NotifyPrefs, payload: PushPayload, only?: Device): Promise<{ sent: number; failed: number }> {
     const now = Date.now();
     this.sentAt = this.sentAt.filter((t) => now - t < RATE_WINDOW_MS);
     if (!only && this.sentAt.length >= RATE_MAX) {
-      this.log.warn('push rate limit reached, dropping:', payload.title);
+      this.log.warn('push rate limit reached, dropping:', say(payload.title));
       return { sent: 0, failed: 0 };
     }
     // A category added after the phone subscribed counts as on until the phone turns it off.
@@ -82,7 +83,8 @@ export class Notifier {
     await Promise.all(
       targets.map(async (d) => {
         try {
-          await webpush.sendNotification(d.push!.subscription, JSON.stringify(payload), { TTL: 6 * 3600, urgency: 'high' });
+          const message = { ...payload, title: say(payload.title, d.lang), body: say(payload.body, d.lang) };
+          await webpush.sendNotification(d.push!.subscription, JSON.stringify(message), { TTL: 6 * 3600, urgency: 'high' });
           sent++;
         } catch (e) {
           failed++;
@@ -124,10 +126,10 @@ export class Notifier {
   /** An agent's always-on remote control went from on to off or failing, without an action from here. */
   onAgentRemote(c: { id: string; name: string; from: string; to: string; detail?: string; expected: boolean }): boolean {
     if (c.expected || c.id === 'claude' || c.from !== 'on' || c.to === 'on' || c.to === 'starting') return false;
-    const state = c.to === 'error' ? 'has an error' : c.to === 'off' ? 'is off' : 'can’t be checked';
+    const now = c.to === 'error' ? 'It was on and now has an error.' : c.to === 'off' ? 'It was on and now is off.' : 'It was on and now can’t be checked.';
     void this.send('problems', {
       title: `${c.name} remote control stopped`,
-      body: `It was on and now ${state}.${c.detail ? ` ${c.detail}` : ''}`,
+      body: `${now}${c.detail ? ` ${c.detail}` : ''}`,
       tag: `agent:${c.id}`,
       url: '/#agents',
     });
@@ -163,8 +165,8 @@ function summary(sessions: SessionView[], problems: number): string {
 
 export function problemPayload(s: SessionView): PushPayload {
   return {
-    title: s.title,
-    body: `${PROBLEM_LABEL[s.health] ?? s.health}. ${s.detail}`,
+    title: { name: s.title },
+    body: `${PROBLEM_LABEL[s.health] ?? `${s.health}.`} ${s.detail}`,
     tag: s.key,
     url: sessionUrl(s),
   };

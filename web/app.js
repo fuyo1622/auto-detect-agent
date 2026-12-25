@@ -1,4 +1,6 @@
 // Agent Monitor: the iPhone app, and the dashboard at http://127.0.0.1:7421 on the PC.
+import { choose, chosen, fromPC, lang, LANGUAGES, LOCALE, T, tr } from './i18n/index.js';
+
 const TOKEN_KEY = 'agentMonitor.token';
 const STATE_KEY = 'agentMonitor.lastState';
 
@@ -69,18 +71,18 @@ const ICON = {
 };
 
 const HEALTH = {
-  dead: 'Stopped unexpectedly',
-  'rc-lost': 'Remote Control lost',
-  working: 'Working',
-  waiting: 'Waiting for you',
-  running: 'Running',
-  ended: 'Closed',
+  dead: tr('Stopped unexpectedly'),
+  'rc-lost': tr('Remote Control lost'),
+  working: tr('Working'),
+  waiting: tr('Waiting for you'),
+  running: tr('Running'),
+  ended: tr('Closed'),
 };
 const AGENT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 const LOGO = { claude: 'C', codex: 'X', antigravity: 'A', opencode: 'O' };
-const REMOTE_STATE = { on: 'On', off: 'Off', starting: 'Connecting…', error: 'Error', unknown: 'Unknown' };
+const REMOTE_STATE = { on: tr('On'), off: tr('Off'), starting: tr('Connecting…'), error: tr('Error'), unknown: tr('Unknown') };
 const PROBLEMS = new Set(['dead', 'rc-lost']);
-const BANNER_TEXT = { 'rc-lost': 'lost Remote Control', dead: 'stopped unexpectedly' };
+const BANNER_TEXT = { 'rc-lost': tr('lost Remote Control'), dead: tr('stopped unexpectedly') };
 
 // ---------------------------------------------------------------- utilities
 
@@ -91,23 +93,23 @@ function now() {
 function ago(t, base = now()) {
   if (!t) return '';
   const s = Math.max(0, (base - t) / 1000);
-  if (s < 45) return 'just now';
-  if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return `${Math.floor(s / 86400)} d ago`;
+  if (s < 45) return tr('just now');
+  if (s < 3600) return T`${Math.round(s / 60)} min ago`;
+  if (s < 86400) return T`${Math.floor(s / 3600)} h ago`;
+  return T`${Math.floor(s / 86400)} d ago`;
 }
 
 function clock(t) {
   if (!t) return '—';
   const d = new Date(t);
   const today = new Date(now()).toDateString() === d.toDateString();
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return today ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+  const time = d.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' });
+  return today ? time : `${d.toLocaleDateString(LOCALE, { month: 'short', day: 'numeric' })} ${time}`;
 }
 
 function whereLabel(v) {
-  if (v.host !== 'cli') return 'Claude app';
-  return `${AGENT[v.agent] || AGENT.claude} · Terminal`;
+  if (v.host !== 'cli') return tr('Claude app');
+  return T`${AGENT[v.agent] || AGENT.claude} · Terminal`;
 }
 
 function isClaude(v) {
@@ -125,7 +127,7 @@ async function api(path, { method = 'GET', body } = {}) {
   const res = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined, cache: 'no-store' });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(data.error || `The PC answered ${res.status}.`);
+    const err = new Error(fromPC(data.error) || T`The PC answered ${res.status}.`);
     err.status = res.status;
     throw err;
   }
@@ -158,24 +160,24 @@ function actionInfo(v, action) {
       // Without Remote Control the same restart is how you turn it on.
       const turnOn = !v.rc.expected && v.rc.state !== 'on';
       return {
-        label: turnOn ? 'Turn on Remote Control' : 'Reconnect',
-        desc: 'Close this process and reopen the same conversation in a new Windows Terminal tab with Remote Control on.',
-        confirm: `The process running “${v.title}” is closed and the conversation reopens in a new Windows Terminal tab with Remote Control on. The conversation is kept.`,
+        label: turnOn ? tr('Turn on Remote Control') : tr('Reconnect'),
+        desc: tr('Close this process and reopen the same conversation in a new Windows Terminal tab with Remote Control on.'),
+        confirm: T`The process running “${v.title}” is closed and the conversation reopens in a new Windows Terminal tab with Remote Control on. The conversation is kept.`,
       };
     }
     case 'resume':
-      return { label: 'Resume', desc: 'Open the conversation again in a new Windows Terminal tab with Remote Control on.' };
+      return { label: tr('Resume'), desc: tr('Open the conversation again in a new Windows Terminal tab with Remote Control on.') };
     case 'restart-app':
       return {
-        label: 'Restart Claude app',
-        desc: 'Close and reopen the Claude app. Every session inside it restarts.',
-        confirm: 'Restart the Claude app? Every session inside it restarts.',
+        label: tr('Restart Claude app'),
+        desc: tr('Close and reopen the Claude app. Every session inside it restarts.'),
+        confirm: tr('Restart the Claude app? Every session inside it restarts.'),
         danger: true,
       };
     case 'start-app':
-      return { label: 'Open Claude app', desc: 'Start the Claude app on the PC.' };
+      return { label: tr('Open Claude app'), desc: tr('Start the Claude app on the PC.') };
     case 'dismiss':
-      return { label: 'Dismiss', desc: 'Hide this closed session from the list.' };
+      return { label: tr('Dismiss'), desc: tr('Hide this closed session from the list.') };
     default:
       return { label: action, desc: '' };
   }
@@ -183,12 +185,12 @@ function actionInfo(v, action) {
 
 const APP_ACTIONS = {
   restart: (a) => ({
-    label: `Restart ${a.name}`,
-    desc: `Close and reopen the ${a.name}. Every session inside it restarts.`,
-    confirm: `Restart the ${a.name}? Every session inside it restarts.`,
+    label: T`Restart ${a.name}`,
+    desc: T`Close and reopen the ${a.name}. Every session inside it restarts.`,
+    confirm: T`Restart the ${a.name}? Every session inside it restarts.`,
     danger: true,
   }),
-  start: (a) => ({ label: `Open ${a.name}`, desc: `Start the ${a.name} on the PC.` }),
+  start: (a) => ({ label: T`Open ${a.name}`, desc: T`Start the ${a.name} on the PC.` }),
 };
 
 function primaryAction(v) {
@@ -199,7 +201,7 @@ function primaryAction(v) {
 
 async function sessionAction(key, action, { confirmed = false, force = false } = {}) {
   const v = S.state?.sessions.find((s) => s.key === key);
-  if (!v) return toast('That session is no longer listed.', 'error');
+  if (!v) return toast(tr('That session is no longer listed.'), 'error');
   const info = actionInfo(v, action);
   const needsConfirm = info.confirm && !confirmed && (action !== 'reconnect' || v.alive);
   if (needsConfirm) {
@@ -211,9 +213,9 @@ async function sessionAction(key, action, { confirmed = false, force = false } =
   try {
     const r = await api(`/api/sessions/${encodeURIComponent(key)}/${action}`, { method: 'POST', body: { force } });
     if (r.needsConfirm) {
-      return openSheet({ type: 'confirm', title: 'Are you sure?', text: r.message, yes: info.label, danger: true, run: { kind: 'session', key, action, force: true } });
+      return openSheet({ type: 'confirm', title: tr('Are you sure?'), text: fromPC(r.message), yes: info.label, danger: true, run: { kind: 'session', key, action, force: true } });
     }
-    toast(r.message, r.ok ? 'ok' : 'error');
+    toast(fromPC(r.message), r.ok ? 'ok' : 'error');
   } catch (e) {
     toast(e.message, 'error');
   } finally {
@@ -235,9 +237,9 @@ async function appAction(id, action, { confirmed = false, force = false } = {}) 
   try {
     const r = await api(`/api/apps/${id}/${action}`, { method: 'POST', body: { force } });
     if (r.needsConfirm) {
-      return openSheet({ type: 'confirm', title: 'Are you sure?', text: r.message, yes: info.label, danger: true, run: { kind: 'app', id, action, force: true } });
+      return openSheet({ type: 'confirm', title: tr('Are you sure?'), text: fromPC(r.message), yes: info.label, danger: true, run: { kind: 'app', id, action, force: true } });
     }
-    toast(r.message, r.ok ? 'ok' : 'error');
+    toast(fromPC(r.message), r.ok ? 'ok' : 'error');
   } catch (e) {
     toast(e.message, 'error');
   } finally {
@@ -265,7 +267,7 @@ async function connect() {
   try {
     const headers = S.token ? { Authorization: `Bearer ${S.token}` } : {};
     const res = await fetch('/api/events', { headers, signal: ctrl.signal, cache: 'no-store' });
-    if (res.status === 401) return unpaired('This phone was unpaired on the PC. Pair it again.');
+    if (res.status === 401) return unpaired(tr('This phone was unpaired on the PC. Pair it again.'));
     if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -304,19 +306,24 @@ function onEvent(block) {
 
 let whoLoading = false;
 
+/** Who this device is for the PC. Push messages and the tray icon follow the language of the page. */
+async function askWho() {
+  S.who = await api('/api/whoami');
+  if (S.who.language && S.who.language !== lang) void api('/api/language', { method: 'POST', body: { language: lang } }).catch(() => {});
+}
+
 function setState(st) {
   // Started offline: learn who we are once the PC answers.
   if (!S.who && !whoLoading) {
     whoLoading = true;
-    api('/api/whoami')
-      .then((w) => {
-        S.who = w;
-        render();
-      })
+    askWho()
+      .then(render)
       .catch(() => {})
       .finally(() => (whoLoading = false));
   }
   const wasLive = S.conn === 'live';
+  for (const s of st.sessions) if (s.title === 'Claude session') s.title = tr('Claude session'); // one without a name yet
+  for (const a of st.apps ?? []) if (a.name === 'Claude app') a.name = tr('Claude app');
   S.state = st;
   S.skew = st.agent.now - Date.now();
   S.conn = 'live';
@@ -414,11 +421,11 @@ function renderHeader() {
     el.innerHTML = '';
     return;
   }
-  const host = S.state?.agent.host || S.who?.host || 'your PC';
+  const host = S.state?.agent.host || S.who?.host || tr('your PC');
   const text =
-    S.conn === 'live' ? 'Live' : S.conn === 'connecting' ? 'Connecting…' : `Offline${S.lastOk ? ` · updated ${ago(S.lastOk, Date.now())}` : ''}`;
-  const title = { settings: 'Settings', pc: 'Phone setup', agents: 'Agents' }[S.tab] || 'Sessions';
-  el.innerHTML = `
+    S.conn === 'live' ? tr('Live') : S.conn === 'connecting' ? tr('Connecting…') : T`Offline${S.lastOk ? T` · updated ${ago(S.lastOk, Date.now())}` : ''}`;
+  const title = { settings: tr('Settings'), pc: tr('Phone setup'), agents: tr('Agents') }[S.tab] || tr('Sessions');
+  el.innerHTML = T`
     <div class="hdr-row">
       <div style="min-width:0">
         <h1 class="hdr-title">${title}</h1>
@@ -443,10 +450,10 @@ function renderTabs() {
     `<button class="tab ${S.tab === id ? 'on' : ''}" data-act="tab" data-tab="${id}" aria-current="${S.tab === id}">
       ${icon}<span>${label}</span>${badge ? `<span class="badge">${badge}</span>` : ''}</button>`;
   el.innerHTML = `<div class="tabs-inner">
-    ${tab('sessions', ICON.pulse, 'Sessions', problems)}
-    ${tab('agents', ICON.agents, 'Agents', agentProblems)}
-    ${S.who?.admin ? tab('pc', ICON.pc, 'Phone setup') : ''}
-    ${tab('settings', ICON.sliders, 'Settings')}
+    ${tab('sessions', ICON.pulse, tr('Sessions'), problems)}
+    ${tab('agents', ICON.agents, tr('Agents'), agentProblems)}
+    ${S.who?.admin ? tab('pc', ICON.pc, tr('Phone setup')) : ''}
+    ${tab('settings', ICON.sliders, tr('Settings'))}
   </div>`;
 }
 
@@ -465,7 +472,7 @@ function renderMain() {
 function sessionsHtml() {
   const st = S.state;
   if (!st) {
-    return `<div class="boot">${S.conn === 'offline' ? 'Can’t reach your PC yet.' : 'Connecting to your PC…'}</div>${offlineBanner()}`;
+    return `<div class="boot">${S.conn === 'offline' ? tr('Can’t reach your PC yet.') : tr('Connecting to your PC…')}</div>${offlineBanner()}`;
   }
   const all = st.sessions;
   const problems = all.filter((s) => PROBLEMS.has(s.health));
@@ -485,21 +492,21 @@ function sessionsHtml() {
       .filter(([, n]) => n)
       .map(([h, n]) => `${n} ${BANNER_TEXT[h]}`)
       .join(' · ');
-    banner = `<div class="banner bad"><div><b>${problems.length} session${problems.length > 1 ? 's need' : ' needs'} attention</b>
+    banner = T`<div class="banner bad"><div><b>${problems.length} session${problems.length > 1 ? 's need' : ' needs'} attention</b>
       <span class="muted">${esc(byKind)}</span></div></div>`;
   }
   if (st.agent.helper === 'fallback') {
-    banner += `<div class="banner info"><div><b>Running in slow mode</b><span class="muted">The process helper could not start on the PC, so updates are slower and some details are missing.</span></div></div>`;
+    banner += T`<div class="banner info"><div><b>Running in slow mode</b><span class="muted">The process helper could not start on the PC, so updates are slower and some details are missing.</span></div></div>`;
   }
 
   const list = shown.length
     ? `<div class="list">${shown.map(cardHtml).join('')}</div>`
-    : `<div class="empty"><b>No sessions</b>${S.filter === 'all' ? 'Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.' : 'Nothing matches this filter.'}</div>`;
+    : T`<div class="empty"><b>No sessions</b>${S.filter === 'all' ? tr('Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.') : tr('Nothing matches this filter.')}</div>`;
   const canStart = (st.agents || []).some((a) => a.installed || a.pending);
-  const newBtn = canStart ? `<button class="btn primary block new-btn" data-act="new">${ICON.plus} New session</button>` : '';
+  const newBtn = canStart ? T`<button class="btn primary block new-btn" data-act="new">${ICON.plus} New session</button>` : '';
 
   return `${offlineBanner()}${banner}${newBtn}
-    ${counts.attention ? `<div class="chips">${chip('all', 'All')}${chip('attention', 'Needs attention')}</div>` : ''}
+    ${counts.attention ? `<div class="chips">${chip('all', tr('All'))}${chip('attention', tr('Needs attention'))}</div>` : ''}
     ${list}
     ${appsHtml(st.apps, st.agent.host)}
     ${activityHtml(st.activity)}`;
@@ -507,17 +514,17 @@ function sessionsHtml() {
 
 function offlineBanner() {
   if (S.conn !== 'offline') return '';
-  const since = S.lastOk ? ` Last update ${ago(S.lastOk, Date.now())}.` : '';
-  return `<div class="banner bad"><div><b>Can’t reach your PC</b><span class="muted">${since} The PC may be asleep or off, or Tailscale is off on the PC or on this phone. Retrying…</span></div></div>`;
+  const since = S.lastOk ? T` Last update ${ago(S.lastOk, Date.now())}.` : '';
+  return T`<div class="banner bad"><div><b>Can’t reach your PC</b><span class="muted">${since} The PC may be asleep or off, or Tailscale is off on the PC or on this phone. Retrying…</span></div></div>`;
 }
 
 /** Remote Control badge for running sessions (a lost connection already shows as the status). */
 function rcChip(v) {
   if (!v.alive || v.health === 'rc-lost') return '';
   // Other agents: only how the session was started is known.
-  if (!isClaude(v)) return v.rc.expected ? '<span class="rc-chip rc-on">Remote on</span>' : '';
-  if (v.rc.state === 'on') return '<span class="rc-chip rc-on">Remote on</span>';
-  return v.rc.expected ? '' : '<span class="rc-chip">No Remote Control</span>';
+  if (!isClaude(v)) return v.rc.expected ? T`<span class="rc-chip rc-on">Remote on</span>` : '';
+  if (v.rc.state === 'on') return T`<span class="rc-chip rc-on">Remote on</span>`;
+  return v.rc.expected ? '' : T`<span class="rc-chip">No Remote Control</span>`;
 }
 
 function cardHtml(v) {
@@ -529,21 +536,21 @@ function cardHtml(v) {
   const btns = [];
   if (primary) {
     btns.push(
-      `<button class="btn primary grow ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${primary}">${busy ? 'Working…' : esc(actionInfo(v, primary).label)}</button>`,
+      `<button class="btn primary grow ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${primary}">${busy ? tr('Working…') : esc(actionInfo(v, primary).label)}</button>`,
     );
   }
-  if (link) btns.push(`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
+  if (link) btns.push(T`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
   btns.push(
     btns.length
-      ? `<button class="btn more" data-act="open" data-key="${esc(v.key)}" aria-label="More actions">${ICON.more}</button>`
-      : `<button class="btn grow" data-act="open" data-key="${esc(v.key)}">Actions</button>`,
+      ? T`<button class="btn more" data-act="open" data-key="${esc(v.key)}" aria-label="More actions">${ICON.more}</button>`
+      : T`<button class="btn grow" data-act="open" data-key="${esc(v.key)}">Actions</button>`,
   );
   return `<article class="card h-${v.health} ${v.alive ? '' : 'ended'}">
     <button class="card-tap" data-act="open" data-key="${esc(v.key)}">
       <div class="status"><span class="pulse"></span>${esc(HEALTH[v.health])}<span class="when">${esc(ago(v.lastActivityAt || v.startedAt || v.healthSince))}</span></div>
       <div class="title">${esc(v.title)}</div>
       <div class="meta"><span>${esc(whereLabel(v))}</span>${folder}${rcChip(v)}</div>
-      ${showDetail ? `<div class="detail">${esc(v.detail)}</div>` : ''}
+      ${showDetail ? `<div class="detail">${esc(fromPC(v.detail))}</div>` : ''}
     </button>
     <div class="card-actions">${btns.join('')}</div>
   </article>`;
@@ -554,15 +561,15 @@ function appsHtml(apps, host) {
   const rows = apps
     .map((a) => {
       const busy = S.busy.has(`app:${a.id}`);
-      const state = a.running ? 'Running' : a.installed ? 'Not running' : 'Not installed';
+      const state = a.running ? tr('Running') : a.installed ? tr('Not running') : tr('Not installed');
       const btn = a.actions.length
-        ? `<button class="btn small ${busy ? 'busy' : ''}" data-act="app" data-app="${a.id}">${busy ? 'Working…' : a.running ? 'Manage' : 'Start'}</button>`
+        ? `<button class="btn small ${busy ? 'busy' : ''}" data-act="app" data-app="${a.id}">${busy ? tr('Working…') : a.running ? tr('Manage') : tr('Start')}</button>`
         : '';
       return `<div class="app-row"><span class="dot ${a.running ? 'on' : ''}"></span>
         <div class="name">${esc(a.name)}<small>${esc(state)}</small></div>${btn}</div>`;
     })
     .join('');
-  return `<div class="label">Apps on ${esc(host)}</div><div class="apps">${rows}</div>`;
+  return T`<div class="label">Apps on ${esc(host)}</div><div class="apps">${rows}</div>`;
 }
 
 function activityHtml(list) {
@@ -570,11 +577,11 @@ function activityHtml(list) {
   const rows = list
     .slice(0, 6)
     .map(
-      (a) => `<div class="act-row"><span class="${a.ok ? 'ok' : 'fail'}">${a.ok ? '✓' : '✕'}</span><div>${esc(a.message)}</div>
-        <small>${esc(a.action)} · ${esc(a.by)} · ${esc(ago(a.at))}</small></div>`,
+      (a) => `<div class="act-row"><span class="${a.ok ? 'ok' : 'fail'}">${a.ok ? '✓' : '✕'}</span><div>${esc(fromPC(a.message))}</div>
+        <small>${esc(fromPC(a.action))} · ${esc(a.by === 'auto' ? tr('automatic') : a.by === 'PC' ? tr('PC') : a.by)} · ${esc(ago(a.at))}</small></div>`,
     )
     .join('');
-  return `<div class="label">Recent actions</div><div class="activity">${rows}</div>`;
+  return T`<div class="label">Recent actions</div><div class="activity">${rows}</div>`;
 }
 
 // ---------------------------------------------------------------- sheets
@@ -615,15 +622,15 @@ function renderSheet() {
 function sheetBody(sheet) {
   if (sheet.type === 'launch') return launchHtml();
   if (sheet.type === 'result') {
-    return `<div class="confirm">
+    return T`<div class="confirm">
       <h2>${esc(sheet.title)}</h2><p>${esc(sheet.text)}</p>
       <div class="btns">
-        ${sheet.link ? `<a class="btn block primary" href="${esc(sheet.link.url)}" target="_blank" rel="noopener" data-act="close-later">${esc(sheet.link.label)} ${ICON.ext}</a>` : ''}
+        ${sheet.link ? `<a class="btn block primary" href="${esc(sheet.link.url)}" target="_blank" rel="noopener" data-act="close-later">${esc(fromPC(sheet.link.label))} ${ICON.ext}</a>` : ''}
         <button class="btn block" data-act="close">Done</button>
       </div></div>`;
   }
   if (sheet.type === 'confirm') {
-    return `<div class="confirm">
+    return T`<div class="confirm">
       <h2>${esc(sheet.title)}</h2><p>${esc(sheet.text)}</p>
       <div class="btns">
         <button class="btn block ${sheet.danger ? 'danger' : 'primary'}" data-act="confirm">${esc(sheet.yes)}</button>
@@ -632,47 +639,47 @@ function sheetBody(sheet) {
   }
   if (sheet.type === 'app') {
     const a = S.state?.apps.find((x) => x.id === sheet.id);
-    if (!a) return `<p>Not available.</p>`;
+    if (!a) return T`<p>Not available.</p>`;
     const items = a.actions
       .map((act) => {
         const info = APP_ACTIONS[act](a);
         return `<button class="action-item ${info.danger ? 'danger' : ''}" data-act="aa" data-app="${a.id}" data-action="${act}"><b>${esc(info.label)}</b><span>${esc(info.desc)}</span></button>`;
       })
       .join('');
-    return `<div class="sheet-head"><div class="status"><span class="dot ${a.running ? 'on' : ''}"></span> ${a.running ? 'Running' : 'Not running'}</div>
+    return T`<div class="sheet-head"><div class="status"><span class="dot ${a.running ? 'on' : ''}"></span> ${a.running ? tr('Running') : tr('Not running')}</div>
       <button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
       <h2>${esc(a.name)}</h2>
       <div class="action-list">${items}</div>`;
   }
   const v = S.state?.sessions.find((s) => s.key === sheet.key);
   if (!v) {
-    return `<div class="sheet-head"><div class="status">Session</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
+    return T`<div class="sheet-head"><div class="status">Session</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
       <p class="empty">This session is no longer listed.</p>`;
   }
   const busy = S.busy.has(v.key);
   const rcText = !isClaude(v)
     ? v.rc.expected
-      ? `On: continue it in ${v.rc.app || 'the agent’s app'}`
-      : 'Off'
+      ? T`On: continue it in ${v.rc.app || tr('the agent’s app')}`
+      : tr('Off')
     : v.rc.state === 'on'
-      ? 'Connected'
+      ? tr('Connected')
       : v.rc.state === 'off'
-        ? v.rc.expected ? 'Not connected' : 'Off'
-        : v.rc.state === 'unknown' ? 'Unknown (Claude no longer lists this session)' : 'Session closed';
+        ? v.rc.expected ? tr('Not connected') : tr('Off')
+        : v.rc.state === 'unknown' ? tr('Unknown (Claude no longer lists this session)') : tr('Session closed');
   const facts = [
-    ['Status', `${HEALTH[v.health]} since ${clock(v.healthSince)}`],
-    ['Where', whereLabel(v)],
-    v.cwd ? ['Folder', `<span class="mono">${esc(v.cwd)}</span>`, true] : null,
-    ['Remote Control', v.rc.url ? `${esc(rcText)} · <a href="${esc(v.rc.url)}" target="_blank" rel="noopener">link</a>` : esc(rcText), true],
-    ['Last activity', `${clock(v.lastActivityAt)} (${ago(v.lastActivityAt)})`],
-    ['Started', clock(v.startedAt)],
+    [tr('Status'), T`${HEALTH[v.health]} since ${clock(v.healthSince)}`],
+    [tr('Where'), whereLabel(v)],
+    v.cwd ? [tr('Folder'), `<span class="mono">${esc(v.cwd)}</span>`, true] : null,
+    [tr('Remote Control'), v.rc.url ? T`${esc(rcText)} · <a href="${esc(v.rc.url)}" target="_blank" rel="noopener">link</a>` : esc(rcText), true],
+    [tr('Last activity'), `${clock(v.lastActivityAt)} (${ago(v.lastActivityAt)})`.replace(' ()', '')],
+    [tr('Started'), clock(v.startedAt)],
   ].filter(Boolean);
   const factsHtml = facts.map(([k, val, raw]) => `<div><dt>${esc(k)}</dt><dd>${raw ? val : esc(val)}</dd></div>`).join('');
   const primary = primaryAction(v);
   const items = [];
   const link = v.alive && v.rc?.url && v.rc.state !== 'off' ? v.rc.url : '';
   if (link) {
-    items.push(`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>`);
+    items.push(T`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>`);
   }
   for (const act of v.actions) {
     const info = actionInfo(v, act);
@@ -681,10 +688,10 @@ function sheetBody(sheet) {
       `<button class="action-item ${cls} ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${act}"><b>${esc(info.label)}</b><span>${esc(info.desc)}</span></button>`,
     );
   }
-  return `<div class="sheet-head h-${v.health}"><div class="status"><span class="pulse"></span>${esc(HEALTH[v.health])}</div>
+  return T`<div class="sheet-head h-${v.health}"><div class="status"><span class="pulse"></span>${esc(HEALTH[v.health])}</div>
       <button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
     <h2>${esc(v.title)}</h2>
-    <div class="h-${v.health}"><div class="detail">${esc(v.detail)}</div></div>
+    <div class="h-${v.health}"><div class="detail">${esc(fromPC(v.detail))}</div></div>
     <div class="action-list">${items.join('')}</div>
     <dl class="facts">${factsHtml}</dl>`;
 }
@@ -693,63 +700,63 @@ function sheetBody(sheet) {
 
 function agentsHtml() {
   const st = S.state;
-  if (!st) return `<div class="boot">${S.conn === 'offline' ? 'Can’t reach your PC yet.' : 'Connecting to your PC…'}</div>${offlineBanner()}`;
+  if (!st) return `<div class="boot">${S.conn === 'offline' ? tr('Can’t reach your PC yet.') : tr('Connecting to your PC…')}</div>${offlineBanner()}`;
   const agents = st.agents || [];
   const installed = agents.filter((a) => a.installed);
   const pending = agents.filter((a) => a.pending);
   const missing = agents.filter((a) => !a.installed && !a.pending);
   const checking = pending.length
-    ? `<div class="apps">${pending.map((a) => `<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>Checking…</small></div></div>`).join('')}</div>`
+    ? `<div class="apps">${pending.map((a) => T`<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>Checking…</small></div></div>`).join('')}</div>`
     : '';
-  return `${offlineBanner()}
-    ${installed.length ? `<div class="list">${installed.map(agentCardHtml).join('')}</div>` : pending.length ? '' : '<div class="empty"><b>No agent found</b>Install one of the agents below on the PC.</div>'}
+  return T`${offlineBanner()}
+    ${installed.length ? `<div class="list">${installed.map(agentCardHtml).join('')}</div>` : pending.length ? '' : T`<div class="empty"><b>No agent found</b>Install one of the agents below on the PC.</div>`}
     ${checking}
-    ${missing.length ? `<div class="label">Not installed</div><div class="apps">${missing.map(missingRowHtml).join('')}</div>` : ''}
+    ${missing.length ? T`<div class="label">Not installed</div><div class="apps">${missing.map(missingRowHtml).join('')}</div>` : ''}
     <p class="help" style="margin-top:18px">Each agent runs through its own program and your own subscription. Agent Monitor starts them and reads their status, but never reads or reuses their logins.</p>`;
 }
 
 function missingRowHtml(a) {
-  return `<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>${esc(a.vendor)}</small></div>
+  return T`<div class="app-row">${logo(a.id)}<div class="name">${esc(a.name)}<small>${esc(a.vendor)}</small></div>
     <a class="btn small" href="${esc(a.installUrl)}" target="_blank" rel="noopener">How to install ${ICON.ext}</a></div>`;
 }
 
 function quotaHtml(q) {
   const level = q.usedPercent >= 90 ? 'hi' : q.usedPercent >= 70 ? 'mid' : '';
-  return `<div class="quota">
-    <div class="q-top"><span>${esc(q.label)}</span><span>${q.usedPercent}% used</span></div>
-    <div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${q.usedPercent}" aria-label="${esc(q.label)}"><span class="${level}" style="width:${Math.max(2, q.usedPercent)}%"></span></div>
-    ${q.resetsAt ? `<small>Resets ${esc(clock(q.resetsAt))}</small>` : ''}</div>`;
+  return T`<div class="quota">
+    <div class="q-top"><span>${esc(fromPC(q.label))}</span><span>${q.usedPercent}% used</span></div>
+    <div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${q.usedPercent}" aria-label="${esc(fromPC(q.label))}"><span class="${level}" style="width:${Math.max(2, q.usedPercent)}%"></span></div>
+    ${q.resetsAt ? T`<small>Resets ${esc(clock(q.resetsAt))}</small>` : ''}</div>`;
 }
 
 function agentCardHtml(a) {
-  const plan = a.signedIn === false ? '<span class="pill bad">Not signed in</span>' : a.plan ? `<span class="pill">${esc(a.plan)}</span>` : '';
+  const plan = a.signedIn === false ? T`<span class="pill bad">Not signed in</span>` : a.plan ? `<span class="pill">${esc(fromPC(a.plan))}</span>` : '';
   const r = a.remote;
-  const remoteLabel = r.kind === 'phone-link' ? 'Phone access' : r.kind === 'session' ? 'Remote Control' : 'Always-on remote control';
+  const remoteLabel = r.kind === 'phone-link' ? tr('Phone access') : r.kind === 'session' ? tr('Remote Control') : tr('Always-on remote control');
   const busy = (act) => S.busy.has(`agent:${a.id}:${act}`);
-  const btns = [`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
-  if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? 'Working…' : 'Turn on'}</button>`);
-  if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? 'Working…' : 'Turn off'}</button>`);
-  if (a.actions.includes('phone-link')) btns.push(`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
+  const btns = [T`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
+  if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? tr('Working…') : tr('Turn on')}</button>`);
+  if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? tr('Working…') : tr('Turn off')}</button>`);
+  if (a.actions.includes('phone-link')) btns.push(T`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
   const u = a.update || { state: 'idle' };
-  if (u.state === 'running') btns.push('<button class="btn small busy" disabled>Updating…</button>');
-  else if (S.who?.admin && a.actions.includes('update')) btns.push(`<button class="btn small ${u.available ? 'tinted' : ''} ${busy('update') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="update">${u.available ? `Update to ${esc(u.latest)}` : 'Check for update'}</button>`);
+  if (u.state === 'running') btns.push(T`<button class="btn small busy" disabled>Updating…</button>`);
+  else if (S.who?.admin && a.actions.includes('update')) btns.push(`<button class="btn small ${u.available ? 'tinted' : ''} ${busy('update') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="update">${u.available ? T`Update to ${esc(u.latest)}` : tr('Check for update')}</button>`);
   const recent = u.message && Date.now() - (u.at || 0) < 15 * 60_000;
   const updateNote =
     u.state === 'failed' && recent
-      ? `<div class="detail warn-detail" role="status">${esc(u.message)}</div>`
+      ? `<div class="detail warn-detail" role="status">${esc(fromPC(u.message))}</div>`
       : u.state !== 'idle' && recent
-        ? `<small class="note" role="status">${esc(u.message)}</small>`
+        ? `<small class="note" role="status">${esc(fromPC(u.message))}</small>`
         : u.available && !S.who?.admin
-          ? `<small class="note">Version ${esc(u.latest)} is available. Update it on the PC.</small>`
+          ? T`<small class="note">Version ${esc(u.latest)} is available. Update it on the PC.</small>`
           : '';
-  if (r.url && r.state === 'on') btns.push(`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
-  const quota = a.quota.length ? `<div class="quotas">${a.quota.map(quotaHtml).join('')}</div>` : a.quotaNote ? `<small class="note">Usage: ${esc(a.quotaNote)}</small>` : '';
+  if (r.url && r.state === 'on') btns.push(T`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
+  const quota = a.quota.length ? `<div class="quotas">${a.quota.map(quotaHtml).join('')}</div>` : a.quotaNote ? T`<small class="note">Usage: ${esc(fromPC(a.quotaNote))}</small>` : '';
   return `<article class="agent-card" id="agent-${a.id}">
     <div class="agent-head">${logo(a.id)}<div class="grow"><b>${esc(a.name)}</b><small>${esc(a.vendor)}${a.version ? ` · ${esc(a.version)}` : ''}</small></div>${plan}</div>
-    ${a.problem ? `<div class="detail warn-detail">${esc(a.problem)}</div>` : ''}
+    ${a.problem ? `<div class="detail warn-detail">${esc(fromPC(a.problem))}</div>` : ''}
     ${updateNote}
     <div class="remote-row"><span class="grow">${remoteLabel}</span><span class="state s-${esc(r.state)}">${esc(REMOTE_STATE[r.state] || r.state)}</span></div>
-    ${r.detail ? `<small class="note">${esc(r.detail)}</small>` : ''}
+    ${r.detail ? `<small class="note">${esc(fromPC(r.detail))}</small>` : ''}
     ${quota}
     <div class="card-actions">${btns.join('')}</div>
   </article>`;
@@ -760,12 +767,12 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
   if (!a) return;
   if ((action === 'remote-on' || action === 'remote-off') && !confirmed) {
     const on = action === 'remote-on';
-    const where = a.remote.kind === 'phone-link' ? 'your phone, through your tailnet' : a.remote.app ? `the ${a.remote.app} app or site signed in to your account` : 'your phone';
+    const where = a.remote.kind === 'phone-link' ? tr('your phone, through your tailnet') : a.remote.app ? T`the ${a.remote.app} app or site signed in to your account` : tr('your phone');
     return openSheet({
       type: 'confirm',
-      title: on ? `Turn on ${a.name} remote control?` : `Turn off ${a.name} remote control?`,
-      text: on ? `${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : `You won’t reach ${a.name} from ${where} until it is on again.`,
-      yes: on ? 'Turn on' : 'Turn off',
+      title: on ? T`Turn on ${a.name} remote control?` : T`Turn off ${a.name} remote control?`,
+      text: on ? T`${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : T`You won’t reach ${a.name} from ${where} until it is on again.`,
+      yes: on ? tr('Turn on') : tr('Turn off'),
       danger: !on,
       run: { kind: 'agent', id, action },
     });
@@ -778,10 +785,10 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
     const r = await api(`/api/agents/${id}/${action}`, { method: 'POST', body: { force: force || confirmed } });
     if (r.needsConfirm) {
       const update = action === 'update';
-      return openSheet({ type: 'confirm', title: update ? `Update ${a.name}?` : 'Are you sure?', text: r.message, yes: update ? 'Update' : 'Continue', danger: !update, run: { kind: 'agent', id, action, force: true } });
+      return openSheet({ type: 'confirm', title: update ? T`Update ${a.name}?` : tr('Are you sure?'), text: fromPC(r.message), yes: update ? tr('Update') : tr('Continue'), danger: !update, run: { kind: 'agent', id, action, force: true } });
     }
-    if (r.link) openSheet({ type: 'result', title: r.ok ? a.name : 'Not done', text: r.message, link: r.link });
-    else toast(r.message, r.ok ? 'ok' : 'error');
+    if (r.link) openSheet({ type: 'result', title: r.ok ? a.name : tr('Not done'), text: fromPC(r.message), link: r.link });
+    else toast(fromPC(r.message), r.ok ? 'ok' : 'error');
   } catch (e) {
     toast(e.message, 'error');
   } finally {
@@ -817,56 +824,56 @@ function launchHtml() {
   const L = S.launch;
   const all = S.state?.agents || [];
   const agents = all.filter((a) => a.installed);
-  const head = `<div class="sheet-head"><div class="status">On ${esc(S.state?.agent.host || 'the PC')}</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div><h2>New session</h2>`;
-  if (!agents.length && all.some((a) => a.pending)) return `${head}<p class="empty">Checking the agents on the PC…</p>`;
-  if (!L || !agents.length) return `${head}<p class="empty">No agent is installed on the PC.</p>`;
+  const head = T`<div class="sheet-head"><div class="status">On ${esc(S.state?.agent.host || tr('the PC'))}</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div><h2>New session</h2>`;
+  if (!agents.length && all.some((a) => a.pending)) return T`${head}<p class="empty">Checking the agents on the PC…</p>`;
+  if (!L || !agents.length) return T`${head}<p class="empty">No agent is installed on the PC.</p>`;
   const a = agents.find((x) => x.id === L.agent) || agents[0];
   const picks = agents
     .map((x) => `<button class="pick ${x.id === a.id ? 'on' : ''}" data-act="l-agent" data-agent="${x.id}" aria-pressed="${x.id === a.id}">${logo(x.id)}<span>${esc(x.name)}</span></button>`)
     .join('');
 
   let folderField;
-  if (S.folders === null) folderField = '<div class="row"><div class="grow muted">Loading folders…</div></div>';
+  if (S.folders === null) folderField = T`<div class="row"><div class="grow muted">Loading folders…</div></div>`;
   else {
     const opts = S.folders
       .map((f) => `<option value="${esc(f.path)}" ${f.path === L.cwd ? 'selected' : ''}>${esc(f.name)} — ${esc(f.path)}</option>`)
       .join('');
     folderField = S.folders.length
-      ? `<select id="l-folder" class="field" data-act="l-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${opts}</select>`
-      : `<p class="help">No folders yet. ${S.who?.admin ? 'Type one below.' : 'Start a session from the PC first, or open the folder once with any agent.'}</p>`;
+      ? T`<select id="l-folder" class="field" data-act="l-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${opts}</select>`
+      : T`<p class="help">No folders yet. ${S.who?.admin ? tr('Type one below.') : tr('Start a session from the PC first, or open the folder once with any agent.')}</p>`;
   }
   const custom = S.who?.admin
-    ? `<input id="l-path" class="field" data-act="l-path" placeholder="Or type a folder on this PC, e.g. D:\\project" value="${esc(L.custom)}" autocomplete="off" spellcheck="false">`
+    ? T`<input id="l-path" class="field" data-act="l-path" placeholder="Or type a folder on this PC, e.g. D:\\project" value="${esc(L.custom)}" autocomplete="off" spellcheck="false">`
     : '';
   const cwd = L.custom.trim() || L.cwd;
   const folder = (S.folders || []).find((f) => f.path.toLowerCase() === cwd.toLowerCase());
   // opencode has no trust prompt.
-  const trustNote = cwd && a.id !== 'opencode' && (!folder || !folder.trustedBy.includes(a.id)) ? `<p class="help">The first time, ${esc(a.name)} asks in the terminal on the PC whether to trust this folder. Answer it there once.</p>` : '';
+  const trustNote = cwd && a.id !== 'opencode' && (!folder || !folder.trustedBy.includes(a.id)) ? T`<p class="help">The first time, ${esc(a.name)} asks in the terminal on the PC whether to trust this folder. Answer it there once.</p>` : '';
 
   const models = a.launchModels && a.models.length
-    ? `<div class="label">Model</div><select id="l-model" class="field" data-act="l-model" aria-label="Model"><option value="">Default</option>${a.models
-        .map((m) => `<option value="${esc(m.id)}" ${m.id === L.model ? 'selected' : ''}>${esc(m.label)}</option>`)
+    ? T`<div class="label">Model</div><select id="l-model" class="field" data-act="l-model" aria-label="Model"><option value="">Default</option>${a.models
+        .map((m) => `<option value="${esc(m.id)}" ${m.id === L.model ? 'selected' : ''}>${esc(fromPC(m.label))}</option>`)
         .join('')}</select>`
     : '';
 
   let remote;
   if (a.id === 'claude' || a.id === 'antigravity') {
-    remote = `<div class="group"><div class="row"><div class="grow">Remote control<small>Continue it in ${esc(a.remote.app || 'its app')} on your phone.</small></div>
+    remote = T`<div class="group"><div class="row"><div class="grow">Remote control<small>Continue it in ${esc(a.remote.app || tr('its app'))} on your phone.</small></div>
       <label class="toggle"><input type="checkbox" data-act="l-remote" ${L.remote ? 'checked' : ''}><span></span><span class="sr">Remote control</span></label></div></div>`;
   } else if (a.id === 'codex') {
     remote = a.remote.state === 'on'
-      ? `<p class="help">Codex remote control is on: continue it in the ChatGPT app.</p>`
-      : `<p class="help">Codex remote control is off, so this session runs on the PC only. ${a.actions.includes('remote-on') ? 'Turn it on in the Agents tab.' : 'See the Agents tab.'}</p>`;
+      ? T`<p class="help">Codex remote control is on: continue it in the ChatGPT app.</p>`
+      : T`<p class="help">Codex remote control is off, so this session runs on the PC only. ${a.actions.includes('remote-on') ? tr('Turn it on in the Agents tab.') : tr('See the Agents tab.')}</p>`;
   } else {
-    remote = a.remote.state === 'on' ? `<p class="help">Open it on your phone from the Agents tab.</p>` : `<p class="help">Phone access for opencode is off. See the Agents tab.</p>`;
+    remote = a.remote.state === 'on' ? T`<p class="help">Open it on your phone from the Agents tab.</p>` : T`<p class="help">Phone access for opencode is off. See the Agents tab.</p>`;
   }
   const busy = S.busy.has('launch');
-  return `${head}
+  return T`${head}
     <div class="label">Agent</div><div class="picks">${picks}</div>
     <div class="label">Folder</div>${folderField}${custom}${trustNote}
     ${models}
     <div class="label">Remote</div>${remote}
-    <button class="btn primary block go ${busy ? 'busy' : ''}" data-act="launch-go" ${cwd ? '' : 'disabled'}>${busy ? 'Starting…' : `Start ${esc(a.name)}`}</button>
+    <button class="btn primary block go ${busy ? 'busy' : ''}" data-act="launch-go" ${cwd ? '' : 'disabled'}>${busy ? tr('Starting…') : T`Start ${esc(a.name)}`}</button>
     <p class="help">It opens in a new Windows Terminal tab on the PC.</p>`;
 }
 
@@ -880,14 +887,14 @@ async function launchGo() {
   try {
     const r = await api('/api/launch', { method: 'POST', body: { agent: L.agent, cwd, model: L.model || undefined, remote: !!L.remote } });
     if (!r.ok) {
-      toast(r.message, 'error');
+      toast(fromPC(r.message), 'error');
       return;
     }
     S.launch.custom = '';
-    if (r.link) openSheet({ type: 'result', title: `${a?.name || 'Agent'} started`, text: r.message, link: r.link });
+    if (r.link) openSheet({ type: 'result', title: T`${a?.name || tr('Agent')} started`, text: fromPC(r.message), link: r.link });
     else {
       closeSheet();
-      toast(r.message);
+      toast(fromPC(r.message));
     }
     if (S.tab !== 'sessions') {
       S.tab = 'sessions';
@@ -909,23 +916,23 @@ function settingsHtml() {
   const device = S.who?.device;
   let notify;
   if (S.who?.admin) {
-    notify = `<div class="row"><div class="grow">Phone notifications are set up on the phone, in its Settings tab.<small>On this PC, problems also pop up from the tray icon.</small></div></div>
+    notify = T`<div class="row"><div class="grow">Phone notifications are set up on the phone, in its Settings tab.<small>On this PC, problems also pop up from the tray icon.</small></div></div>
       <div class="row"><button class="btn small" data-act="push-test-all">Send a test to all phones</button></div>`;
   } else if (!pushSupported()) {
     notify = `<div class="row"><div class="grow">${
       isIOS && !isStandalone
-        ? `Add this app to your Home Screen first (tap ${ICON.share} then <b>Add to Home Screen</b>), then open it from there to turn on notifications.`
-        : 'This browser can’t receive notifications. On iPhone, open the app from your Home Screen (iOS 16.4 or later).'
+        ? T`Add this app to your Home Screen first (tap ${ICON.share} then <b>Add to Home Screen</b>), then open it from there to turn on notifications.`
+        : tr('This browser can’t receive notifications. On iPhone, open the app from your Home Screen (iOS 16.4 or later).')
     }</div></div>`;
   } else if (!device?.push) {
-    notify = `<div class="row"><div class="grow">Get an alert when Remote Control drops or a session stops unexpectedly.</div></div>
+    notify = T`<div class="row"><div class="grow">Get an alert when Remote Control drops or a session stops unexpectedly.</div></div>
       <div class="row"><button class="btn primary block" data-act="push-on">Turn on notifications</button></div>`;
   } else {
     const p = device.prefs || {};
     const toggle = (id, label, help) => `<div class="row"><div class="grow">${label}<small>${help}</small></div>
       <label class="toggle"><input type="checkbox" data-act="pref" data-pref="${id}" ${p[id] ? 'checked' : ''}><span></span><span class="sr">${label}</span></label></div>`;
-    notify = `${toggle('problems', 'Problems', 'Remote Control lost, or a session stopped unexpectedly')}
-      ${toggle('system', 'PC status', 'The PC woke up or came back online')}
+    notify = T`${toggle('problems', tr('Problems'), tr('Remote Control lost, or a session stopped unexpectedly'))}
+      ${toggle('system', tr('PC status'), tr('The PC woke up or came back online'))}
       <div class="row"><button class="btn small" data-act="push-test">Send a test</button><span class="grow"></span><button class="btn small danger" data-act="push-off">Turn off</button></div>`;
   }
 
@@ -934,16 +941,16 @@ function settingsHtml() {
   // Only the PC can change this, and only the installed copy has it.
   const signIn =
     S.who?.admin && S.signIn?.available
-      ? `<div class="row"><div class="grow">Start when you sign in<small>Start Agent Monitor in the background each time you sign in to Windows. When this is off, open it from the Start menu.</small></div>
+      ? T`<div class="row"><div class="grow">Start when you sign in<small>Start Agent Monitor in the background each time you sign in to Windows. When this is off, open it from the Start menu.</small></div>
           <label class="toggle"><input type="checkbox" data-act="signin" ${S.signIn.on ? 'checked' : ''}><span></span><span class="sr">Start when you sign in</span></label></div>`
       : '';
 
   const pcGroup = settings
-    ? `<div class="label">On the PC</div>
+    ? T`<div class="label">On the PC</div>
       <div class="group">
         ${signIn}
-        <div class="row"><div class="grow">Keep the PC awake<small>${st.agent.awake ? 'Active now: the PC won’t sleep on its own.' : 'Stops Windows from sleeping by itself, so sessions stay reachable.'}</small></div></div>
-        <div class="segmented">${seg('off', 'Off')}${seg('while-working', 'While working')}${seg('always', 'Always')}</div>
+        <div class="row"><div class="grow">Keep the PC awake<small>${st.agent.awake ? tr('Active now: the PC won’t sleep on its own.') : tr('Stops Windows from sleeping by itself, so sessions stay reachable.')}</small></div></div>
+        <div class="segmented">${seg('off', tr('Off'))}${seg('while-working', tr('While working'))}${seg('always', tr('Always'))}</div>
         <div class="row"><div class="grow">Auto-reconnect<small>When a terminal session loses Remote Control and is idle, reopen it with Remote Control after 2 minutes (at most 3 times an hour).</small></div>
           <label class="toggle"><input type="checkbox" data-act="auto" ${settings.autoReconnect ? 'checked' : ''}><span></span><span class="sr">Auto-reconnect</span></label></div>
       </div>
@@ -951,14 +958,16 @@ function settingsHtml() {
     : '';
 
   const phoneGroup = device
-    ? `<div class="label">This phone</div>
+    ? T`<div class="label">This phone</div>
       <div class="group">
         <div class="row"><div class="grow">${esc(device.name)}<small>Paired ${esc(clock(device.createdAt))}</small></div></div>
         <div class="row"><button class="btn small danger" data-act="unpair">Unpair this phone</button></div>
       </div>`
     : '';
 
-  return `<div class="label">Notifications</div><div class="group">${notify}</div>
+  const language = Object.entries({ auto: tr('Match system'), ...LANGUAGES }).map(([id, label]) => `<button class="${chosen === id ? 'on' : ''}" data-act="language" data-lang="${id}">${label}</button>`).join('');
+  return T`<div class="label">Notifications</div><div class="group">${notify}</div>
+    <div class="label">Language</div><div class="group"><div class="segmented">${language}</div></div>
     ${pcGroup}${phoneGroup}
     <p class="help" style="margin-top:22px">Agent Monitor ${esc(st?.agent.version || S.who?.version || '')} on ${esc(st?.agent.host || S.who?.host || '')}${
       st?.agent.publicUrl ? ` · ${esc(st.agent.publicUrl)}` : ''
@@ -970,11 +979,11 @@ function pushSupported() {
 }
 
 async function pushOn() {
-  if (!pushSupported()) return toast('Notifications aren’t available here.', 'error');
+  if (!pushSupported()) return toast(tr('Notifications aren’t available here.'), 'error');
   // iOS only shows the permission prompt when it's requested straight from a tap.
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') {
-    return toast('Notifications are blocked. Allow them in iPhone Settings → Notifications → Agents.', 'error');
+    return toast(tr('Notifications are blocked. Allow them in iPhone Settings → Notifications → Agents.'), 'error');
   }
   try {
     const reg = await navigator.serviceWorker.ready;
@@ -982,9 +991,9 @@ async function pushOn() {
     let sub = await reg.pushManager.getSubscription();
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(publicKey) });
     S.who.device = await api('/api/push/subscribe', { method: 'POST', body: { subscription: sub.toJSON() } });
-    toast('Notifications are on.');
+    toast(tr('Notifications are on.'));
   } catch (e) {
-    toast(`Couldn’t turn on notifications: ${e.message}`, 'error');
+    toast(T`Couldn’t turn on notifications: ${e.message}`, 'error');
   }
   renderMain();
 }
@@ -999,7 +1008,7 @@ async function pushOff() {
   }
   try {
     S.who.device = await api('/api/push/unsubscribe', { method: 'POST' });
-    toast('Notifications are off.');
+    toast(tr('Notifications are off.'));
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1010,7 +1019,7 @@ async function saveSettings(patch) {
   try {
     const settings = await api('/api/settings', { method: 'PATCH', body: patch });
     if (S.state) S.state.agent.settings = settings;
-    toast('Saved.');
+    toast(tr('Saved.'));
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1031,7 +1040,7 @@ async function loadSignIn() {
 async function saveSignIn(on) {
   try {
     S.signIn = await api('/api/admin/start-at-sign-in', { method: 'POST', body: { on } });
-    toast('Saved.');
+    toast(tr('Saved.'));
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1042,34 +1051,34 @@ async function saveSignIn(on) {
 
 function pcHtml() {
   const p = S.pc;
-  if (!p) return `<div class="boot">Loading…</div>`;
+  if (!p) return T`<div class="boot">Loading…</div>`;
   const ts = p.tailscale || {};
   const mark = (ok) => `<span class="mark ${ok ? 'ok' : 'no'}">${ok ? '✓' : '!'}</span>`;
   const line = (ok, text, help = '') => `<div class="row status-line">${mark(ok)}<div class="grow">${text}${help ? `<small>${help}</small>` : ''}</div></div>`;
-  let tsRows = line(ts.installed, ts.installed ? 'Tailscale is installed' : 'Install Tailscale on this PC', ts.installed ? '' : 'Download it from <a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a> and sign in.');
+  let tsRows = line(ts.installed, ts.installed ? tr('Tailscale is installed') : tr('Install Tailscale on this PC'), ts.installed ? '' : T`Download it from <a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a> and sign in.`);
   if (ts.installed) {
-    tsRows += line(ts.running, ts.running ? `Signed in as ${esc(ts.dnsName || 'this PC')}` : 'Sign in to Tailscale', ts.running ? '' : `Tailscale says: ${esc(ts.state || 'not running')}. Open Tailscale from the tray and log in.`);
+    tsRows += line(ts.running, ts.running ? T`Signed in as ${esc(ts.dnsName || tr('this PC'))}` : tr('Sign in to Tailscale'), ts.running ? '' : T`Tailscale says: ${esc(ts.state || tr('not running'))}. Open Tailscale from the tray and log in.`);
   }
   if (ts.running) {
     tsRows += ts.serving
-      ? line(true, `Phone address is on: <b>${esc(ts.url)}</b>`, 'Only devices signed in to your Tailscale account can open it.')
-      : `${line(false, 'Phone address is off', 'Makes the app reachable at an https address inside your tailnet (not the public internet).')}
+      ? line(true, T`Phone address is on: <b>${esc(ts.url)}</b>`, tr('Only devices signed in to your Tailscale account can open it.'))
+      : T`${line(false, tr('Phone address is off'), tr('Makes the app reachable at an https address inside your tailnet (not the public internet).'))}
          <div class="row"><button class="btn primary block" data-act="pc-serve">Turn on phone address</button></div>`;
   }
   const expiresIn = Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000));
   const code = `${p.code.slice(0, 3)} ${p.code.slice(3)}`;
   const pairBlock = p.link
-    ? `<div class="pc-code"><div class="qr" aria-label="QR code">${p.qrSvg}</div>
+    ? T`<div class="pc-code"><div class="qr" aria-label="QR code">${p.qrSvg}</div>
         <div class="code-big">${code}</div><small class="help" id="pc-exp">Expires in ${Math.floor(expiresIn / 60)}:${String(expiresIn % 60).padStart(2, '0')}</small>
         <div style="margin-top:10px"><button class="btn small" data-act="pc-code">New code</button></div></div>`
-    : `<div class="row"><div class="grow">The QR code appears once the phone address is on.<small>Code for later: <b>${code}</b></small></div></div>`;
+    : T`<div class="row"><div class="grow">The QR code appears once the phone address is on.<small>Code for later: <b>${code}</b></small></div></div>`;
   const devices = (S.devices || [])
     .map(
-      (d) => `<div class="row"><div class="grow">${esc(d.name)}<small>${d.kind === 'desktop' ? 'Computer · ' : ''}Paired ${esc(clock(d.createdAt))} · last seen ${esc(ago(d.lastSeenAt, Date.now()))}${d.push ? ' · notifications on' : ''}</small></div>
+      (d) => T`<div class="row"><div class="grow">${esc(d.name)}<small>${d.kind === 'desktop' ? tr('Computer · ') : ''}Paired ${esc(clock(d.createdAt))} · last seen ${esc(ago(d.lastSeenAt, Date.now()))}${d.push ? tr(' · notifications on') : ''}</small></div>
         <button class="btn small danger" data-act="pc-remove" data-id="${esc(d.id)}">Remove</button></div>`,
     )
     .join('');
-  return `<div class="label">1 · Phone address</div><div class="group">${tsRows}</div>
+  return T`<div class="label">1 · Phone address</div><div class="group">${tsRows}</div>
     <p class="help">Install Tailscale on the iPhone too and sign in with the same account.</p>
     <div class="label">2 · Pair the iPhone</div><div class="group">${pairBlock}</div>
     <ol class="steps">
@@ -1079,8 +1088,8 @@ function pcHtml() {
       <li>In the app’s Settings tab, turn on notifications.</li>
     </ol>
     <div class="label">Paired devices</div>
-    <div class="group">${devices || '<div class="row"><div class="grow">No device is paired yet. Computers are added in Workspace → Computers.</div></div>'}
-      ${S.devices?.length ? '<div class="row"><button class="btn small" data-act="push-test-all">Send a test notification</button></div>' : ''}</div>`;
+    <div class="group">${devices || T`<div class="row"><div class="grow">No device is paired yet. Computers are added in Workspace → Computers.</div></div>`}
+      ${S.devices?.length ? T`<div class="row"><button class="btn small" data-act="push-test-all">Send a test notification</button></div>` : ''}</div>`;
 }
 
 async function loadPc(renew = false) {
@@ -1099,7 +1108,7 @@ setInterval(() => {
   const left = Math.max(0, Math.round((S.pc.expiresAt - Date.now()) / 1000));
   if (left === 0) return loadPc();
   const el = $('#pc-exp');
-  if (el) el.textContent = `Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+  if (el) el.textContent = T`Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
 }, 1000);
 
 // ---------------------------------------------------------------- pairing (phone)
@@ -1107,7 +1116,7 @@ setInterval(() => {
 function pairingHtml() {
   const code = S.pairCode ? `${S.pairCode.slice(0, 3)} ${S.pairCode.slice(3)}` : '';
   if (isIOS && !isStandalone && !S.pairHere) {
-    return `<div class="pair">
+    return T`<div class="pair">
       <img src="/icons/apple-touch-icon.png" alt="">
       <h1>Agent Monitor</h1>
       <p>Add this app to your Home Screen first. Notifications only work from there.</p>
@@ -1116,11 +1125,11 @@ function pairingHtml() {
         <li>Choose <b>Add to Home Screen</b>, then <b>Add</b>.</li>
         <li>Open <b>Agents</b> from your Home Screen and enter the code from your PC.</li>
       </ol>
-      ${code ? `<p>Your pairing code</p><div class="code-big">${code}</div><p class="help">Valid for 15 minutes. You'll type it in the app.</p>` : ''}
+      ${code ? T`<p>Your pairing code</p><div class="code-big">${code}</div><p class="help">Valid for 15 minutes. You'll type it in the app.</p>` : ''}
       <button class="link-btn" data-act="pair-here">Use it in Safari instead</button>
     </div>`;
   }
-  return `<div class="pair">
+  return T`<div class="pair">
     <img src="/icons/apple-touch-icon.png" alt="">
     <h1>Pair with your PC</h1>
     <p>On the PC, click the Agent Monitor tray icon and choose <b>Pair a phone</b> to see the 6-digit code.</p>
@@ -1141,7 +1150,7 @@ async function submitPair(form) {
   const errorEl = form.querySelector('#pair-error');
   const button = form.querySelector('button[type=submit]');
   if (code.length !== 6) {
-    errorEl.textContent = 'Enter the 6-digit code shown on the PC.';
+    errorEl.textContent = tr('Enter the 6-digit code shown on the PC.');
     return;
   }
   button.classList.add('busy');
@@ -1149,15 +1158,15 @@ async function submitPair(form) {
   try {
     const res = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name }) });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Pairing failed.');
+    if (!res.ok) throw new Error(fromPC(data.error) || tr('Pairing failed.'));
     S.token = data.token;
     storeSet(TOKEN_KEY, data.token);
     S.pairCode = '';
     await start();
-    toast('Paired. Turn on notifications in Settings.');
+    toast(tr('Paired. Turn on notifications in Settings.'));
     dispatchEvent(new CustomEvent('agentmonitor:paired'));
   } catch (e) {
-    errorEl.textContent = e.message === 'Failed to fetch' ? 'Can’t reach the PC. Is Tailscale on?' : e.message;
+    errorEl.textContent = e.message === 'Failed to fetch' ? tr('Can’t reach the PC. Is Tailscale on?') : e.message;
   } finally {
     button.classList.remove('busy');
   }
@@ -1220,7 +1229,7 @@ document.addEventListener('click', (e) => {
       connect();
       if (S.tab === 'agents') {
         api('/api/agents/refresh', { method: 'POST' })
-          .then(() => toast('Checked the agents again.'))
+          .then(() => toast(tr('Checked the agents again.')))
           .catch((err) => toast(err.message, 'error'));
       }
       if (S.tab === 'pc') loadPc();
@@ -1258,14 +1267,17 @@ document.addEventListener('click', (e) => {
     case 'push-test':
     case 'push-test-all':
       api('/api/push/test', { method: 'POST' })
-        .then((r) => toast(r.sent ? 'Test sent. It should arrive in a few seconds.' : 'The test could not be delivered.', r.sent ? 'ok' : 'error'))
+        .then((r) => toast(r.sent ? tr('Test sent. It should arrive in a few seconds.') : tr('The test could not be delivered.'), r.sent ? 'ok' : 'error'))
         .catch((err) => toast(err.message, 'error'));
       break;
     case 'awake':
       saveSettings({ keepAwake: d.mode });
       break;
+    case 'language':
+      choose(d.lang);
+      break;
     case 'unpair':
-      if (confirm('Unpair this phone? You will need a new code from the PC to pair again.')) {
+      if (confirm(tr('Unpair this phone? You will need a new code from the PC to pair again.'))) {
         api('/api/device/unpair', { method: 'POST' }).finally(() => unpaired());
       }
       break;
@@ -1279,12 +1291,12 @@ document.addEventListener('click', (e) => {
     case 'pc-serve':
       el.classList.add('busy');
       api('/api/admin/tailscale/serve', { method: 'POST' })
-        .then((r) => toast(r.message, r.ok ? 'ok' : 'error'))
+        .then((r) => toast(fromPC(r.message), r.ok ? 'ok' : 'error'))
         .catch((err) => toast(err.message, 'error'))
         .finally(() => loadPc());
       break;
     case 'pc-remove':
-      if (confirm('Remove this phone? It stops receiving updates and notifications.')) {
+      if (confirm(tr('Remove this phone? It stops receiving updates and notifications.'))) {
         api(`/api/admin/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' })
           .then(() => loadPc())
           .catch((err) => toast(err.message, 'error'));
@@ -1370,13 +1382,13 @@ addEventListener('hashchange', () => {
 
 async function start() {
   try {
-    S.who = await api('/api/whoami');
+    await askWho();
   } catch (e) {
-    if (e.status === 401) return unpaired(S.token ? 'This phone is no longer paired. Pair it again.' : undefined);
+    if (e.status === 401) return unpaired(S.token ? tr('This phone is no longer paired. Pair it again.') : undefined);
     // PC unreachable: show the last known state while retrying.
     if (!S.token) {
       S.conn = 'offline';
-      $('#main').innerHTML = `<div class="pair"><h1>Can’t reach the PC</h1><p>Check that the PC is on and Tailscale is connected, then reload.</p></div>`;
+      $('#main').innerHTML = T`<div class="pair"><h1>Can’t reach the PC</h1><p>Check that the PC is on and Tailscale is connected, then reload.</p></div>`;
       return;
     }
   }

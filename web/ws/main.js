@@ -3,9 +3,10 @@
 //
 // One computer is viewed at a time (W.hostId, empty for the PC that serves this page). hapi() and at() address it; what
 // belongs to another computer reaches this page through the PC, never directly.
-import { api, ApiError, blobUrl, download, hostPath, LiveStream, settle, token, upload } from './api.js';
+import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
 import { esc, renderMarkdown } from './markdown.js';
+import { action, choose, chosen, fromPC, LANGUAGES, LOCALE, note, reason, T, tr } from '../i18n/index.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -91,28 +92,32 @@ const ICON = {
 const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'openai-api': 'O', 'anthropic-api': 'A' };
 const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
 const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
+/** What a profile can do, by the names the PC uses. */
+const CAPS = { chat: tr('chat'), agent: tr('agent'), streaming: tr('streaming'), interrupt: tr('interrupt'), steer: tr('steer'), resume: tr('resume'), images: tr('images'), permissions: tr('permissions'), diff: tr('diff') };
+const SESSION_STATUS = { idle: tr('idle'), running: tr('running'), closed: tr('closed') };
+const BILLING = { subscription: tr('Subscription'), api_credit: tr('API credits'), pay_as_you_go: tr('API (pay as you go)'), local: tr('Local') };
 const OFFICIAL_APPS = [
-  { name: 'ChatGPT', url: 'https://chatgpt.com/', note: 'OpenAI’s web app, with your ChatGPT history and memory.' },
-  { name: 'Claude', url: 'https://claude.ai/', note: 'Anthropic’s web app, with your claude.ai projects and history.' },
-  { name: 'Codex (cloud)', url: 'https://chatgpt.com/codex', note: 'Codex tasks that run in OpenAI’s cloud.' },
-  { name: 'Antigravity', url: 'https://antigravity.google/', note: 'Google’s own app and Remote Control. Conversations started there stay there.' },
-  { name: 'Gemini', url: 'https://gemini.google.com/', note: 'Google’s chat app, separate from Antigravity.' },
+  { name: 'ChatGPT', url: 'https://chatgpt.com/', note: tr('OpenAI’s web app, with your ChatGPT history and memory.') },
+  { name: 'Claude', url: 'https://claude.ai/', note: tr('Anthropic’s web app, with your claude.ai projects and history.') },
+  { name: 'Codex (cloud)', url: 'https://chatgpt.com/codex', note: tr('Codex tasks that run in OpenAI’s cloud.') },
+  { name: 'Antigravity', url: 'https://antigravity.google/', note: tr('Google’s own app and Remote Control. Conversations started there stay there.') },
+  { name: 'Gemini', url: 'https://gemini.google.com/', note: tr('Google’s chat app, separate from Antigravity.') },
 ];
 
 // ------------------------------------------------------------------ helpers
 
 function ago(t) {
   const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return 'now';
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h`;
-  if (s < 86400 * 7) return `${Math.floor(s / 86400)}d`;
-  return new Date(t).toLocaleDateString();
+  if (s < 60) return tr('now');
+  if (s < 3600) return tr('{0}m', Math.floor(s / 60));
+  if (s < 86400) return tr('{0}h', Math.floor(s / 3600));
+  if (s < 86400 * 7) return tr('{0}d', Math.floor(s / 86400));
+  return new Date(t).toLocaleDateString(LOCALE);
 }
 function clock(t) {
   const d = new Date(t);
   const today = new Date().toDateString() === d.toDateString();
-  return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return today ? d.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString(LOCALE, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function num(n) {
   if (n != null) n = Number(n);
@@ -125,6 +130,8 @@ function usd(n) {
 function logo(pid) {
   return `<span class="ws-logo p-${esc(pid)}" aria-hidden="true">${LOGO[pid] ?? '?'}</span>`;
 }
+/** The titles that the PC gives by itself; any other title is shown as it is. */
+const convTitle = (title) => (title === 'New conversation' ? tr('New conversation') : title === 'Untitled' ? tr('Untitled') : title);
 function profileById(id) {
   return W.boot?.profiles.find((p) => p.id === id);
 }
@@ -149,12 +156,12 @@ function hostOf(key = W.hostId) {
   return W.hosts.find((h) => keyOf(h) === key);
 }
 function hostName(key = W.hostId) {
-  return hostOf(key)?.displayName ?? (key ? 'the other computer' : (W.local?.name ?? 'This PC'));
+  return hostOf(key)?.displayName ?? (key ? tr('the other computer') : (W.local?.name ?? tr('This PC')));
 }
 /** "this PC", or the name of the computer being viewed. */
-const place = () => (W.hostId ? hostName() : 'this PC');
+const place = () => (W.hostId ? hostName() : tr('this PC'));
 function hostTag(key = W.hostId) {
-  return multi() ? `<span class="ws-tag host" title="Runs on ${esc(hostName(key))}">${esc(hostName(key))}</span>` : '';
+  return multi() ? T`<span class="ws-tag host" title="Runs on ${esc(hostName(key))}">${esc(hostName(key))}</span>` : '';
 }
 function providerOf(pid) {
   return W.boot?.providers?.find((p) => p.id === pid);
@@ -195,9 +202,11 @@ async function boot() {
   try {
     W.boot = await api('/api/ws/bootstrap');
   } catch (e) {
-    if (e.status === 401 || (e.status === 0 && !token())) return showMonitor();
+    // Without an answer a phone that is not paired gets the monitor's page about that. The PC's own page needs no token: it tries again.
+    const own = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+    if (e.status === 401 || (e.status === 0 && !token() && !own)) return showMonitor();
     if (e.status === 404) return showMonitor(); // this PC runs without the workspace
-    $('#ws-main').innerHTML = `<div class="ws-empty"><h2>Can’t reach the PC</h2><p>${esc(e.message)}</p><button class="ws-btn" data-w="reload">Try again</button></div>`;
+    $('#ws-main').innerHTML = T`<div class="ws-empty"><h2>Can’t reach the PC</h2><p>${esc(e.message)}</p><button class="ws-btn" data-w="reload">Try again</button></div>`;
     setTimeout(boot, 5000);
     return;
   }
@@ -268,7 +277,7 @@ async function viewHost(key, then = {}) {
   W.boot = { profiles: [], providers: W.boot?.providers ?? [], projects: [], programs: [], runs: [] };
   const h = hostOf(key);
   if (key && h?.status !== 'online') {
-    W.down = h?.problem ?? STATUS[h?.status]?.label ?? 'It is not connected.';
+    W.down = fromPC(h?.problem) ?? STATUS[h?.status]?.label ?? tr('It is not connected.');
     return render();
   }
   W.down = '…';
@@ -328,13 +337,13 @@ function noteOther(key, e) {
   if (key === W.hostId || !LIST_EVENTS.has(e.type)) return;
   if (e.type === 'runs.updated') {
     const o = W.others.get(key) ?? { list: [], runs: [] };
-    const say = async (id, what, kind) => {
+    const say = async (id, text, kind) => {
       const title = () => W.others.get(key)?.list.find((c) => c.id === id)?.title;
       if (!title()) await loadOthers(); // it was just started
-      if (key !== W.hostId) toast(`${hostName(key)}: “${title() ?? 'A conversation'}” ${what}`, kind);
+      if (key !== W.hostId) toast(text(hostName(key), convTitle(title() ?? 'New conversation')), kind);
     };
-    for (const r of e.runs) if (r.waiting && !o.runs.find((x) => x.conversationId === r.conversationId)?.waiting) void say(r.conversationId, 'needs your approval', 'warn');
-    for (const r of o.runs) if (!e.runs.some((x) => x.conversationId === r.conversationId)) void say(r.conversationId, 'has finished');
+    for (const r of e.runs) if (r.waiting && !o.runs.find((x) => x.conversationId === r.conversationId)?.waiting) void say(r.conversationId, (host, title) => T`${host}: “${title}” needs your approval`, 'warn');
+    for (const r of o.runs) if (!e.runs.some((x) => x.conversationId === r.conversationId)) void say(r.conversationId, (host, title) => T`${host}: “${title}” has finished`);
     W.others.set(key, { ...o, runs: e.runs });
     renderSide();
     if (W.view === 'active') renderMain();
@@ -350,7 +359,7 @@ function hostsUpdated(hosts) {
   const mine = hostOf();
   if (!mine && !W.hostId) return renderSide(); // this device may not use other computers
   if (!mine) {
-    toast('That computer was removed here.', 'warn');
+    toast(tr('That computer was removed here.'), 'warn');
     void viewHost('');
     return;
   }
@@ -358,7 +367,7 @@ function hostsUpdated(hosts) {
   if (back) void recheck();
   if (back && W.down) void viewHost(W.hostId);
   else if (W.down && mine.status !== 'online') {
-    W.down = mine.problem ?? STATUS[mine.status]?.label;
+    W.down = fromPC(mine.problem) ?? STATUS[mine.status]?.label;
     render();
   } else {
     renderSide();
@@ -381,8 +390,8 @@ async function recheck() {
         input.value = '';
         autosize(input);
       }
-      toast('Your message did arrive.');
-    } else toast(s.state === 'failed' ? s.error : s.state === 'not_received' ? 'Your message did not arrive. It is still in the box: send it again.' : 'That computer restarted meanwhile. Check the conversation before you send your message again.', 'warn');
+      toast(tr('Your message did arrive.'));
+    } else toast(s.state === 'failed' ? fromPC(s.error) : s.state === 'not_received' ? tr('Your message did not arrive. It is still in the box: send it again.') : tr('That computer restarted meanwhile. Check the conversation before you send your message again.'), 'warn');
   }
 }
 
@@ -394,7 +403,7 @@ function isTyping() {
 function hostNoteHtml() {
   const h = hostOf();
   if (!W.hostId || W.down || !h || h.status === 'online') return '';
-  return `<strong>${esc(h.displayName)} can’t be reached.</strong> What you see may be old. Replies there go on, and this page catches up by itself. <button class="ws-link" data-w="host-reconnect" data-id="${esc(h.id)}">Try now</button>`;
+  return T`<strong>${esc(h.displayName)} can’t be reached.</strong> What you see may be old. Replies there go on, and this page catches up by itself. <button class="ws-link" data-w="host-reconnect" data-id="${esc(h.id)}">Try now</button>`;
 }
 function renderHostNote() {
   const el = $('#ws-host-note');
@@ -499,6 +508,8 @@ function defaultProfile() {
 
 // ------------------------------------------------------------------ live events
 
+const connTitle = (s) => (s === 'live' ? tr('Live') : s === 'connecting' ? tr('Connecting…') : tr('Offline: retrying'));
+
 const live = new LiveStream({
   onEvent: (e) => onLive(e),
   onReset: () => void resync(true),
@@ -507,7 +518,7 @@ const live = new LiveStream({
     const el = $('#ws-conn');
     if (el) {
       el.className = `ws-conn ${s}`;
-      el.title = s === 'live' ? 'Live' : s === 'connecting' ? 'Connecting…' : 'Offline: retrying';
+      el.title = connTitle(s);
     }
     if (s === 'unauthorized') showMonitor();
     if (s === 'live' && W.unsure.length) void recheck();
@@ -613,7 +624,7 @@ function onEvent(e, again = false) {
         if (i >= 0) W.conv.messages[i] = e.message;
         else W.conv.messages.push(e.message);
         renderMessageInPlace(e.message);
-        if (e.message.status !== 'streaming' && e.message.role === 'assistant') announce('Reply finished.');
+        if (e.message.status !== 'streaming' && e.message.role === 'assistant') announce(tr('Reply finished.'));
       }
       break;
     case 'block.added':
@@ -695,7 +706,7 @@ function onEvent(e, again = false) {
       W.boot.programs = e.programs;
       for (const p of e.programs) {
         if (before.get(p.id) !== 'running' || p.update?.state === 'running') continue;
-        toast(p.update.message, p.update.state === 'failed' ? 'warn' : 'ok');
+        toast(fromPC(p.update.message), p.update.state === 'failed' ? 'warn' : 'ok');
       }
       renderSide();
       if (W.view === 'accounts') renderMain();
@@ -719,7 +730,7 @@ function onEvent(e, again = false) {
       if (W.view === 'usage' || (W.panelOpen && W.panel === 'usage')) void loadUsage();
       break;
     case 'usage.warning':
-      toast(e.message, 'warn');
+      toast(fromPC(e.message), 'warn');
       break;
     case 'conversations.imported':
       void loadList().then(renderSide);
@@ -779,10 +790,10 @@ function renderSide() {
     const r = runs.get(c.id);
     const p = profileById(c.activeProfileId);
     const key = c.key ?? W.hostId;
-    const sub = [all ? null : p ? p.displayName : 'No profile', c.mode === 'agent' ? 'Agent' : all ? 'Chat' : null, c.source.startsWith('import:') ? 'Imported' : null, c.source.startsWith('handoff:') ? 'Moved here' : null, all && hostOf(key)?.status !== 'online' ? 'offline' : null].filter(Boolean).join(' · ');
+    const sub = [all ? null : p ? p.displayName : tr('No profile'), c.mode === 'agent' ? tr('Agent') : all ? tr('Chat') : null, c.source.startsWith('import:') ? tr('Imported') : null, c.source.startsWith('handoff:') ? tr('Moved here') : null, all && hostOf(key)?.status !== 'online' ? tr('offline') : null].filter(Boolean).join(' · ');
     return `<li><button class="ws-conv ${c.id === W.current && W.view === 'chat' ? 'on' : ''}" data-w="open" data-id="${esc(c.id)}" data-host="${esc(key)}" ${c.id === W.current ? 'aria-current="true"' : ''}>
-      <span class="ws-conv-title">${c.pinned ? '<span class="ws-pin" aria-label="Pinned">•</span>' : ''}${esc(c.title)}</span>
-      <span class="ws-conv-sub">${all ? hostTag(key) : ''}${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? 'Needs approval' : 'Working…'}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
+      <span class="ws-conv-title">${c.pinned ? T`<span class="ws-pin" aria-label="Pinned">•</span>` : ''}${esc(convTitle(c.title))}</span>
+      <span class="ws-conv-sub">${all ? hostTag(key) : ''}${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? tr('Needs approval') : tr('Working…')}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
     </button></li>`;
   };
   const active = list.filter((c) => runs.has(c.id));
@@ -792,36 +803,36 @@ function renderSide() {
   const waiting = all ? [] : [...W.others].filter(([, o]) => o.runs.some((r) => r.waiting));
   const running = W.runs.length + [...W.others.values()].reduce((n, o) => n + o.runs.length, 0);
   const section = (title, list) => (list.length ? `<h3 class="ws-side-h">${title}</h3><ul class="ws-list">${list.map(item).join('')}</ul>` : '');
-  el.innerHTML = `
+  el.innerHTML = T`
     <div class="ws-side-top">
-      <span class="ws-brand"><span id="ws-conn" class="ws-conn ${W.conn}" title="${W.conn}"></span>Workspace</span>
+      <span class="ws-brand"><span id="ws-conn" class="ws-conn ${W.conn}" title="${connTitle(W.conn)}"></span>Workspace</span>
       <button class="ws-btn primary sm" data-w="new" title="New conversation (Alt+N)">${ICON.plus}<span>New</span></button>
       <button class="ws-icon-btn ws-mobile-only" data-w="drawer-close" aria-label="Close menu">${ICON.close}</button>
     </div>
-    ${multi() ? `<div class="ws-host-pick"><label class="ws-sr" for="ws-host">Computer</label><select id="ws-host" class="ws-select" data-w-change="host">
+    ${multi() ? T`<div class="ws-host-pick"><label class="ws-sr" for="ws-host">Computer</label><select id="ws-host" class="ws-select" data-w-change="host">
       <option value="all" ${all ? 'selected' : ''}>All computers</option>
-      ${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${!all && keyOf(h) === W.hostId ? 'selected' : ''}>${esc(h.displayName)}${h.type === 'local' ? ' (this PC)' : h.status === 'online' ? '' : ` (${STATUS[h.status]?.label.toLowerCase() ?? 'offline'})`}</option>`).join('')}
+      ${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${!all && keyOf(h) === W.hostId ? 'selected' : ''}>${esc(h.displayName)}${h.type === 'local' ? tr(' (this PC)') : h.status === 'online' ? '' : ` (${STATUS[h.status]?.label.toLowerCase() ?? 'offline'})`}</option>`).join('')}
     </select></div>` : ''}
-    ${waiting.map(([k]) => `<button class="ws-attn" data-w="host-open" data-id="${esc(k)}"><span class="ws-dot wait"></span>${esc(hostName(k))} needs your approval</button>`).join('')}
+    ${waiting.map(([k]) => T`<button class="ws-attn" data-w="host-open" data-id="${esc(k)}"><span class="ws-dot wait"></span>${esc(hostName(k))} needs your approval</button>`).join('')}
     <div class="ws-search"><input id="ws-search" type="search" placeholder="Search (Ctrl+K)" value="${esc(W.query)}" aria-label="Search conversations" autocomplete="off"></div>
-    ${projects.length ? `<div class="ws-chips" role="group" aria-label="Project filter">
+    ${projects.length ? T`<div class="ws-chips" role="group" aria-label="Project filter">
       <button class="ws-chip ${!W.project ? 'on' : ''}" data-w="project" data-id="">All</button>
       ${projects.map((p) => `<button class="ws-chip ${W.project === p.id ? 'on' : ''}" data-w="project" data-id="${esc(p.id)}" title="${esc(p.path)}">${esc(p.name)}</button>`).join('')}
     </div>` : ''}
     <div class="ws-side-scroll">
-      ${section('Active', active)}
-      ${section('Pinned', pinned)}
-      ${section(W.archived ? 'Archived' : W.query ? 'Results' : 'Recent', rest)}
-      ${!list.length ? `<p class="ws-muted ws-pad">${W.down ? 'Its conversations show here when it is back.' : W.query ? 'Nothing matches.' : W.archived ? 'No archived conversations.' : 'No conversations yet.'}</p>` : ''}
-      ${all || W.down ? '' : `<button class="ws-link ws-pad" data-w="archived">${W.archived ? '← Back to conversations' : 'Archived conversations'}</button>`}
+      ${section(tr('Active'), active)}
+      ${section(tr('Pinned'), pinned)}
+      ${section(W.archived ? tr('Archived') : W.query ? tr('Results') : tr('Recent'), rest)}
+      ${!list.length ? `<p class="ws-muted ws-pad">${W.down ? tr('Its conversations show here when it is back.') : W.query ? tr('Nothing matches.') : W.archived ? tr('No archived conversations.') : tr('No conversations yet.')}</p>` : ''}
+      ${all || W.down ? '' : `<button class="ws-link ws-pad" data-w="archived">${W.archived ? tr('← Back to conversations') : tr('Archived conversations')}</button>`}
     </div>
     <nav class="ws-side-nav" aria-label="Workspace">
-      ${multi() ? navBtn('active', 'Running now', running ? `<span class="ws-tag">${running}</span>` : '') : ''}
-      ${navBtn('accounts', 'Agents & accounts', (W.boot.programs ?? []).filter((p) => p.update?.available).length ? '<span class="ws-tag">Update</span>' : '')}
-      ${navBtn('usage', 'Usage')}
-      ${W.admin ? navBtn('import', 'Import') : ''}
-      ${W.localAdmin || multi() ? navBtn('hosts', 'Computers') : ''}
-      ${navBtn('settings', 'Settings')}
+      ${multi() ? navBtn('active', tr('Running now'), running ? `<span class="ws-tag">${running}</span>` : '') : ''}
+      ${navBtn('accounts', tr('Agents & accounts'), (W.boot.programs ?? []).filter((p) => p.update?.available).length ? T`<span class="ws-tag">Update</span>` : '')}
+      ${navBtn('usage', tr('Usage'))}
+      ${W.admin ? navBtn('import', tr('Import')) : ''}
+      ${W.localAdmin || multi() ? navBtn('hosts', tr('Computers')) : ''}
+      ${navBtn('settings', tr('Settings'))}
       <button class="ws-nav" data-w="monitor">Monitor <span class="ws-muted">sessions on this PC</span></button>
     </nav>`;
 }
@@ -841,27 +852,27 @@ function renderMain() {
   const el = $('#ws-main');
   if (!el) return;
   if (W.view === 'hosts') {
-    el.innerHTML = topBar('Computers', false) + `<div class="ws-scroll"><div class="ws-page">${hostsHtml({ hosts: W.hosts.length ? W.hosts : [{ ...W.local, displayName: W.local?.name, type: 'local', status: 'online' }], admin: W.localAdmin, info: W.info, devices: W.devices, pairing: W.pairing, audit: W.audit })}</div></div>`;
+    el.innerHTML = topBar(tr('Computers'), false) + `<div class="ws-scroll"><div class="ws-page">${hostsHtml({ hosts: W.hosts.length ? W.hosts : [{ ...W.local, displayName: W.local?.name, type: 'local', status: 'online' }], admin: W.localAdmin, info: W.info, devices: W.devices, pairing: W.pairing, audit: W.audit })}</div></div>`;
     if (!W.info) void loadHosts();
   } else if (W.view === 'active') {
-    el.innerHTML = topBar('Running now', false) + `<div class="ws-scroll"><div class="ws-page">${activeHtml(activeRows())}</div></div>`;
+    el.innerHTML = topBar(tr('Running now'), false) + `<div class="ws-scroll"><div class="ws-page">${activeHtml(activeRows())}</div></div>`;
     if (!W.external) void loadExternal();
   } else if (W.down) {
     const h = hostOf();
     el.innerHTML = topBar(hostName(), false) + (W.down === '…'
-      ? `<div class="ws-empty"><p>Loading from ${esc(hostName())}…</p></div>`
-      : `<div class="ws-empty"><h2>${esc(hostName())} can’t be shown</h2><p>${esc(W.down)}</p><p>What runs there goes on. This page opens it by itself as soon as it can be reached.</p>
+      ? T`<div class="ws-empty"><p>Loading from ${esc(hostName())}…</p></div>`
+      : T`<div class="ws-empty"><h2>${esc(hostName())} can’t be shown</h2><p>${esc(W.down)}</p><p>What runs there goes on. This page opens it by itself as soon as it can be reached.</p>
         <div class="ws-row ws-center"><button class="ws-btn primary" data-w="host-retry" data-id="${esc(h?.id ?? '')}">Try now</button><button class="ws-btn" data-w="host-open" data-id="">Back to this PC</button></div></div>`);
-  } else if (W.view === 'accounts') el.innerHTML = topBar('Agents & accounts') + `<div class="ws-scroll"><div class="ws-page">${accountsHtml()}</div></div>`;
+  } else if (W.view === 'accounts') el.innerHTML = topBar(tr('Agents & accounts')) + `<div class="ws-scroll"><div class="ws-page">${accountsHtml()}</div></div>`;
   else if (W.view === 'usage') {
-    el.innerHTML = topBar('Usage') + `<div class="ws-scroll"><div class="ws-page">${usageHtml()}</div></div>`;
+    el.innerHTML = topBar(tr('Usage')) + `<div class="ws-scroll"><div class="ws-page">${usageHtml()}</div></div>`;
     if (!W.usage) void loadUsage();
-  } else if (W.view === 'import') el.innerHTML = topBar('Import conversations') + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
-  else if (W.view === 'settings') el.innerHTML = topBar('Settings') + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
+  } else if (W.view === 'import') el.innerHTML = topBar(tr('Import conversations')) + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
+  else if (W.view === 'settings') el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
   else if (W.conv) {
     const prev = $('#ws-msgs');
     const keep = prev && W.current === prev.dataset.conv ? prev.scrollTop : null;
-    el.innerHTML = `<header class="ws-chat-hdr" id="ws-chat-hdr">${chatHeaderHtml()}</header>
+    el.innerHTML = T`<header class="ws-chat-hdr" id="ws-chat-hdr">${chatHeaderHtml()}</header>
       <div class="ws-host-note" id="ws-host-note" role="status" ${hostNoteHtml() ? '' : 'hidden'}>${hostNoteHtml()}</div>
       <div class="ws-msgs" id="ws-msgs" tabindex="-1" data-conv="${esc(W.conv.conversation.id)}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map(messageHtml).join('') || emptyConvHtml()}</div>
         <button class="ws-jump" id="ws-jump" data-w="jump" hidden>${ICON.down} Latest</button></div>
@@ -875,7 +886,7 @@ function renderMain() {
       W.newForm.profileId = defaultProfile()?.id ?? '';
       void loadModels(W.newForm.profileId);
     }
-    el.innerHTML = topBar('New conversation') +`<div class="ws-scroll"><div class="ws-page ws-new">${newConvHtml()}</div></div>${composerHtml(true)}`;
+    el.innerHTML = topBar(tr('New conversation')) +`<div class="ws-scroll"><div class="ws-page ws-new">${newConvHtml()}</div></div>${composerHtml(true)}`;
   }
   const input = $('#ws-input');
   if (input) {
@@ -886,14 +897,14 @@ function renderMain() {
 
 /** `own`: the page is about the computer being viewed, so it says which. */
 function topBar(title, own = true) {
-  return `<header class="ws-chat-hdr"><button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button><h1 class="ws-h1">${esc(title)}</h1>${own ? hostTag() : ''}</header>`;
+  return T`<header class="ws-chat-hdr"><button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button><h1 class="ws-h1">${esc(title)}</h1>${own ? hostTag() : ''}</header>`;
 }
 
 // ------------------------------------------------------------------ chat view
 
 function profileLabel(p, model) {
-  if (!p) return '<span class="ws-muted">Choose a profile</span>';
-  const tag = p.metered ? `<span class="ws-tag warn">${esc(p.billingLabel)}</span>` : `<span class="ws-tag">${esc(p.billingLabel)}</span>`;
+  if (!p) return T`<span class="ws-muted">Choose a profile</span>`;
+  const tag = p.metered ? `<span class="ws-tag warn">${esc(fromPC(p.billingLabel))}</span>` : `<span class="ws-tag">${esc(fromPC(p.billingLabel))}</span>`;
   return `${logo(p.providerId)}<span class="ws-prof-name">${esc(p.displayName)}</span>${model ? `<span class="ws-muted">· ${esc(model)}</span>` : ''}${tag}`;
 }
 
@@ -901,13 +912,13 @@ function chatHeaderHtml() {
   const c = W.conv.conversation;
   const p = profileById(c.activeProfileId);
   const imported = c.source.startsWith('import:');
-  return `
+  return T`
     <button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button>
-    <input class="ws-title" id="ws-title" value="${esc(c.title)}" aria-label="Conversation title" maxlength="200">
-    ${imported ? `<span class="ws-tag" title="A local copy from your export file. It is not synced with ${c.source.includes('chatgpt') ? 'ChatGPT' : 'Claude'}.">Imported copy</span>` : ''}
+    <input class="ws-title" id="ws-title" value="${esc(convTitle(c.title))}" aria-label="Conversation title" maxlength="200">
+    ${imported ? T`<span class="ws-tag" title="A local copy from your export file. It is not synced with ${c.source.includes('chatgpt') ? 'ChatGPT' : 'Claude'}.">Imported copy</span>` : ''}
     ${hostTag()}
-    <button class="ws-mode ${c.mode === 'agent' ? 'agent' : 'chat'}" data-w="mode" title="${c.mode === 'agent' ? `Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : 'Chat mode: no commands, no file changes. Click to switch to agent mode.'}">
-      ${c.mode === 'agent' ? `Agent · ${esc(shortPath(c.workingDir))}` : 'Chat'}</button>
+    <button class="ws-mode ${c.mode === 'agent' ? 'agent' : 'chat'}" data-w="mode" title="${c.mode === 'agent' ? T`Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : tr('Chat mode: no commands, no file changes. Click to switch to agent mode.')}">
+      ${c.mode === 'agent' ? T`Agent · ${esc(shortPath(c.workingDir))}` : tr('Chat')}</button>
     <button class="ws-prof" data-w="switch" title="Switch to another profile or model">${profileLabel(p, c.model)}</button>
     <button class="ws-icon-btn" data-w="menu" aria-label="More actions" aria-haspopup="menu">${ICON.dots}</button>
     <button class="ws-icon-btn" data-w="panel" aria-label="Toggle side panel (Ctrl+/)" aria-pressed="${W.panelOpen}">${ICON.panel}</button>`;
@@ -928,32 +939,32 @@ function renderHeaderOnly() {
 }
 
 function emptyConvHtml() {
-  return `<div class="ws-empty"><p>Say something to start.</p></div>`;
+  return T`<div class="ws-empty"><p>Say something to start.</p></div>`;
 }
 
 function messageHtml(m) {
   const p = profileById(m.profileId);
   const lastAssistant = [...W.conv.messages].reverse().find((x) => x.role === 'assistant');
   let meta;
-  if (m.role === 'user') meta = `<span>You</span>`;
+  if (m.role === 'user') meta = T`<span>You</span>`;
   else if (m.role === 'assistant') {
     const u = m.usage;
-    const usage = u ? `<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? ', cost reported by the provider' : ', cost estimated from your prices') : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered ? ' (API-equivalent, not billed on a plan)' : ''}` : ''}</span>` : '';
-    meta = `${logo(m.providerId ?? p?.providerId)}<span>${esc(p?.displayName ?? PROVIDER_NAME[m.providerId] ?? 'Assistant')}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(p.billingLabel)}</span>` : ''}${usage}`;
+    const usage = u ? T`<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? tr(', cost reported by the provider') : tr(', cost estimated from your prices')) : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered ? tr(' (API-equivalent, not billed on a plan)') : ''}` : ''}</span>` : '';
+    meta = `${logo(m.providerId ?? p?.providerId)}<span>${esc(p?.displayName ?? PROVIDER_NAME[m.providerId] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
   } else meta = '';
-  const status = m.status === 'streaming' ? '<span class="ws-typing" aria-label="Writing">●●●</span>' : m.status === 'interrupted' ? '<span class="ws-tag">Interrupted</span>' : m.status === 'error' ? '<span class="ws-tag bad">Failed</span>' : '';
+  const status = m.status === 'streaming' ? T`<span class="ws-typing" aria-label="Writing">●●●</span>` : m.status === 'interrupted' ? T`<span class="ws-tag">Interrupted</span>` : m.status === 'error' ? T`<span class="ws-tag bad">Failed</span>` : '';
   const body = m.content.map((b, i) => blockHtml(m, b, i)).join('');
   const canRetry = m.role === 'assistant' && m.id === lastAssistant?.id && (m.status === 'error' || m.status === 'interrupted') && !runOf(m.conversationId);
   const actions =
     m.role === 'event'
       ? ''
-      : `<div class="ws-msg-actions">
+      : T`<div class="ws-msg-actions">
           <button class="ws-mini" data-w="copy-msg" data-id="${esc(m.id)}">Copy</button>
-          ${m.role === 'user' ? `<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
-          ${canRetry ? `<button class="ws-mini" data-w="retry">Retry</button>` : ''}
+          ${m.role === 'user' ? T`<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
+          ${canRetry ? T`<button class="ws-mini" data-w="retry">Retry</button>` : ''}
         </div>`;
-  return `<article class="ws-msg r-${esc(m.role)}" data-mid="${esc(m.id)}" aria-label="${m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Reply' : 'Event'}">
-    ${meta ? `<div class="ws-msg-meta">${meta}<span class="ws-time" title="${new Date(m.createdAt).toLocaleString()}">${clock(m.createdAt)}</span>${status}</div>` : ''}
+  return `<article class="ws-msg r-${esc(m.role)}" data-mid="${esc(m.id)}" aria-label="${m.role === 'user' ? tr('You') : m.role === 'assistant' ? tr('Reply') : tr('Event')}">
+    ${meta ? `<div class="ws-msg-meta">${meta}<span class="ws-time" title="${new Date(m.createdAt).toLocaleString(LOCALE)}">${clock(m.createdAt)}</span>${status}</div>` : ''}
     <div class="ws-msg-body">${body || (m.status === 'streaming' ? '' : '')}</div>
     ${actions}
   </article>`;
@@ -967,15 +978,15 @@ function blockHtml(m, b, i) {
     case 'code':
       return `<div class="md" ${attrs}>${renderMarkdown('```' + (b.language ?? '') + '\n' + b.code + '\n```', { idPrefix: `m${Number(m.seq)}b${i}c` })}</div>`;
     case 'image':
-      return `<figure class="ws-img" ${attrs}><img data-att="${esc(b.attachmentId)}" alt="${esc(b.name ?? 'Attached image')}"></figure>`;
+      return `<figure class="ws-img" ${attrs}><img data-att="${esc(b.attachmentId)}" alt="${esc(b.name ?? tr('Attached image'))}"></figure>`;
     case 'attachment':
-      return `<div class="ws-notice" ${attrs}>Attachment: ${esc(b.name)}</div>`;
+      return T`<div class="ws-notice" ${attrs}>Attachment: ${esc(b.name)}</div>`;
     case 'tool_call': {
-      const st = { running: 'Running', completed: 'Done', failed: 'Failed', declined: 'Declined' }[b.status] ?? esc(b.status);
+      const st = { running: tr('Running'), completed: tr('Done'), failed: tr('Failed'), declined: tr('Declined') }[b.status] ?? esc(b.status);
       const open = b.status === 'running' ? 'open' : '';
       return `<details class="ws-tool s-${esc(b.status)}" ${attrs} ${open}>
-        <summary><span class="ws-tool-kind">${esc(b.tool)}</span><span class="ws-tool-title">${esc(b.title)}</span><span class="ws-tool-st">${st}${b.exitCode != null ? ` · exit ${Number(b.exitCode)}` : ''}</span></summary>
-        ${b.input ? `<pre class="ws-tool-in">${esc(b.input)}</pre>` : ''}
+        <summary><span class="ws-tool-kind">${esc(action(b.tool))}</span><span class="ws-tool-title">${esc(action(b.title))}</span><span class="ws-tool-st">${st}${b.exitCode != null ? T` · exit ${Number(b.exitCode)}` : ''}</span></summary>
+        ${b.input ? `<pre class="ws-tool-in">${esc(b.tool === 'command' && b.input.startsWith('in ') ? tr('in {0}', b.input.slice(3)) : b.input)}</pre>` : ''}
         <pre class="ws-tool-out" ${b.output ? '' : 'hidden'}>${esc((b.output ?? '').slice(-20000))}</pre>
         ${b.files?.length ? `<div class="ws-tool-files">${b.files.map((f) => `<code>${esc(f)}</code>`).join(' ')}</div>` : ''}
       </details>`;
@@ -983,22 +994,22 @@ function blockHtml(m, b, i) {
     case 'tool_result':
       return `<pre class="ws-tool-out" ${attrs}>${esc(b.output)}</pre>`;
     case 'permission': {
-      const label = { allow: 'Allow once', 'allow-session': 'Allow for this session', deny: 'Deny' };
-      const state = { pending: 'Waiting for you', allowed: b.decision === 'allow-session' ? 'Allowed for this session' : 'Allowed', denied: 'Denied', expired: 'No longer needed' }[b.state];
-      return `<div class="ws-perm st-${esc(b.state)}" ${attrs} role="group" aria-label="Permission request">
-        <div class="ws-perm-head"><strong>${b.kind === 'command' ? 'Run a command?' : b.kind === 'file_change' ? 'Change files?' : b.kind === 'permissions' ? 'More access?' : 'Use a tool?'}</strong><span class="ws-tag ${b.state === 'pending' ? 'warn' : ''}">${state}${b.by && b.state !== 'pending' && b.state !== 'expired' ? ` by ${esc(b.by)}` : ''}</span></div>
-        <div class="ws-perm-title">${esc(b.title)}</div>
-        ${b.cwd ? `<div class="ws-muted ws-small">in ${esc(b.cwd)}</div>` : ''}
-        ${b.detail ? `<details><summary>Details</summary><pre>${esc(b.detail)}</pre></details>` : ''}
+      const label = { allow: tr('Allow once'), 'allow-session': tr('Allow for this session'), deny: tr('Deny') };
+      const state = { pending: tr('Waiting for you'), allowed: b.decision === 'allow-session' ? tr('Allowed for this session') : tr('Allowed'), denied: tr('Denied'), expired: tr('No longer needed') }[b.state];
+      return T`<div class="ws-perm st-${esc(b.state)}" ${attrs} role="group" aria-label="Permission request">
+        <div class="ws-perm-head"><strong>${b.kind === 'command' ? tr('Run a command?') : b.kind === 'file_change' ? tr('Change files?') : b.kind === 'permissions' ? tr('More access?') : tr('Use a tool?')}</strong><span class="ws-tag ${b.state === 'pending' ? 'warn' : ''}">${state}${b.by && b.state !== 'pending' && b.state !== 'expired' ? T` by ${esc(b.by === 'PC' ? tr('PC') : b.by)}` : ''}</span></div>
+        <div class="ws-perm-title">${esc(action(b.title))}</div>
+        ${b.cwd ? T`<div class="ws-muted ws-small">in ${esc(b.cwd)}</div>` : ''}
+        ${b.detail ? T`<details><summary>Details</summary><pre>${esc(reason(b.detail))}</pre></details>` : ''}
         ${b.state === 'pending' ? `<div class="ws-perm-actions">${b.options.map((o) => `<button class="ws-btn ${o === 'deny' ? '' : o === 'allow' ? 'primary' : ''}" data-w="perm" data-pid="${esc(b.id)}" data-d="${esc(o)}">${label[o] ?? esc(o)}</button>`).join('')}</div>` : ''}
       </div>`;
     }
     case 'error':
-      return `<div class="ws-error" ${attrs} role="alert"><strong>${b.code === 'limit_reached' ? 'Usage limit' : b.code === 'auth' ? 'Sign-in problem' : 'Error'}</strong> ${esc(b.message)}</div>`;
+      return `<div class="ws-error" ${attrs} role="alert"><strong>${b.code === 'limit_reached' ? tr('Usage limit') : b.code === 'auth' ? tr('Sign-in problem') : tr('Error')}</strong> ${esc(fromPC(b.message))}</div>`;
     case 'notice':
-      return `<div class="ws-notice" ${attrs}>${esc(b.text)}</div>`;
+      return `<div class="ws-notice" ${attrs}>${esc(fromPC(b.text))}</div>`;
     case 'handoff':
-      return `<div class="ws-handoff" ${attrs}><strong>Switched to ${esc(b.toLabel)}</strong>${b.fromLabel ? ` from ${esc(b.fromLabel)}` : ''} · ${b.strategy === 'checkpoint' ? 'checkpoint summary' : b.strategy === 'replay' ? 'recent conversation' : 'same session'}<div class="ws-muted ws-small">${esc(b.note)}</div></div>`;
+      return T`<div class="ws-handoff" ${attrs}><strong>Switched to ${esc(profileName(b.toLabel))}</strong>${b.fromLabel ? T` from ${esc(profileName(b.fromLabel))}` : ''} · ${b.strategy === 'checkpoint' ? tr('checkpoint summary') : b.strategy === 'replay' ? tr('recent conversation') : tr('same session')}<div class="ws-muted ws-small">${esc(fromPC(b.note))}</div></div>`;
     default:
       return '';
   }
@@ -1008,7 +1019,7 @@ function hydrate(root = document) {
   for (const img of $$('img[data-att]', root)) {
     if (img.src) continue;
     img.addEventListener('load', () => W.stick && scrollToEnd(), { once: true });
-    blobUrl(at(`/api/ws/attachments/${img.dataset.att}`)).then((u) => (img.src = u)).catch(() => (img.alt = 'Image unavailable'));
+    blobUrl(at(`/api/ws/attachments/${img.dataset.att}`)).then((u) => (img.src = u)).catch(() => (img.alt = tr('Image unavailable')));
   }
 }
 
@@ -1091,9 +1102,9 @@ function draftKey() {
 function composerHtml(isNew = false) {
   const c = W.conv?.conversation;
   const p = profileById(c?.activeProfileId ?? W.newForm.profileId);
-  const name = p?.displayName ?? 'the assistant';
+  const name = p?.displayName ?? tr('the assistant');
   const disabled = c?.source?.startsWith('import:') && !c.activeProfileId ? '' : '';
-  return `<form class="ws-composer" id="ws-composer" data-w-form="send" ${disabled}>
+  return T`<form class="ws-composer" id="ws-composer" data-w-form="send" ${disabled}>
     <div class="ws-attach-list" id="ws-attach-list">${attachHtml()}</div>
     <label class="ws-sr" for="ws-input">Message</label>
     <textarea id="ws-input" rows="1" placeholder="Message ${esc(name)}…" aria-describedby="ws-hint"></textarea>
@@ -1112,26 +1123,26 @@ function composerBarHtml(isNew = false) {
   const canImg = p?.capabilities?.images;
   const status = W.statuses.get(pid);
   const warn = !p
-    ? 'Add or choose a profile first.'
+    ? tr('Add or choose a profile first.')
     : p.metered && !p.settings.apiEnabled
-      ? 'API usage is off for this profile.'
+      ? tr('API usage is off for this profile.')
       : p.providerId === 'claude-code' && !p.settings.allowHeadless
-        ? 'Claude Code headless is off for this profile.'
+        ? tr('Claude Code headless is off for this profile.')
         : status?.problem
-          ? status.problem
+          ? fromPC(status.problem)
           : '';
-  return `
-    ${canImg ? `<button type="button" class="ws-icon-btn" data-w="attach" aria-label="Attach an image">${ICON.clip}</button><input type="file" id="ws-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>` : ''}
+  return T`
+    ${canImg ? T`<button type="button" class="ws-icon-btn" data-w="attach" aria-label="Attach an image">${ICON.clip}</button><input type="file" id="ws-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>` : ''}
     <label class="ws-sr" for="ws-model">Model</label>
     <select id="ws-model" class="ws-select sm" data-w-change="${isNew ? 'new-model' : 'model'}" ${!p ? 'disabled' : ''}>
-      <option value="">${p ? 'Default model' : '—'}</option>
-      ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === model ? 'selected' : ''}>${esc(m.label || m.id)}${m.isDefault ? ' (default)' : ''}</option>`).join('')}
+      <option value="">${p ? tr('Default model') : '—'}</option>
+      ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === model ? 'selected' : ''}>${esc(fromPC(m.label) || m.id)}${m.isDefault ? tr(' (default)') : ''}</option>`).join('')}
       ${model && !models.some((m) => m.id === model) ? `<option value="${esc(model)}" selected>${esc(model)}</option>` : ''}
     </select>
-    ${warn ? `<span class="ws-warn-text" title="${esc(warn)}">${esc(warn)}</span>` : '<span class="ws-grow"></span>'}
+    ${warn ? `<span class="ws-warn-text" title="${esc(warn)}">${esc(warn)}</span>` : T`<span class="ws-grow"></span>`}
     ${running
-      ? `${p?.capabilities?.steer ? '<button type="button" class="ws-btn" data-w="steer" title="Send this to the running turn">Add to turn</button>' : ''}<button type="button" class="ws-btn danger" data-w="stop" title="Stop (Esc)">Stop</button>`
-      : `<button type="submit" class="ws-btn primary" ${!p ? 'disabled' : ''}>Send</button>`}`;
+      ? T`${p?.capabilities?.steer ? T`<button type="button" class="ws-btn" data-w="steer" title="Send this to the running turn">Add to turn</button>` : ''}<button type="button" class="ws-btn danger" data-w="stop" title="Stop (Esc)">Stop</button>`
+      : T`<button type="submit" class="ws-btn primary" ${!p ? 'disabled' : ''}>Send</button>`}`;
 }
 
 function renderComposerBar() {
@@ -1139,12 +1150,12 @@ function renderComposerBar() {
   if (el) el.innerHTML = composerBarHtml(!W.conv);
   const input = $('#ws-input');
   const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
-  if (input) input.placeholder = `Message ${p?.displayName ?? 'the assistant'}…`;
+  if (input) input.placeholder = T`Message ${p?.displayName ?? tr('the assistant')}…`;
 }
 
 function attachHtml() {
   return W.attachments
-    .map((a, i) => `<span class="ws-attach">${a.uploading ? 'Uploading… ' : ''}${esc(a.name)}<button type="button" data-w="unattach" data-i="${i}" aria-label="Remove ${esc(a.name)}">×</button></span>`)
+    .map((a, i) => T`<span class="ws-attach">${a.uploading ? tr('Uploading… ') : ''}${esc(a.name)}<button type="button" data-w="unattach" data-i="${i}" aria-label="Remove ${esc(a.name)}">×</button></span>`)
     .join('');
 }
 
@@ -1157,11 +1168,11 @@ async function send() {
   const input = $('#ws-input');
   const text = input.value.trim();
   if (!text) return;
-  if (W.attachments.some((a) => a.uploading)) return toast('Wait for the image to finish uploading.', 'warn');
+  if (W.attachments.some((a) => a.uploading)) return toast(tr('Wait for the image to finish uploading.'), 'warn');
   if (W.sending) return;
   if (W.unsure.some((u) => u.conv === W.current && u.text === text)) {
     await recheck();
-    if (W.unsure.some((u) => u.conv === W.current && u.text === text)) return toast('It is still being checked whether this message arrived.', 'warn');
+    if (W.unsure.some((u) => u.conv === W.current && u.text === text)) return toast(tr('It is still being checked whether this message arrived.'), 'warn');
     if (!$('#ws-input')?.value.trim()) return;
   }
   W.sending = true;
@@ -1175,7 +1186,7 @@ async function send() {
     let id = W.conv?.conversation.id;
     if (!id) {
       const f = W.newForm;
-      if (f.mode === 'agent' && !f.folder) throw new Error('Choose the folder the agent works in.');
+      if (f.mode === 'agent' && !f.folder) throw new Error(tr('Choose the folder the agent works in.'));
       const conv = await api(at('/api/ws/conversations', key), { method: 'POST', body: { profileId: f.profileId || undefined, mode: f.mode, workingDir: f.mode === 'agent' ? f.folder : undefined, model: f.model || undefined } });
       store.set('ws.draft.new', null);
       id = conv.id;
@@ -1215,11 +1226,11 @@ async function send() {
 async function attachFiles(files) {
   for (const file of files) {
     if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-      toast(`${file.name}: attach PNG, JPEG, GIF or WebP images.`, 'error');
+      toast(T`${file.name}: attach PNG, JPEG, GIF or WebP images.`, 'error');
       continue;
     }
     if (file.size > 10 * 1024 * 1024) {
-      toast(`${file.name} is larger than 10 MB.`, 'error');
+      toast(T`${file.name} is larger than 10 MB.`, 'error');
       continue;
     }
     const entry = { name: file.name, uploading: true };
@@ -1247,14 +1258,14 @@ function newConvHtml() {
   const canAgent = p?.capabilities?.agent;
   const folders = folderOptions();
   if (!profiles.length) {
-    return `<div class="ws-empty"><h2>No profiles yet</h2><p>Add Codex, Claude Code or an API key in <button class="ws-link" data-w="view" data-view="accounts">Agents & accounts</button>.</p></div>`;
+    return T`<div class="ws-empty"><h2>No profiles yet</h2><p>Add Codex, Claude Code or an API key in <button class="ws-link" data-w="view" data-view="accounts">Agents & accounts</button>.</p></div>`;
   }
   const claudeOff = p?.providerId === 'claude-code' && !p.settings.allowHeadless;
-  return `
+  return T`
     <h2 class="ws-h2">Start a conversation</h2>
-    ${multi() ? `<div class="ws-field"><label class="ws-label" for="ws-new-host">Runs on</label>
-      <select id="ws-new-host" class="ws-select" data-w-change="new-host">${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${keyOf(h) === W.hostId ? 'selected' : ''} ${h.status === 'online' ? '' : 'disabled'}>${esc(h.displayName)}${h.type === 'local' ? ' (this PC)' : h.status === 'online' ? '' : ' (offline)'}</option>`).join('')}</select>
-      ${W.hostId ? `<p class="ws-muted ws-small">The agent runs on ${esc(hostName())}, with its login and its files. The conversation is kept there.</p>` : ''}</div>` : ''}
+    ${multi() ? T`<div class="ws-field"><label class="ws-label" for="ws-new-host">Runs on</label>
+      <select id="ws-new-host" class="ws-select" data-w-change="new-host">${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${keyOf(h) === W.hostId ? 'selected' : ''} ${h.status === 'online' ? '' : 'disabled'}>${esc(h.displayName)}${h.type === 'local' ? tr(' (this PC)') : h.status === 'online' ? '' : tr(' (offline)')}</option>`).join('')}</select>
+      ${W.hostId ? T`<p class="ws-muted ws-small">The agent runs on ${esc(hostName())}, with its login and its files. The conversation is kept there.</p>` : ''}</div>` : ''}
     <div class="ws-field">
       <span class="ws-label">Who answers</span>
       <div class="ws-radio-list" role="radiogroup" aria-label="Profile">
@@ -1264,31 +1275,31 @@ function newConvHtml() {
             const off = x.metered && !x.settings.apiEnabled;
             return `<label class="ws-radio ${f.profileId === x.id ? 'on' : ''}">
               <input type="radio" name="ws-new-profile" value="${esc(x.id)}" aria-label="${esc(x.displayName)}" ${f.profileId === x.id ? 'checked' : ''} data-w-change="new-profile">
-              ${logo(x.providerId)}<span><strong>${esc(x.displayName)}</strong><span class="ws-muted ws-small"> ${esc(PROVIDER_NAME[x.providerId])} · ${esc(x.billingLabel)}${off ? ' · API usage off' : ''}${st?.plan ? ` · ${esc(st.plan)}` : ''}${st?.problem ? ` · ${esc(st.problem)}` : st?.signedIn === false ? ' · not signed in' : ''}</span></span>
+              ${logo(x.providerId)}<span><strong>${esc(x.displayName)}</strong><span class="ws-muted ws-small"> ${esc(PROVIDER_NAME[x.providerId])} · ${esc(fromPC(x.billingLabel))}${off ? tr(' · API usage off') : ''}${st?.plan ? ` · ${esc(fromPC(st.plan))}` : ''}${st?.problem ? ` · ${esc(fromPC(st.problem))}` : st?.signedIn === false ? tr(' · not signed in') : ''}</span></span>
             </label>`;
           })
           .join('')}
       </div>
     </div>
-    ${claudeOff ? `<div class="ws-callout">Claude Code headless use is off for this profile. Turn it on in <button class="ws-link" data-w="view" data-view="accounts">Agents & accounts</button>, or open Claude Code in a terminal in a folder (with Remote Control, so it also shows up in Monitor).
-      ${folders.length ? `<div class="ws-row"><select class="ws-select" id="ws-term-folder">${folders.map((d) => `<option value="${esc(d.path)}">${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select><button class="ws-btn" data-w="claude-terminal">Open in Claude Code (terminal)</button></div>` : ''}</div>` : ''}
+    ${claudeOff ? T`<div class="ws-callout">Claude Code headless use is off for this profile. Turn it on in <button class="ws-link" data-w="view" data-view="accounts">Agents & accounts</button>, or open Claude Code in a terminal in a folder (with Remote Control, so it also shows up in Monitor).
+      ${folders.length ? T`<div class="ws-row"><select class="ws-select" id="ws-term-folder">${folders.map((d) => `<option value="${esc(d.path)}">${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select><button class="ws-btn" data-w="claude-terminal">Open in Claude Code (terminal)</button></div>` : ''}</div>` : ''}
     <div class="ws-field">
       <span class="ws-label">Mode</span>
       <div class="ws-seg" role="radiogroup" aria-label="Mode">
         <label class="${f.mode === 'chat' ? 'on' : ''}"><input type="radio" name="ws-new-mode" value="chat" ${f.mode === 'chat' ? 'checked' : ''} data-w-change="new-mode"> Chat</label>
         <label class="${f.mode === 'agent' ? 'on' : ''} ${canAgent ? '' : 'disabled'}"><input type="radio" name="ws-new-mode" value="agent" ${f.mode === 'agent' ? 'checked' : ''} ${canAgent ? '' : 'disabled'} data-w-change="new-mode"> Agent</label>
       </div>
-      <p class="ws-muted ws-small">${f.mode === 'agent' ? 'The agent can read and change files and run commands in the folder below. It asks before running commands or changing files.' : 'Chat mode: no project needed, no commands and no file changes.'}${canAgent ? '' : ' This profile can only chat.'}</p>
+      <p class="ws-muted ws-small">${f.mode === 'agent' ? tr('The agent can read and change files and run commands in the folder below. It asks before running commands or changing files.') : tr('Chat mode: no project needed, no commands and no file changes.')}${canAgent ? '' : tr(' This profile can only chat.')}</p>
     </div>
-    ${f.mode === 'agent' ? `<div class="ws-field">
-      <label class="ws-label" for="ws-new-folder">Folder${W.hostId ? ` on ${esc(hostName())}` : ''}</label>
+    ${f.mode === 'agent' ? T`<div class="ws-field">
+      <label class="ws-label" for="ws-new-folder">Folder${W.hostId ? T` on ${esc(hostName())}` : ''}</label>
       <select id="ws-new-folder" class="ws-select" data-w-change="new-folder">
         <option value="">Choose a folder…</option>
         ${folders.map((d) => `<option value="${esc(d.path)}" ${f.folder === d.path ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}
       </select>
-      ${W.admin ? `<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(folders.some((d) => d.path === f.folder) ? '' : f.folder)}"><button class="ws-btn" data-w="add-folder">Use</button></div>` : `<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? 'that computer' : 'the PC'} itself.</p>`}
+      ${W.admin ? T`<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(folders.some((d) => d.path === f.folder) ? '' : f.folder)}"><button class="ws-btn" data-w="add-folder">Use</button></div>` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? tr('that computer') : tr('the PC')} itself.</p>`}
     </div>` : ''}
-    ${p && p.metered ? `<div class="ws-callout warn">${esc(p.displayName)} is billed per token by the API account${p.settings.apiEnabled ? '' : ', and API usage is off for it. Switch it on in Agents & accounts to use it'}.</div>` : ''}`;
+    ${p && p.metered ? T`<div class="ws-callout warn">${esc(p.displayName)} is billed per token by the API account${p.settings.apiEnabled ? '' : tr(', and API usage is off for it. Switch it on in Agents & accounts to use it')}.</div>` : ''}`;
 }
 
 function folderOptions() {
@@ -1315,7 +1326,7 @@ function renderPanel() {
     return;
   }
   const tab = (id, label) => `<button role="tab" class="ws-tab ${W.panel === id ? 'on' : ''}" data-w="panel-tab" data-tab="${id}" aria-selected="${W.panel === id}">${label}</button>`;
-  el.innerHTML = `<div class="ws-panel-top"><div class="ws-tabs" role="tablist">${tab('session', 'Session')}${tab('changes', 'Changes')}${tab('task', 'Task')}${tab('usage', 'Usage')}</div>
+  el.innerHTML = T`<div class="ws-panel-top"><div class="ws-tabs" role="tablist">${tab('session', tr('Session'))}${tab('changes', tr('Changes'))}${tab('task', tr('Task'))}${tab('usage', tr('Usage'))}</div>
     <button class="ws-icon-btn" data-w="panel" aria-label="Close panel">${ICON.close}</button></div>
     <div class="ws-panel-body" role="tabpanel">${panelBody()}</div>`;
 }
@@ -1327,58 +1338,58 @@ function panelBody() {
   if (W.panel === 'session') {
     const cur = W.conv.sessions.filter((s) => s.status !== 'closed').pop();
     const caps = p?.capabilities ?? {};
-    const capList = ['chat', 'agent', 'streaming', 'interrupt', 'steer', 'resume', 'images', 'permissions', 'diff'].map((k) => `<span class="ws-cap ${caps[k] ? 'yes' : 'no'}">${k}</span>`).join('');
-    return `<dl class="ws-dl">
-      ${multi() ? `<dt>Runs on</dt><dd>${esc(hostName())}</dd>` : ''}
+    const capList = Object.entries(CAPS).map(([k, label]) => `<span class="ws-cap ${caps[k] ? 'yes' : 'no'}">${label}</span>`).join('');
+    return T`<dl class="ws-dl">
+      ${multi() ? T`<dt>Runs on</dt><dd>${esc(hostName())}</dd>` : ''}
       <dt>Profile</dt><dd>${p ? `${logo(p.providerId)} ${esc(p.displayName)}` : '—'}</dd>
       <dt>Provider</dt><dd>${esc(PROVIDER_NAME[p?.providerId] ?? '—')}</dd>
-      <dt>Billing</dt><dd>${esc(p?.billingLabel ?? '—')}${st?.billing && st.billing !== 'unknown' && p && st.billing !== p.billingType ? ` <span class="ws-tag bad">login bills ${esc(st.billing)}</span>` : ''}</dd>
-      <dt>Login</dt><dd>${st ? (st.signedIn ? `Signed in${st.plan ? ` · ${esc(st.plan)}` : ''}` : st.signedIn === false ? 'Not signed in' : 'Unknown') : '…'}${st?.problem ? `<div class="ws-small ws-bad">${esc(st.problem)}</div>` : ''}</dd>
-      <dt>Model</dt><dd>${esc(c.model || 'Default')}</dd>
-      <dt>Mode</dt><dd>${c.mode === 'agent' ? `Agent in <code>${esc(c.workingDir)}</code>` : 'Chat'}</dd>
-      <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : '<span class="ws-muted">Not started yet</span>'}</dd>
-      <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(s.status)}${s.seedChars ? ` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : '<span class="ws-muted">None</span>'}</dd>
+      <dt>Billing</dt><dd>${esc(fromPC(p?.billingLabel) ?? '—')}${st?.billing && st.billing !== 'unknown' && p && st.billing !== p.billingType ? T` <span class="ws-tag bad">login bills ${esc(BILLING[st.billing] ?? st.billing)}</span>` : ''}</dd>
+      <dt>Login</dt><dd>${st ? (st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown')) : '…'}${st?.problem ? `<div class="ws-small ws-bad">${esc(fromPC(st.problem))}</div>` : ''}</dd>
+      <dt>Model</dt><dd>${esc(c.model || tr('Default'))}</dd>
+      <dt>Mode</dt><dd>${c.mode === 'agent' ? T`Agent in <code>${esc(c.workingDir)}</code>` : tr('Chat')}</dd>
+      <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : T`<span class="ws-muted">Not started yet</span>`}</dd>
+      <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(SESSION_STATUS[s.status] ?? s.status)}${s.seedChars ? T` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : T`<span class="ws-muted">None</span>`}</dd>
       <dt>Can</dt><dd class="ws-caps">${capList}</dd>
     </dl>
-    ${p?.providerId === 'claude-code' && c.workingDir ? `<button class="ws-btn sm" data-w="claude-terminal" data-folder="${esc(c.workingDir)}">Open this folder in Claude Code (terminal)</button>` : ''}`;
+    ${p?.providerId === 'claude-code' && c.workingDir ? T`<button class="ws-btn sm" data-w="claude-terminal" data-folder="${esc(c.workingDir)}">Open this folder in Claude Code (terminal)</button>` : ''}`;
   }
   if (W.panel === 'changes') {
-    if (c.mode !== 'agent') return '<p class="ws-muted">Changes to files show here in agent mode.</p>';
+    if (c.mode !== 'agent') return T`<p class="ws-muted">Changes to files show here in agent mode.</p>`;
     const d = W.diff;
     if (!d) {
       void loadDiff();
-      return '<p class="ws-muted">Loading…</p>';
+      return T`<p class="ws-muted">Loading…</p>`;
     }
-    if (!d.repo) return `<p class="ws-muted">${esc(c.workingDir)} is not a git repository, so changes can’t be listed.</p>${W.liveDiff ? diffHtml(W.liveDiff) : ''}`;
-    return `<div class="ws-row"><span class="ws-muted ws-small">${esc(d.branch ?? '')} ${d.head ? `@ ${esc(d.head)}` : ''}</span><span class="ws-grow"></span><button class="ws-btn sm" data-w="diff-refresh">Refresh</button></div>
-      ${d.changes.length ? `<ul class="ws-files">${d.changes.map((f) => `<li><span class="ws-fst">${esc(f.status)}</span> <code>${esc(f.path)}</code></li>`).join('')}</ul>` : '<p class="ws-muted">No uncommitted changes.</p>'}
-      ${d.diff ? diffHtml(d.diff) : ''}${d.truncated ? '<p class="ws-muted ws-small">The diff is too long to show in full.</p>' : ''}`;
+    if (!d.repo) return T`<p class="ws-muted">${esc(c.workingDir)} is not a git repository, so changes can’t be listed.</p>${W.liveDiff ? diffHtml(W.liveDiff) : ''}`;
+    return T`<div class="ws-row"><span class="ws-muted ws-small">${esc(d.branch ?? '')} ${d.head ? `@ ${esc(d.head)}` : ''}</span><span class="ws-grow"></span><button class="ws-btn sm" data-w="diff-refresh">Refresh</button></div>
+      ${d.changes.length ? `<ul class="ws-files">${d.changes.map((f) => `<li><span class="ws-fst">${esc(f.status)}</span> <code>${esc(f.path)}</code></li>`).join('')}</ul>` : T`<p class="ws-muted">No uncommitted changes.</p>`}
+      ${d.diff ? diffHtml(d.diff) : ''}${d.truncated ? T`<p class="ws-muted ws-small">The diff is too long to show in full.</p>` : ''}`;
   }
   if (W.panel === 'task') {
     const t = W.conv.task;
     const cp = W.conv.checkpoint?.data;
     const pins = pinsHtml();
-    if (!t && !cp) return pins + '<p class="ws-muted">In agent mode, the task and a checkpoint (what was done, what failed, what’s next) are kept here and updated after each reply.</p>';
+    if (!t && !cp) return pins + T`<p class="ws-muted">In agent mode, the task and a checkpoint (what was done, what failed, what’s next) are kept here and updated after each reply.</p>`;
     const list = (title, items) => (items?.length ? `<h4>${title}</h4><ul>${items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>` : '');
-    return pins + `<div class="ws-task">${t ? `<h4>Objective</h4><p>${esc(t.objective)}</p>` : ''}
-      ${cp ? `${list('Requirements', cp.requirements)}${list('Constraints', cp.constraints)}${list('Decisions', cp.decisions)}${list('Completed', cp.completedWork)}${list('Failed attempts', cp.failedAttempts)}${list('Relevant files', cp.relevantFiles)}${cp.gitState ? `<h4>Git</h4><p class="ws-small">${esc(cp.gitState)}</p>` : ''}${list('Tests', cp.testResults)}<h4>Next</h4><p>${esc(cp.nextAction)}</p>
+    return pins + `<div class="ws-task">${t ? T`<h4>Objective</h4><p>${esc(t.objective)}</p>` : ''}
+      ${cp ? T`${list(tr('Requirements'), cp.requirements)}${list(tr('Constraints'), cp.constraints)}${list(tr('Decisions'), cp.decisions?.map(note))}${list(tr('Completed'), cp.completedWork?.map(action))}${list(tr('Failed attempts'), cp.failedAttempts?.map(note))}${list(tr('Relevant files'), cp.relevantFiles)}${cp.gitState ? T`<h4>Git</h4><p class="ws-small">${esc(note(cp.gitState))}</p>` : ''}${list(tr('Tests'), cp.testResults?.map(note))}<h4>Next</h4><p>${esc(note(cp.nextAction))}</p>
       <p class="ws-muted ws-small">Checkpoint from ${clock(W.conv.checkpoint.createdAt)}. Built from the conversation and git, not by a model.</p>` : ''}</div>`;
   }
   if (W.panel === 'usage') {
     if (!W.usage) {
       void loadUsage();
-      return '<p class="ws-muted">Loading…</p>';
+      return T`<p class="ws-muted">Loading…</p>`;
     }
     const u = W.usage.profiles.find((x) => x.profileId === c.activeProfileId);
-    return u ? usageCard(u) : '<p class="ws-muted">No usage yet.</p>';
+    return u ? usageCard(u) : T`<p class="ws-muted">No usage yet.</p>`;
   }
   return '';
 }
 
 function pinsHtml() {
   const pins = W.conv.pins ?? [];
-  return `<div class="ws-task"><h4>Always keep in mind</h4>
-    ${pins.length ? `<ul class="ws-pins">${pins.map((x) => `<li><span>${esc(x.text)}</span><button class="ws-mini" data-w="pin-remove" data-id="${esc(x.id)}" aria-label="Remove: ${esc(x.text.slice(0, 60))}">Remove</button></li>`).join('')}</ul>` : '<p class="ws-muted ws-small">Requirements you add here go along, word for word, whenever this conversation is handed to another model or computer.</p>'}
+  return T`<div class="ws-task"><h4>Always keep in mind</h4>
+    ${pins.length ? `<ul class="ws-pins">${pins.map((x) => T`<li><span>${esc(x.text)}</span><button class="ws-mini" data-w="pin-remove" data-id="${esc(x.id)}" aria-label="Remove: ${esc(x.text.slice(0, 60))}">Remove</button></li>`).join('')}</ul>` : T`<p class="ws-muted ws-small">Requirements you add here go along, word for word, whenever this conversation is handed to another model or computer.</p>`}
     <button class="ws-btn sm" data-w="pin-text">Add a requirement…</button></div>`;
 }
 
@@ -1427,16 +1438,16 @@ function accountsHtml() {
   const profiles = W.boot.profiles ?? [];
   const byProvider = (W.boot.providers ?? []).map((prov) => {
     const list = profiles.filter((p) => p.providerId === prov.id);
-    return `<section class="ws-section">
-      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(prov.name)}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.billingType === 'subscription' ? 'uses your plan through the official program' : 'API key, billed per token'}</span></div>
-      <p class="ws-small">${esc(prov.about)}</p>
-      <details class="ws-limits"><summary>Limits of this integration</summary><ul>${prov.limits.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></details>
-      ${list.map(profileCard).join('') || '<p class="ws-muted">No profile.</p>'}
+    return T`<section class="ws-section">
+      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(prov.name)}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.billingType === 'subscription' ? tr('uses your plan through the official program') : tr('API key, billed per token')}</span></div>
+      <p class="ws-small">${esc(fromPC(prov.about))}</p>
+      <details class="ws-limits"><summary>Limits of this integration</summary><ul>${prov.limits.map((l) => `<li>${esc(fromPC(l))}</li>`).join('')}</ul></details>
+      ${list.map(profileCard).join('') || T`<p class="ws-muted">No profile.</p>`}
     </section>`;
   });
-  return `
+  return T`
     <p class="ws-muted">A profile is one way to use a provider: an account, its login, and who pays. Keep personal and work accounts in separate profiles. Nothing is ever switched or billed without you choosing it.</p>
-    <div class="ws-row"><button class="ws-btn" data-w="statuses">Check sign-in again</button>${W.admin ? '<button class="ws-btn primary" data-w="add-profile">Add profile</button>' : '<span class="ws-muted ws-small">Profiles, logins, keys and budgets can only be changed on that computer itself.</span>'}</div>
+    <div class="ws-row"><button class="ws-btn" data-w="statuses">Check sign-in again</button>${W.admin ? T`<button class="ws-btn primary" data-w="add-profile">Add profile</button>` : T`<span class="ws-muted ws-small">Profiles, logins, keys and budgets can only be changed on that computer itself.</span>`}</div>
     ${programsHtml()}
     ${byProvider.join('')}
     ${projectsHtml()}
@@ -1465,22 +1476,22 @@ function programsHtml() {
     const u = p.update ?? { state: 'idle' };
     const running = u.state === 'running';
     const recent = u.message && u.state !== 'idle' && Date.now() - (u.at ?? 0) < 15 * 60_000;
-    const label = u.available ? `Update to ${esc(u.latest)}` : 'Check for update';
+    const label = u.available ? T`Update to ${esc(u.latest)}` : tr('Check for update');
     const action = running
-      ? '<button class="ws-btn sm busy" disabled>Updating…</button>'
+      ? T`<button class="ws-btn sm busy" disabled>Updating…</button>`
       : p.canUpdate && W.admin
         ? `<button class="ws-btn sm ${u.available ? 'primary' : ''}" data-w="update-program" data-id="${esc(p.id)}" aria-label="${label}: ${esc(p.name)}">${label}</button>`
         : u.available
-          ? '<span class="ws-muted ws-small">Update it on that computer</span>'
-          : '<span class="ws-muted ws-small">Up to date</span>';
+          ? T`<span class="ws-muted ws-small">Update it on that computer</span>`
+          : T`<span class="ws-muted ws-small">Up to date</span>`;
     return `<tr>
-      <td><strong>${esc(p.name)}</strong>${recent ? `<div class="ws-small ${u.state === 'failed' ? 'ws-bad' : 'ws-muted'}" role="status">${esc(u.message)}</div>` : ''}</td>
-      <td>${esc(p.version ?? 'unknown')}</td>
-      <td>${u.latest ? esc(u.latest) : '<span class="ws-muted" title="Only its own updater can tell">unknown</span>'}</td>
-      <td>${W.admin || u.available || running ? action : '<span class="ws-muted ws-small">—</span>'}</td>
+      <td><strong>${esc(p.name)}</strong>${recent ? `<div class="ws-small ${u.state === 'failed' ? 'ws-bad' : 'ws-muted'}" role="status">${esc(fromPC(u.message))}</div>` : ''}</td>
+      <td>${esc(p.version ?? tr('unknown'))}</td>
+      <td>${u.latest ? esc(u.latest) : T`<span class="ws-muted" title="Only its own updater can tell">unknown</span>`}</td>
+      <td>${W.admin || u.available || running ? action : T`<span class="ws-muted ws-small">—</span>`}</td>
     </tr>`;
   });
-  return `<section class="ws-section" id="ws-programs"><div class="ws-section-h"><h2>Programs on ${esc(place())}</h2></div>
+  return T`<section class="ws-section" id="ws-programs"><div class="ws-section-h"><h2>Programs on ${esc(place())}</h2></div>
     <p class="ws-small">Updating runs the vendor’s own updater. New versions often bring new models, which appear here without a restart. Nothing is updated until you say so.</p>
     <table class="ws-table"><thead><tr><th>Program</th><th>Installed</th><th>Newest</th><th></th></tr></thead><tbody>${rows.join('')}</tbody></table></section>`;
 }
@@ -1491,59 +1502,59 @@ async function updateProgram(id, el) {
   const run = (force) => api(`/api/agents/${id}/update`, { method: 'POST', body: { force } });
   const r = await act(() => run(false), el);
   if (!r) return;
-  if (!r.needsConfirm) return toast(r.message, r.ok ? 'ok' : 'warn');
-  openModal({ type: 'confirm', title: `Update ${p.name}?`, text: r.message, ok: 'Update', onOk: async () => {
+  if (!r.needsConfirm) return toast(fromPC(r.message), r.ok ? 'ok' : 'warn');
+  openModal({ type: 'confirm', title: T`Update ${p.name}?`, text: fromPC(r.message), ok: tr('Update'), onOk: async () => {
     const done = await run(true);
-    toast(done.message, done.ok ? 'ok' : 'warn');
+    toast(fromPC(done.message), done.ok ? 'ok' : 'warn');
   } });
 }
 
 function projectsHtml() {
   const projects = W.boot.projects ?? [];
   const profiles = (W.boot.profiles ?? []).filter((p) => p.enabled);
-  const name = (id) => profileById(id)?.displayName ?? 'the default profile';
+  const name = (id) => profileById(id)?.displayName ?? tr('the default profile');
   const rows = projects.map((pr) => `<tr>
       <td><strong>${esc(pr.name)}</strong><div class="ws-small ws-muted"><code>${esc(pr.path)}</code></div></td>
       <td>${W.admin
-        ? `<select class="ws-select sm" data-w-change="project-profile" data-id="${esc(pr.id)}" aria-label="Profile for ${esc(pr.name)}">
+        ? T`<select class="ws-select sm" data-w-change="project-profile" data-id="${esc(pr.id)}" aria-label="Profile for ${esc(pr.name)}">
             <option value="">Default profile</option>
             ${profiles.map((p) => `<option value="${esc(p.id)}" ${pr.defaultProfileId === p.id ? 'selected' : ''}>${esc(p.displayName)}</option>`).join('')}
           </select>`
-        : esc(pr.defaultProfileId ? name(pr.defaultProfileId) : 'Default profile')}</td>
-      ${W.admin ? `<td><button class="ws-btn sm" data-w="remove-project" data-id="${esc(pr.id)}" aria-label="Remove ${esc(pr.name)}">Remove</button></td>` : ''}
+        : esc(pr.defaultProfileId ? name(pr.defaultProfileId) : tr('Default profile'))}</td>
+      ${W.admin ? T`<td><button class="ws-btn sm" data-w="remove-project" data-id="${esc(pr.id)}" aria-label="Remove ${esc(pr.name)}">Remove</button></td>` : ''}
     </tr>`);
-  return `<section class="ws-section"><div class="ws-section-h"><h2>Projects</h2></div>
+  return T`<section class="ws-section"><div class="ws-section-h"><h2>Projects</h2></div>
     <p class="ws-small">A project is a folder agents may work in. Give one its own profile (a work account for a work repository, say) and new conversations there start with it. You can still pick another each time.</p>
-    ${rows.length ? `<table class="ws-table"><thead><tr><th>Folder</th><th>New conversations use</th>${W.admin ? '<th></th>' : ''}</tr></thead><tbody>${rows.join('')}</tbody></table>` : '<p class="ws-muted ws-small">No projects yet: they are added when you start an agent conversation in a folder.</p>'}
+    ${rows.length ? T`<table class="ws-table"><thead><tr><th>Folder</th><th>New conversations use</th>${W.admin ? '<th></th>' : ''}</tr></thead><tbody>${rows.join('')}</tbody></table>` : T`<p class="ws-muted ws-small">No projects yet: they are added when you start an agent conversation in a folder.</p>`}
   </section>`;
 }
 
 function profileCard(p) {
   const st = W.statuses.get(p.id);
-  const login = !st ? 'Checking…' : st.installed === false ? 'Not installed' : st.signedIn ? `Signed in${st.plan ? ` · ${esc(st.plan)}` : ''}` : st.signedIn === false ? 'Not signed in' : 'Unknown';
+  const login = !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
   const mismatch = st && st.billing !== 'unknown' && st.billing !== p.billingType;
   const rl = st?.rateLimits;
   const s = p.settings;
   const prov = providerOf(p.providerId);
   const cli = !!prov?.cli;
-  return `<article class="ws-card" data-pid="${esc(p.id)}">
-    <header class="ws-card-h"><strong>${esc(p.displayName)}</strong>${p.isDefault ? '<span class="ws-tag">Default</span>' : ''}${p.enabled ? '' : '<span class="ws-tag bad">Off</span>'}<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(p.billingLabel)}</span></header>
+  return T`<article class="ws-card" data-pid="${esc(p.id)}">
+    <header class="ws-card-h"><strong>${esc(p.displayName)}</strong>${p.isDefault ? T`<span class="ws-tag">Default</span>` : ''}${p.enabled ? '' : T`<span class="ws-tag bad">Off</span>`}<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span></header>
     <dl class="ws-dl">
-      <dt>Login</dt><dd>${login}${st?.problem ? `<div class="ws-small ws-bad">${esc(st.problem)}</div>` : ''}${st?.detail ? `<div class="ws-small ws-muted">${esc(st.detail)}</div>` : ''}</dd>
-      ${mismatch ? `<dt>Billing</dt><dd class="ws-bad">This login bills ${esc(st.billing)}, but the profile is set to ${esc(p.billingLabel)}. Turns are refused until that matches or you allow API usage.</dd>` : ''}
-      ${cli ? `<dt>Config</dt><dd>${p.isolated ? 'Its own config folder and login (separate from your other profiles)' : `Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(prov.isolationNote)}</div>` : ''}</dd>` : `<dt>Key</dt><dd>${p.hasKey ? 'Saved (encrypted for your Windows account)' : 'None'}</dd>`}
-      ${!cli ? `<dt>API usage</dt><dd>${s.apiEnabled ? 'On' : 'Off: nothing is sent'}</dd>` : ''}
-      ${s.baseUrl ? `<dt>Endpoint</dt><dd><code>${esc(s.baseUrl)}</code></dd>` : ''}
-      ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? `<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? `${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? `${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
-      ${cli ? `<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? prov.approvals?.auto : prov.approvals?.ask) ?? 'Asks first')}</dd>` : ''}
-      ${p.providerId === 'claude-code' ? `<dt>Headless</dt><dd>${s.allowHeadless ? 'On: the workspace runs your Claude Code with claude -p' : 'Off: use the terminal instead'}</dd>` : ''}
-      ${rl?.windows?.length ? `<dt>Limits</dt><dd>${rl.windows.map((w) => bar(w.label, w.usedPercent, w.resetsAt)).join('')}</dd>` : ''}
+      <dt>Login</dt><dd>${login}${st?.problem ? `<div class="ws-small ws-bad">${esc(fromPC(st.problem))}</div>` : ''}${st?.detail ? `<div class="ws-small ws-muted">${esc(fromPC(st.detail))}</div>` : ''}</dd>
+      ${mismatch ? T`<dt>Billing</dt><dd class="ws-bad">This login bills ${esc(BILLING[st.billing] ?? st.billing)}, but the profile is set to ${esc(fromPC(p.billingLabel))}. Turns are refused until that matches or you allow API usage.</dd>` : ''}
+      ${cli ? T`<dt>Config</dt><dd>${p.isolated ? tr('Its own config folder and login (separate from your other profiles)') : T`Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(fromPC(prov.isolationNote))}</div>` : ''}</dd>` : T`<dt>Key</dt><dd>${p.hasKey ? tr('Saved (encrypted for your Windows account)') : tr('None')}</dd>`}
+      ${!cli ? T`<dt>API usage</dt><dd>${s.apiEnabled ? tr('On') : tr('Off: nothing is sent')}</dd>` : ''}
+      ${s.baseUrl ? T`<dt>Endpoint</dt><dd><code>${esc(s.baseUrl)}</code></dd>` : ''}
+      ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? T`<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? T`${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? T`${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
+      ${cli ? T`<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? fromPC(prov.approvals?.auto) : fromPC(prov.approvals?.ask)) ?? tr('Asks first'))}</dd>` : ''}
+      ${p.providerId === 'claude-code' ? T`<dt>Headless</dt><dd>${s.allowHeadless ? tr('On: the workspace runs your Claude Code with claude -p') : tr('Off: use the terminal instead')}</dd>` : ''}
+      ${rl?.windows?.length ? T`<dt>Limits</dt><dd>${rl.windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('')}</dd>` : ''}
     </dl>
-    ${W.admin ? `<div class="ws-card-actions">
-      ${cli ? `<button class="ws-btn sm" data-w="login" data-id="${esc(p.id)}">Sign in…</button>` : ''}
+    ${W.admin ? T`<div class="ws-card-actions">
+      ${cli ? T`<button class="ws-btn sm" data-w="login" data-id="${esc(p.id)}">Sign in…</button>` : ''}
       <button class="ws-btn sm" data-w="edit-profile" data-id="${esc(p.id)}">Edit</button>
-      ${p.isDefault ? '' : `<button class="ws-btn sm" data-w="default-profile" data-id="${esc(p.id)}">Make default</button>`}
-      <button class="ws-btn sm" data-w="toggle-profile" data-id="${esc(p.id)}">${p.enabled ? 'Turn off' : 'Turn on'}</button>
+      ${p.isDefault ? '' : T`<button class="ws-btn sm" data-w="default-profile" data-id="${esc(p.id)}">Make default</button>`}
+      <button class="ws-btn sm" data-w="toggle-profile" data-id="${esc(p.id)}">${p.enabled ? tr('Turn off') : tr('Turn on')}</button>
       <button class="ws-btn sm danger" data-w="remove-profile" data-id="${esc(p.id)}">Remove</button>
     </div>` : ''}
   </article>`;
@@ -1552,39 +1563,39 @@ function profileCard(p) {
 function bar(label, pct, resetsAt) {
   const v = Math.max(0, Math.min(100, pct ?? 0));
   const cls = v >= 100 ? 'bad' : v >= (W.usage?.policy?.notifyAtPercent ?? W.boot?.policy?.notifyAtPercent ?? 80) ? 'warn' : '';
-  return `<div class="ws-bar-row"><span class="ws-small">${esc(label)}</span><span class="ws-bar ${cls}" role="progressbar" aria-valuenow="${Math.round(v)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${v}%"></span></span><span class="ws-small">${Math.round(v)}%${resetsAt ? ` · resets ${clock(resetsAt)}` : ''}</span></div>`;
+  return `<div class="ws-bar-row"><span class="ws-small">${esc(label)}</span><span class="ws-bar ${cls}" role="progressbar" aria-valuenow="${Math.round(v)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${v}%"></span></span><span class="ws-small">${Math.round(v)}%${resetsAt ? T` · resets ${clock(resetsAt)}` : ''}</span></div>`;
 }
 
 // ------------------------------------------------------------------ usage
 
 function usageCard(u) {
-  const budget = (spent, limit, label) => (limit != null ? bar(`${label} budget ${usd(limit)}`, limit > 0 ? (spent / limit) * 100 : 100) : '');
+  const budget = (spent, limit, label) => (limit != null ? bar(T`${label} budget ${usd(limit)}`, limit > 0 ? (spent / limit) * 100 : 100) : '');
   const kind = u.usageKind;
   const costNote = u.metered
     ? u.month.unknownCost
-      ? `${Number(u.month.unknownCost)} turn(s) this month have no price, so they are not counted`
-      : 'estimated from your prices or reported by the provider'
+      ? T`${Number(u.month.unknownCost)} turn(s) this month have no price, so they are not counted`
+      : tr('estimated from your prices or reported by the provider')
     : u.providerId === 'claude-code'
-      ? 'not billed per token on a plan; Claude Code reports what the same use would cost on the API'
-      : 'not billed per token on a plan; the provider reports no cost (unavailable)';
+      ? tr('not billed per token on a plan; Claude Code reports what the same use would cost on the API')
+      : tr('not billed per token on a plan; the provider reports no cost (unavailable)');
   const cost = (p) => (p.events && p.unknownCost < p.events ? `${usd(p.costUsd)}${p.unknownCost ? '+' : ''}` : '—');
-  return `<article class="ws-card">
-    <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag ${u.metered ? 'warn' : ''}">${u.metered ? (u.apiEnabled ? 'API on' : 'API off') : 'Subscription'}</span></header>
+  return T`<article class="ws-card">
+    <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag ${u.metered ? 'warn' : ''}">${u.metered ? (u.apiEnabled ? tr('API on') : tr('API off')) : tr('Subscription')}</span></header>
     <table class="ws-table"><thead><tr><th></th><th>Input</th><th>Output</th><th>Cost</th><th>Turns</th></tr></thead><tbody>
       <tr><td>Today</td><td>${num(u.today.inputTokens)}</td><td>${num(u.today.outputTokens)}</td><td>${cost(u.today)}</td><td>${Number(u.today.events)}</td></tr>
       <tr><td>This month</td><td>${num(u.month.inputTokens)}</td><td>${num(u.month.outputTokens)}</td><td>${cost(u.month)}</td><td>${Number(u.month.events)}</td></tr>
     </tbody></table>
     <p class="ws-muted ws-small">Cost: ${esc(costNote)}.</p>
-    ${budget(u.today.costUsd, u.dailyBudgetUsd, 'Daily')}${budget(u.month.costUsd, u.monthlyBudgetUsd, 'Monthly')}
-    ${u.rateLimits?.windows?.length ? u.rateLimits.windows.map((w) => bar(w.label, w.usedPercent, w.resetsAt)).join('') : kind === 'quota' ? '<p class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</p>' : '<p class="ws-muted ws-small">This provider does not report plan limits: unavailable.</p>'}
-    ${u.rateLimits?.reached ? `<div class="ws-row"><span class="ws-bad ws-small">Limit reached: new turns on this profile are paused.</span><button class="ws-btn sm" data-w="resume-profile" data-id="${esc(u.profileId)}">It has reset: resume</button></div>` : ''}
+    ${budget(u.today.costUsd, u.dailyBudgetUsd, tr('Daily'))}${budget(u.month.costUsd, u.monthlyBudgetUsd, tr('Monthly'))}
+    ${u.rateLimits?.windows?.length ? u.rateLimits.windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('') : kind === 'quota' ? T`<p class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</p>` : T`<p class="ws-muted ws-small">This provider does not report plan limits: unavailable.</p>`}
+    ${u.rateLimits?.reached ? T`<div class="ws-row"><span class="ws-bad ws-small">Limit reached: new turns on this profile are paused.</span><button class="ws-btn sm" data-w="resume-profile" data-id="${esc(u.profileId)}">It has reset: resume</button></div>` : ''}
   </article>`;
 }
 
 function usageHtml() {
-  if (!W.usage) return '<p class="ws-muted">Loading…</p>';
+  if (!W.usage) return T`<p class="ws-muted">Loading…</p>`;
   const pol = W.usage.policy;
-  return `
+  return T`
     <div class="ws-grid">${W.usage.profiles.map(usageCard).join('')}</div>
     <section class="ws-section"><div class="ws-section-h"><h2>Policy</h2></div>
       <form class="ws-form" data-w-form="policy">
@@ -1594,7 +1605,7 @@ function usageHtml() {
         <label class="ws-check"><input type="checkbox" name="notifyOnExhausted" ${pol.notifyOnExhausted ? 'checked' : ''} ${W.admin ? '' : 'disabled'}> Notify when a limit is reached</label>
         <label class="ws-field-inline">Warn at <input type="number" name="notifyAtPercent" min="1" max="100" value="${Number(pol.notifyAtPercent)}" class="ws-input sm" ${W.admin ? '' : 'disabled'}> % of a limit or budget</label>
         <p class="ws-muted ws-small">The workspace never moves a conversation to another profile, account or paid API by itself when a limit is reached. Switching is always your choice.</p>
-        ${W.admin ? '<button class="ws-btn primary" type="submit">Save policy</button>' : ''}
+        ${W.admin ? T`<button class="ws-btn primary" type="submit">Save policy</button>` : ''}
       </form>
     </section>`;
 }
@@ -1603,7 +1614,7 @@ function usageHtml() {
 
 function importHtml() {
   const r = W.importResult;
-  return `
+  return T`
     <p>Bring in conversations from the data export that ChatGPT or Claude lets you download. They become <strong>local copies</strong> here: searchable, readable, and you can continue them with any profile. They are not synced with the web app, and nothing here signs in to it.</p>
     <ul class="ws-small">
       <li>ChatGPT: Settings → Data controls → Export data. You get an email with a .zip.</li>
@@ -1614,37 +1625,44 @@ function importHtml() {
       <input type="file" id="ws-import-file" accept=".zip,.json,application/zip,application/json" required>
       <div class="ws-row"><button class="ws-btn primary" type="submit">Import</button><span id="ws-import-progress" class="ws-muted ws-small"></span></div>
     </form>
-    ${r ? `<div class="ws-callout">${r.imported} conversation(s) imported from ${r.kind === 'chatgpt' ? 'ChatGPT' : 'Claude'}${r.duplicates ? `, ${r.duplicates} already here` : ''}${r.empty ? `, ${r.empty} empty skipped` : ''}.</div>` : ''}`;
+    ${r ? T`<div class="ws-callout">${r.imported} conversation(s) imported from ${r.kind === 'chatgpt' ? 'ChatGPT' : 'Claude'}${r.duplicates ? T`, ${r.duplicates} already here` : ''}${r.empty ? T`, ${r.empty} empty skipped` : ''}.</div>` : ''}`;
 }
 
 function settingsHtml() {
   const theme = store.get('ws.theme', 'auto');
-  return `
+  const seg = (name, now, options) => Object.entries(options).map(([v, label]) => `<label class="${now === v ? 'on' : ''}"><input type="radio" name="ws-${name}" value="${v}" ${now === v ? 'checked' : ''} data-w-change="${name}"> ${label}</label>`).join('');
+  return T`
     <section class="ws-section"><div class="ws-section-h"><h2>Appearance</h2></div>
       <div class="ws-seg" role="radiogroup" aria-label="Theme">
-        ${['auto', 'light', 'dark'].map((t) => `<label class="${theme === t ? 'on' : ''}"><input type="radio" name="ws-theme" value="${t}" ${theme === t ? 'checked' : ''} data-w-change="theme"> ${t === 'auto' ? 'Match system' : t[0].toUpperCase() + t.slice(1)}</label>`).join('')}
+        ${seg('theme', theme, { auto: tr('Match system'), light: tr('Light'), dark: tr('Dark') })}
       </div>
+    </section>
+    <section class="ws-section"><div class="ws-section-h"><h2>Language</h2></div>
+      <div class="ws-seg" role="radiogroup" aria-label="Language">
+        ${seg('language', chosen, { auto: tr('Match system'), en: LANGUAGES.en, 'zh-TW': LANGUAGES['zh-TW'] })}
+      </div>
+      <p class="ws-muted ws-small">For this device. What the agents write is not translated.</p>
     </section>
     <section class="ws-section"><div class="ws-section-h"><h2>Notifications</h2></div>
       <p class="ws-small">On the iPhone app, approvals, finished replies and usage limits arrive as push notifications. Turn them on in <button class="ws-link" data-w="monitor">Monitor → Settings</button> (the “Workspace” category is on unless you turn it off).</p>
     </section>
     <section class="ws-section"><div class="ws-section-h"><h2>Keyboard</h2></div>${shortcutsHtml()}</section>
     <section class="ws-section"><div class="ws-section-h"><h2>About</h2></div>
-      <p class="ws-small">${W.hostId ? `You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? ' <strong>This copy runs in dry-run mode.</strong>' : ''}</p>
+      <p class="ws-small">${W.hostId ? T`You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? T` <strong>This copy runs in dry-run mode.</strong>` : ''}</p>
     </section>`;
 }
 
 function shortcutsHtml() {
   const rows = [
-    ['Enter', 'Send'],
-    ['Shift+Enter', 'New line'],
-    ['Esc', 'Close a dialog or the menu; otherwise stop the running reply'],
-    ['Ctrl+K', 'Search conversations'],
-    ['Alt+N', 'New conversation'],
-    ['Alt+↑ / Alt+↓', 'Previous / next conversation'],
-    ['Ctrl+/', 'Side panel'],
-    ['Ctrl+J', 'Event log'],
-    ['?', 'This list'],
+    ['Enter', tr('Send')],
+    ['Shift+Enter', tr('New line')],
+    ['Esc', tr('Close a dialog or the menu; otherwise stop the running reply')],
+    ['Ctrl+K', tr('Search conversations')],
+    ['Alt+N', tr('New conversation')],
+    ['Alt+↑ / Alt+↓', tr('Previous / next conversation')],
+    ['Ctrl+/', tr('Side panel')],
+    ['Ctrl+J', tr('Event log')],
+    ['?', tr('This list')],
   ];
   return `<table class="ws-table ws-keys"><tbody>${rows.map(([k, v]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(v)}</td></tr>`).join('')}</tbody></table>`;
 }
@@ -1671,12 +1689,12 @@ function renderLog() {
     .reverse()
     .map((e) => {
       const conv = W.list.find((c) => c.id === e.conversationId);
-      const detail = e.type === 'message.delta' ? `+${e.text.length} chars` : e.type === 'tool.output' ? `+${e.delta.length} chars output` : e.message?.status ?? e.message ?? '';
-      return `<tr><td>${e.seq}</td><td>${esc(e.type)}</td><td>${esc(conv?.title ?? '')}</td><td>${esc(typeof detail === 'string' ? detail : '')}</td></tr>`;
+      const detail = e.type === 'message.delta' ? T`+${e.text.length} chars` : e.type === 'tool.output' ? T`+${e.delta.length} chars output` : e.message?.status ?? e.message ?? '';
+      return `<tr><td>${e.seq}</td><td>${esc(e.type)}</td><td>${esc(conv?.title ?? '')}</td><td>${esc(typeof detail === 'string' ? fromPC(detail) : '')}</td></tr>`;
     })
     .join('');
-  el.innerHTML = `<div class="ws-log-h"><strong>Event log</strong><span class="ws-muted ws-small">Live events from the PC (secrets are removed before they are stored or sent).</span><span class="ws-grow"></span><button class="ws-icon-btn" data-w="log" aria-label="Close event log">${ICON.close}</button></div>
-    <div class="ws-log-body"><table class="ws-table"><tbody>${rows || '<tr><td>No events yet.</td></tr>'}</tbody></table></div>`;
+  el.innerHTML = T`<div class="ws-log-h"><strong>Event log</strong><span class="ws-muted ws-small">Live events from the PC (secrets are removed before they are stored or sent).</span><span class="ws-grow"></span><button class="ws-icon-btn" data-w="log" aria-label="Close event log">${ICON.close}</button></div>
+    <div class="ws-log-body"><table class="ws-table"><tbody>${rows || T`<tr><td>No events yet.</td></tr>`}</tbody></table></div>`;
 }
 
 // ------------------------------------------------------------------ modals
@@ -1701,18 +1719,18 @@ function renderModal() {
   }
   let body = '';
   if (m.type === 'confirm') {
-    body = `<h2 id="ws-modal-title">${esc(m.title)}</h2><p>${esc(m.text)}</p>
-      <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn ${m.danger ? 'danger' : 'primary'}" data-w="modal-ok" autofocus>${esc(m.ok ?? 'OK')}</button></div>`;
+    body = T`<h2 id="ws-modal-title">${esc(m.title)}</h2><p>${esc(m.text)}</p>
+      <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn ${m.danger ? 'danger' : 'primary'}" data-w="modal-ok" autofocus>${esc(m.ok ?? tr('OK'))}</button></div>`;
   } else if (m.type === 'menu') {
     const c = W.conv.conversation;
-    body = `<h2 id="ws-modal-title" class="ws-sr">Conversation actions</h2><div class="ws-menu" role="menu">
-      <button role="menuitem" data-w="act-pin">${c.pinned ? 'Unpin' : 'Pin'}</button>
-      <button role="menuitem" data-w="act-archive">${c.archived ? 'Move out of archive' : 'Archive'}</button>
+    body = T`<h2 id="ws-modal-title" class="ws-sr">Conversation actions</h2><div class="ws-menu" role="menu">
+      <button role="menuitem" data-w="act-pin">${c.pinned ? tr('Unpin') : tr('Pin')}</button>
+      <button role="menuitem" data-w="act-archive">${c.archived ? tr('Move out of archive') : tr('Archive')}</button>
       <button role="menuitem" data-w="act-export">Export as Markdown</button>
       <button role="menuitem" data-w="switch">Switch profile or model…</button>
-      ${multi() ? '<button role="menuitem" data-w="move">Move to another computer…</button>' : ''}
+      ${multi() ? T`<button role="menuitem" data-w="move">Move to another computer…</button>` : ''}
       <button role="menuitem" data-w="pin-text">Keep something in mind…</button>
-      <button role="menuitem" data-w="mode">${c.mode === 'agent' ? 'Back to chat mode' : 'Agent mode…'}</button>
+      <button role="menuitem" data-w="mode">${c.mode === 'agent' ? tr('Back to chat mode') : tr('Agent mode…')}</button>
       <button role="menuitem" data-w="log">Event log</button>
       <button role="menuitem" class="danger" data-w="act-delete">Delete…</button>
     </div>`;
@@ -1721,12 +1739,12 @@ function renderModal() {
   else if (m.type === 'host-add') body = addHostModal(m);
   else if (m.type === 'move') body = moveModal(m, hostName());
   else if (m.type === 'text') {
-    body = `<h2 id="ws-modal-title">${esc(m.title)}</h2>${m.text ? `<p class="ws-small">${esc(m.text)}</p>` : ''}
+    body = T`<h2 id="ws-modal-title">${esc(m.title)}</h2>${m.text ? `<p class="ws-small">${esc(m.text)}</p>` : ''}
       <form class="ws-form" data-w-form="text">${m.long ? `<textarea name="value" class="ws-textarea" rows="4" maxlength="2000" required autofocus aria-labelledby="ws-modal-title">${esc(m.value ?? '')}</textarea>` : `<input name="value" class="ws-input" maxlength="60" required autofocus aria-labelledby="ws-modal-title" value="${esc(m.value ?? '')}">`}
-      <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${esc(m.ok ?? 'Save')}</button></div></form>`;
+      <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${esc(m.ok ?? tr('Save'))}</button></div></form>`;
   }
   else if (m.type === 'profile') body = profileModalHtml(m);
-  else if (m.type === 'keys') body = `<h2 id="ws-modal-title">Keyboard shortcuts</h2>${shortcutsHtml()}<div class="ws-modal-actions"><button class="ws-btn primary" data-w="modal-close">Close</button></div>`;
+  else if (m.type === 'keys') body = T`<h2 id="ws-modal-title">Keyboard shortcuts</h2>${shortcutsHtml()}<div class="ws-modal-actions"><button class="ws-btn primary" data-w="modal-close">Close</button></div>`;
   el.innerHTML = `<div class="ws-backdrop" data-w="modal-close"></div><div class="ws-modal ${m.type === 'menu' ? 'menu' : ''}" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">${body}</div>`;
 }
 
@@ -1736,32 +1754,32 @@ function switchModalHtml(m) {
   const to = profileById(m.toProfileId);
   const models = W.models.get(m.toProfileId) ?? [];
   const needsCheck = pv && (pv.crossProvider || pv.crossAccount);
-  return `<h2 id="ws-modal-title">Switch profile or model</h2>
+  return T`<h2 id="ws-modal-title">Switch profile or model</h2>
     <div class="ws-field"><label class="ws-label" for="ws-sw-profile">Continue with</label>
       <select id="ws-sw-profile" class="ws-select" data-w-change="sw-profile">
-        ${profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(p.billingLabel)}</option>`).join('')}
+        ${profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(fromPC(p.billingLabel))}</option>`).join('')}
       </select></div>
     <div class="ws-field"><label class="ws-label" for="ws-sw-model">Model</label>
-      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === m.model ? 'selected' : ''}>${esc(x.label || x.id)}</option>`).join('')}</select></div>
-    ${!pv ? '<p class="ws-muted">Preparing what would be sent…</p>' : pv.strategy === 'native' ? '<p>Same profile: the conversation continues in its own session. Only the model changes.</p>' : `
+      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === m.model ? 'selected' : ''}>${esc(fromPC(x.label) || x.id)}</option>`).join('')}</select></div>
+    ${!pv ? T`<p class="ws-muted">Preparing what would be sent…</p>` : pv.strategy === 'native' ? T`<p>Same profile: the conversation continues in its own session. Only the model changes.</p>` : T`
       <div class="ws-field"><span class="ws-label">What the new session gets</span>
-        <div class="ws-seg" role="radiogroup">${pv.strategies.filter((s) => s !== 'native').map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="ws-sw-strategy" value="${esc(s)}" ${pv.strategy === s ? 'checked' : ''} data-w-change="sw-strategy"> ${s === 'replay' ? 'Recent conversation' : 'Checkpoint summary'}</label>`).join('')}</div>
+        <div class="ws-seg" role="radiogroup">${pv.strategies.filter((s) => s !== 'native').map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="ws-sw-strategy" value="${esc(s)}" ${pv.strategy === s ? 'checked' : ''} data-w-change="sw-strategy"> ${s === 'replay' ? tr('Recent conversation') : tr('Checkpoint summary')}</label>`).join('')}</div>
       </div>
-      <ul class="ws-warnings">${pv.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
+      <ul class="ws-warnings">${pv.warnings.map((w) => `<li>${esc(fromPC(w))}</li>`).join('')}</ul>
       <label class="ws-label" for="ws-sw-text">Exactly this text is sent with your next message (you can edit it)</label>
       <textarea id="ws-sw-text" class="ws-textarea" rows="12">${esc(m.text ?? pv.text)}</textarea>
       <div class="ws-muted ws-small" id="ws-sw-count">${(m.text ?? pv.text).length.toLocaleString()} characters</div>
-      ${needsCheck ? `<label class="ws-check"><input type="checkbox" id="ws-sw-consent"> I want to send this conversation content to ${esc(to?.displayName ?? 'the other profile')}${pv.crossProvider ? ' (a different provider)' : ' (a different account)'}.</label>` : ''}`}
+      ${needsCheck ? T`<label class="ws-check"><input type="checkbox" id="ws-sw-consent"> I want to send this conversation content to ${esc(to?.displayName ?? tr('the other profile'))}${pv.crossProvider ? tr(' (a different provider)') : tr(' (a different account)')}.</label>` : ''}`}
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="sw-go" ${pv ? '' : 'disabled'}>Switch</button></div>`;
 }
 
 function agentModalHtml(m) {
   const folders = folderOptions();
-  return `<h2 id="ws-modal-title">Agent mode</h2>
-    <p>In agent mode, ${esc(profileById(W.conv.conversation.activeProfileId)?.displayName ?? 'the agent')} can read files, change files and run commands in one folder. It asks you before running commands or changing files; you can allow once, allow for the session, or deny. The conversation so far stays.</p>
+  return T`<h2 id="ws-modal-title">Agent mode</h2>
+    <p>In agent mode, ${esc(profileById(W.conv.conversation.activeProfileId)?.displayName ?? tr('the agent'))} can read files, change files and run commands in one folder. It asks you before running commands or changing files; you can allow once, allow for the session, or deny. The conversation so far stays.</p>
     <div class="ws-field"><label class="ws-label" for="ws-ag-folder">Folder</label>
       <select id="ws-ag-folder" class="ws-select"><option value="">Choose a folder…</option>${folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select>
-      ${W.admin ? '<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">' : `<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
+      ${W.admin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
     </div>
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="agent-go">Allow agent mode</button></div>`;
 }
@@ -1773,35 +1791,35 @@ function profileModalHtml(m) {
   const cli = !!prov?.cli;
   const s = p?.settings ?? {};
   const prices = Object.entries(s.pricing ?? {}).map(([k, v]) => `${k} ${v.input} ${v.output}`).join('\n');
-  return `<h2 id="ws-modal-title">${p ? `Edit ${esc(p.displayName)}` : 'Add profile'}</h2>
+  return T`<h2 id="ws-modal-title">${p ? T`Edit ${esc(p.displayName)}` : tr('Add profile')}</h2>
     <form class="ws-form" data-w-form="profile">
-      ${p ? '' : `<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${esc(x.id)}" ${x.id === providerId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
+      ${p ? '' : T`<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${esc(x.id)}" ${x.id === providerId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
       <label class="ws-label" for="pf-name">Name</label>
-      <input id="pf-name" name="displayName" class="ws-input" required maxlength="80" value="${esc(p?.displayName ?? '')}" placeholder="e.g. ${esc(PROVIDER_NAME[providerId] ?? 'Profile')} — ${cli ? 'work account' : 'personal key'}">
-      ${!p && cli && !prov.isolatedLogin ? `<div class="ws-callout">${esc(prov.isolationNote ?? '')}</div>` : ''}
-      ${!p && cli && prov.isolatedLogin ? `<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
-      ${!cli ? `
-        <label class="ws-label" for="pf-key">API key ${p?.hasKey ? '(saved — leave empty to keep it)' : ''}</label>
+      <input id="pf-name" name="displayName" class="ws-input" required maxlength="80" value="${esc(p?.displayName ?? '')}" placeholder="e.g. ${esc(PROVIDER_NAME[providerId] ?? tr('Profile'))} — ${cli ? tr('work account') : tr('personal key')}">
+      ${!p && cli && !prov.isolatedLogin ? `<div class="ws-callout">${esc(fromPC(prov.isolationNote) ?? '')}</div>` : ''}
+      ${!p && cli && prov.isolatedLogin ? T`<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
+      ${!cli ? T`
+        <label class="ws-label" for="pf-key">API key ${p?.hasKey ? tr('(saved — leave empty to keep it)') : ''}</label>
         <input id="pf-key" name="key" type="password" class="ws-input" autocomplete="off" spellcheck="false" placeholder="${providerId === 'anthropic-api' ? 'sk-ant-…' : 'sk-…'}">
         <p class="ws-muted ws-small">Stored encrypted for your Windows account (DPAPI), never in the database and never sent back to this page.</p>
-        ${providerId === 'openai-api' ? `<label class="ws-label" for="pf-base">Endpoint (OpenAI-compatible)</label><input id="pf-base" name="baseUrl" class="ws-input" value="${esc(s.baseUrl ?? '')}" placeholder="https://api.openai.com/v1">` : ''}
-        <label class="ws-label" for="pf-model">Default model</label><input id="pf-model" name="defaultModel" class="ws-input" value="${esc(s.defaultModel ?? '')}" placeholder="${providerId === 'anthropic-api' ? 'claude-opus-5-5' : 'a model id'}">
+        ${providerId === 'openai-api' ? T`<label class="ws-label" for="pf-base">Endpoint (OpenAI-compatible)</label><input id="pf-base" name="baseUrl" class="ws-input" value="${esc(s.baseUrl ?? '')}" placeholder="https://api.openai.com/v1">` : ''}
+        <label class="ws-label" for="pf-model">Default model</label><input id="pf-model" name="defaultModel" class="ws-input" value="${esc(s.defaultModel ?? '')}" placeholder="${providerId === 'anthropic-api' ? 'claude-opus-5-5' : tr('a model id')}">
         <label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Allow API usage (billed per token to this key’s account)</label>
-        ${providerId === 'anthropic-api' ? `<label class="ws-check"><input type="checkbox" name="serverFallback" ${s.serverFallback !== false ? 'checked' : ''}> If the model declines a request, let Anthropic retry it on a fallback model (beta; the reply shows which model answered)</label>` : ''}
+        ${providerId === 'anthropic-api' ? T`<label class="ws-check"><input type="checkbox" name="serverFallback" ${s.serverFallback !== false ? 'checked' : ''}> If the model declines a request, let Anthropic retry it on a fallback model (beta; the reply shows which model answered)</label>` : ''}
         <div class="ws-row"><label class="ws-field-inline">Daily budget $<input name="dailyBudgetUsd" type="number" min="0" step="0.01" class="ws-input sm" value="${s.dailyBudgetUsd ?? ''}"></label>
         <label class="ws-field-inline">Monthly budget $<input name="monthlyBudgetUsd" type="number" min="0" step="0.01" class="ws-input sm" value="${s.monthlyBudgetUsd ?? ''}"></label></div>
         <label class="ws-label" for="pf-prices">Prices (one model per line: <code>model input output</code>, USD per million tokens)</label>
         <textarea id="pf-prices" name="pricing" class="ws-textarea" rows="3" placeholder="model-id 2.00 10.00">${esc(prices)}</textarea>
         <p class="ws-muted ws-small">Budgets are enforced from these prices. With a budget and no price for a model, that model is not used. Check prices on the provider’s pricing page.</p>` : ''}
-      ${providerId === 'claude-code' ? `<label class="ws-check"><input type="checkbox" name="allowHeadless" ${s.allowHeadless ? 'checked' : ''}> Let the workspace run my Claude Code headless (claude -p) with its own login</label>
+      ${providerId === 'claude-code' ? T`<label class="ws-check"><input type="checkbox" name="allowHeadless" ${s.allowHeadless ? 'checked' : ''}> Let the workspace run my Claude Code headless (claude -p) with its own login</label>
         <p class="ws-muted ws-small">Your unmodified Claude Code runs on this PC; the workspace never sees its credentials. With a claude.ai plan, Anthropic says this usage counts against your plan limits. Anthropic does not allow third-party apps to offer claude.ai login or route requests through plan credentials, which is why this is off by default and the terminal is offered instead.</p>` : ''}
-      ${providerId === 'codex' && p ? `<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also allow Codex when it is signed in with an API key (billed per token)</label>` : ''}
-      ${cli ? `<span class="ws-label">Agent mode approvals</span>
+      ${providerId === 'codex' && p ? T`<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also allow Codex when it is signed in with an API key (billed per token)</label>` : ''}
+      ${cli ? T`<span class="ws-label">Agent mode approvals</span>
         <div class="ws-radio-list" role="radiogroup" aria-label="Agent mode approvals">
-          <label class="ws-radio"><input type="radio" name="agentApprovals" value="ask" ${s.agentApprovals !== 'auto' ? 'checked' : ''}> <span>${esc(prov.approvals?.ask ?? 'Ask first')} <span class="ws-muted ws-small">(recommended)</span></span></label>
-          <label class="ws-radio"><input type="radio" name="agentApprovals" value="auto" ${s.agentApprovals === 'auto' ? 'checked' : ''}> <span>${esc(prov.approvals?.auto ?? '')}</span></label>
+          <label class="ws-radio"><input type="radio" name="agentApprovals" value="ask" ${s.agentApprovals !== 'auto' ? 'checked' : ''}> <span>${esc(fromPC(prov.approvals?.ask) ?? tr('Ask first'))} <span class="ws-muted ws-small">(recommended)</span></span></label>
+          <label class="ws-radio"><input type="radio" name="agentApprovals" value="auto" ${s.agentApprovals === 'auto' ? 'checked' : ''}> <span>${esc(fromPC(prov.approvals?.auto) ?? '')}</span></label>
         </div>` : ''}
-      <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${p ? 'Save' : 'Add'}</button></div>
+      <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${p ? tr('Save') : tr('Add')}</button></div>
     </form>`;
 }
 
@@ -1844,11 +1862,11 @@ async function switchGo(el) {
   const m = W.modal;
   const pv = m.preview;
   const text = $('#ws-sw-text')?.value;
-  if (pv.strategy !== 'native' && (pv.crossProvider || pv.crossAccount) && !$('#ws-sw-consent')?.checked) return toast('Tick the box to confirm sending this content.', 'warn');
+  if (pv.strategy !== 'native' && (pv.crossProvider || pv.crossAccount) && !$('#ws-sw-consent')?.checked) return toast(tr('Tick the box to confirm sending this content.'), 'warn');
   await act(async () => {
     await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy: pv.strategy, text, model: m.model || undefined, confirm: true } });
     closeModal();
-    toast(pv.strategy === 'native' ? 'Model changed.' : 'Switched. The context goes with your next message.');
+    toast(pv.strategy === 'native' ? tr('Model changed.') : tr('Switched. The context goes with your next message.'));
   }, el);
 }
 
@@ -1859,13 +1877,13 @@ async function modeToggle() {
     return;
   }
   const p = profileById(c.activeProfileId);
-  if (p && !p.capabilities.agent) return toast(`${p.displayName} can only chat. Switch to a coding agent first.`, 'warn');
+  if (p && !p.capabilities.agent) return toast(T`${p.displayName} can only chat. Switch to a coding agent first.`, 'warn');
   openModal({ type: 'agent', folder: c.workingDir ?? '' });
 }
 
 async function agentGo(el) {
   const folder = ($('#ws-ag-path')?.value ?? '').trim() || $('#ws-ag-folder').value;
-  if (!folder) return toast('Choose a folder.', 'warn');
+  if (!folder) return toast(tr('Choose a folder.'), 'warn');
   await act(async () => {
     await hapi(`/api/ws/conversations/${W.conv.conversation.id}/mode`, { method: 'POST', body: { mode: 'agent', workingDir: folder, confirm: true } });
     closeModal();
@@ -1879,7 +1897,7 @@ function parsePrices(text) {
     if (!model) continue;
     const input = Number(i);
     const output = Number(o);
-    if (!Number.isFinite(input) || !Number.isFinite(output)) throw new Error(`Prices: “${line.trim()}” needs a model id and two numbers.`);
+    if (!Number.isFinite(input) || !Number.isFinite(output)) throw new Error(T`Prices: “${line.trim()}” needs a model id and two numbers.`);
     out[model] = { input, output };
   }
   return out;
@@ -1906,26 +1924,28 @@ async function saveProfile(form) {
   if (providerId === 'codex' && p) settings.apiEnabled = fd.get('apiEnabled') === 'on';
   const turningOn = (k) => settings[k] && !(p?.settings?.[k]);
   const confirmText = turningOn('apiEnabled')
-    ? 'This profile may then send requests that are billed per token to the API account. Continue?'
+    ? tr('This profile may then send requests that are billed per token to the API account. Continue?')
     : turningOn('allowHeadless')
-      ? 'The workspace will run your own Claude Code (claude -p) with its own login. With a claude.ai plan this counts against your plan limits. Continue?'
+      ? tr('The workspace will run your own Claude Code (claude -p) with its own login. With a claude.ai plan this counts against your plan limits. Continue?')
       : settings.agentApprovals === 'auto' && p?.settings?.agentApprovals !== 'auto'
-        ? 'In agent mode this profile will then change files in the chosen folder without asking first. Continue?'
+        ? tr('In agent mode this profile will then change files in the chosen folder without asking first. Continue?')
         : null;
   if (confirmText && !confirm(confirmText)) return;
   let id = p?.id;
+  const typed = String(fd.get('displayName') ?? '');
+  const displayName = p && typed === p.displayName ? p.storedName : typed;
   if (!p) {
-    const created = await hapi('/api/ws/profiles', { method: 'POST', body: { providerId, displayName: fd.get('displayName'), isolated: fd.get('isolated') === 'on', settings: { ...settings, apiEnabled: false, allowHeadless: false, agentApprovals: 'ask' } } });
+    const created = await hapi('/api/ws/profiles', { method: 'POST', body: { providerId, displayName, isolated: fd.get('isolated') === 'on', settings: { ...settings, apiEnabled: false, allowHeadless: false, agentApprovals: 'ask' } } });
     id = created.id;
   }
   const key = String(fd.get('key') ?? '').trim();
   if (key) await hapi(`/api/ws/profiles/${id}/key`, { method: 'PUT', body: { key } });
-  await hapi(`/api/ws/profiles/${id}`, { method: 'PATCH', body: { displayName: fd.get('displayName'), settings, confirm: !!confirmText } });
+  await hapi(`/api/ws/profiles/${id}`, { method: 'PATCH', body: { displayName, settings, confirm: !!confirmText } });
   closeModal();
   await loadStatuses(true);
   W.models.delete(id);
   render();
-  toast(p ? 'Saved.' : 'Profile added.');
+  toast(p ? tr('Saved.') : tr('Profile added.'));
 }
 
 // ------------------------------------------------------------------ other computers: pairing, overview, moving
@@ -1959,10 +1979,10 @@ function activeRows() {
     const stale = h.status !== 'online';
     for (const r of o.runs) {
       const c = o.list.find((x) => x.id === r.conversationId);
-      rows.push({ managed: true, key, host: h.displayName, id: r.conversationId, title: c?.title ?? 'Conversation', folder: shortPath(c?.workingDir), waiting: r.waiting > 0, state: r.waiting ? 'Needs approval' : 'Working…', stale });
+      rows.push({ managed: true, key, host: h.displayName, id: r.conversationId, title: convTitle(c?.title ?? 'New conversation'), folder: shortPath(c?.workingDir), waiting: r.waiting > 0, state: r.waiting ? tr('Needs approval') : tr('Working…'), stale });
     }
     for (const x of (key ? h.overview?.sessions : W.external) ?? []) {
-      rows.push({ managed: false, key, host: h.displayName, title: x.title || x.folder || 'Session', agent: AGENT_NAME[x.agent] ?? x.agent, folder: shortPath(x.cwd ?? x.folder), state: x.detail || x.health, stale });
+      rows.push({ managed: false, key, host: h.displayName, title: x.title || x.folder || tr('Session'), agent: AGENT_NAME[x.agent] ?? x.agent, folder: shortPath(x.cwd ?? x.folder), state: fromPC(x.detail || x.health), stale });
     }
   }
   return rows.sort((a, b) => b.waiting - a.waiting || b.managed - a.managed);
@@ -1992,7 +2012,7 @@ async function pairHost(form) {
   try {
     const h = await api('/api/hosts', { method: 'POST', body: { endpoint: m.probe.endpoint, hostId: m.probe.hostId, fingerprint: m.probe.fingerprint, code: m.code, name: fd.get('name') } });
     closeModal();
-    toast(`${h.displayName} is connected.`);
+    toast(T`${h.displayName} is connected.`);
     await loadHosts();
   } catch (e) {
     m.error = e.message;
@@ -2005,7 +2025,7 @@ async function openMove() {
   const hosts = W.hosts.filter((h) => keyOf(h) !== W.hostId && h.status === 'online').map((h) => ({ key: keyOf(h), name: h.displayName }));
   if (!hosts.length) {
     closeModal();
-    return toast('No other computer can be reached right now.', 'warn');
+    return toast(tr('No other computer can be reached right now.'), 'warn');
   }
   const c = W.conv.conversation;
   const m = { type: 'move', id: c.id, hosts, to: hosts[0].key, dest: null, mode: c.mode, profileId: '', folder: '', preview: null, text: null };
@@ -2060,14 +2080,14 @@ async function movePreview(m, strategy) {
 async function moveGo(el) {
   const m = W.modal;
   keepMoveText();
-  if (!m.profileId) return toast('That computer has no profile to continue with.', 'warn');
-  if (m.mode === 'agent' && !m.folder) return toast('Choose the folder the agent works in there.', 'warn');
-  if (!$('#mv-consent')?.checked) return toast('Tick the box to confirm sending this text.', 'warn');
+  if (!m.profileId) return toast(tr('That computer has no profile to continue with.'), 'warn');
+  if (m.mode === 'agent' && !m.folder) return toast(tr('Choose the folder the agent works in there.'), 'warn');
+  if (!$('#mv-consent')?.checked) return toast(tr('Tick the box to confirm sending this text.'), 'warn');
   await act(async () => {
     const pv = m.preview;
     const c = await api(at('/api/ws/conversations/transfer', m.to), { method: 'POST', body: { title: pv.title, text: m.text, pins: pv.pins, strategy: pv.strategy, fromHost: hostName(), profileId: m.profileId, mode: m.mode, workingDir: m.mode === 'agent' ? m.folder : undefined, confirm: true } });
     closeModal();
-    toast(`Moved to ${hostName(m.to)}. The text goes to the model with your next message.`);
+    toast(T`Moved to ${hostName(m.to)}. The text goes to the model with your next message.`);
     await viewHost(m.to, { conv: c.id, view: 'chat' });
   }, el);
 }
@@ -2146,14 +2166,14 @@ document.addEventListener('click', async (e) => {
     case 'copy-code': {
       const code = document.getElementById(d.code)?.textContent ?? '';
       await copy(code);
-      el.textContent = 'Copied';
-      setTimeout(() => (el.textContent = 'Copy'), 1500);
+      el.textContent = tr('Copied');
+      setTimeout(() => (el.textContent = tr('Copy')), 1500);
       break;
     }
     case 'copy-msg': {
       const m = W.conv?.messages.find((x) => x.id === d.id);
       if (m) await copy(m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n'));
-      toast('Copied.');
+      toast(tr('Copied.'));
       break;
     }
     case 'retry':
@@ -2165,7 +2185,7 @@ document.addEventListener('click', async (e) => {
     case 'steer': {
       const input = $('#ws-input');
       const text = input.value.trim();
-      if (!text) return toast('Type what to add first.', 'warn');
+      if (!text) return toast(tr('Type what to add first.'), 'warn');
       await act(async () => {
         await hapi(`/api/ws/conversations/${W.conv.conversation.id}/steer`, { method: 'POST', body: { text } });
         input.value = '';
@@ -2174,7 +2194,7 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'perm': {
-      if (d.d === 'allow-session' && !confirm('Allow this kind of action for the rest of this session, without asking again?')) return;
+      if (d.d === 'allow-session' && !confirm(tr('Allow this kind of action for the rest of this session, without asking again?'))) return;
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/permissions/${encodeURIComponent(d.pid)}`, { method: 'POST', body: { decision: d.d } }), el);
       break;
     }
@@ -2217,7 +2237,7 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'act-delete':
-      openModal({ type: 'confirm', title: 'Delete this conversation?', text: 'It is removed from ' + place() + ', with its messages. This can’t be undone. (The agents’ own session files are not deleted.)', ok: 'Delete', danger: true, onOk: async () => {
+      openModal({ type: 'confirm', title: tr('Delete this conversation?'), text: T`It is removed from ${place()}, with its messages. This can’t be undone. (The agents’ own session files are not deleted.)`, ok: tr('Delete'), danger: true, onOk: async () => {
         await hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'DELETE' });
         newConversation();
       } });
@@ -2226,9 +2246,9 @@ document.addEventListener('click', async (e) => {
       const m = W.conv?.messages.find((x) => x.id === d.id);
       const text = m ? m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').slice(0, 2000) : '';
       const id = W.conv.conversation.id;
-      openModal({ type: 'text', long: true, title: 'Always keep in mind', text: 'It goes along word for word whenever this conversation is handed to another model or computer. Shorten it to what matters.', value: text, ok: 'Keep', onOk: async (value) => {
+      openModal({ type: 'text', long: true, title: tr('Always keep in mind'), text: tr('It goes along word for word whenever this conversation is handed to another model or computer. Shorten it to what matters.'), value: text, ok: tr('Keep'), onOk: async (value) => {
         await hapi(`/api/ws/conversations/${id}/pins`, { method: 'POST', body: { text: value, messageId: d.id } });
-        toast('Kept. See the Task tab in the side panel.');
+        toast(tr('Kept. See the Task tab in the side panel.'));
       } });
       break;
     }
@@ -2259,12 +2279,12 @@ document.addEventListener('click', async (e) => {
     case 'host-test':
       await act(async () => {
         const r = await api(`/api/hosts/${d.id}/test`, { method: 'POST', body: {} });
-        toast(r.message + (r.ms ? ` (${r.ms} ms)` : ''), r.ok ? 'ok' : 'warn');
+        toast(fromPC(r.message) + (r.ms ? ` (${r.ms} ms)` : ''), r.ok ? 'ok' : 'warn');
       }, el);
       break;
     case 'host-rename': {
       const h = W.hosts.find((x) => x.id === d.id) ?? { displayName: W.local?.name };
-      openModal({ type: 'text', title: 'Rename computer', text: d.id === W.local?.id ? 'Other computers see this name when they connect.' : 'Only the name shown here changes.', value: h.displayName, onOk: async (value) => {
+      openModal({ type: 'text', title: tr('Rename computer'), text: d.id === W.local?.id ? tr('Other computers see this name when they connect.') : tr('Only the name shown here changes.'), value: h.displayName, onOk: async (value) => {
         await api(`/api/hosts/${d.id}`, { method: 'PATCH', body: { displayName: value } });
         if (d.id === W.local?.id) W.local.name = value;
         await loadHosts();
@@ -2273,9 +2293,9 @@ document.addEventListener('click', async (e) => {
     }
     case 'host-remove': {
       const h = W.hosts.find((x) => x.id === d.id);
-      openModal({ type: 'confirm', title: `Remove ${h.displayName}?`, text: 'This PC forgets it and gives its access back. Its conversations stay there, and whatever runs there goes on.', ok: 'Remove', danger: true, onOk: async () => {
+      openModal({ type: 'confirm', title: T`Remove ${h.displayName}?`, text: tr('This PC forgets it and gives its access back. Its conversations stay there, and whatever runs there goes on.'), ok: tr('Remove'), danger: true, onOk: async () => {
         const r = await api(`/api/hosts/${d.id}`, { method: 'DELETE' });
-        toast(r.revokedThere ? 'Removed.' : `Removed here. ${h.displayName} could not be told: also remove this PC there, under Computers.`, r.revokedThere ? 'ok' : 'warn');
+        toast(r.revokedThere ? tr('Removed.') : T`Removed here. ${h.displayName} could not be told: also remove this PC there, under Computers.`, r.revokedThere ? 'ok' : 'warn');
       } });
       break;
     }
@@ -2291,13 +2311,13 @@ document.addEventListener('click', async (e) => {
       await act(async () => {
         // The code is never shown without the fingerprint: making the key takes a moment the first time.
         if (!W.info?.fingerprint) await loadHosts();
-        if (!W.info?.fingerprint) throw new Error('This computer’s key could not be read, so it can’t prove who it is. Try again in a moment.');
+        if (!W.info?.fingerprint) throw new Error(tr('This computer’s key could not be read, so it can’t prove who it is. Try again in a moment.'));
         W.pairing = await api('/api/admin/pairing', { method: 'POST', body: {} });
         renderMain();
       }, el);
       break;
     case 'device-remove':
-      openModal({ type: 'confirm', title: `Remove the access of ${d.name}?`, text: 'It is disconnected at once and can’t work on this computer any more until it is paired again. Replies that are running go on.', ok: 'Remove access', danger: true, onOk: async () => {
+      openModal({ type: 'confirm', title: T`Remove the access of ${d.name}?`, text: tr('It is disconnected at once and can’t work on this computer any more until it is paired again. Replies that are running go on.'), ok: tr('Remove access'), danger: true, onOk: async () => {
         await api(`/api/admin/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
         await loadHosts();
       } });
@@ -2333,10 +2353,10 @@ document.addEventListener('click', async (e) => {
     }
     case 'claude-terminal': {
       const folder = d.folder || $('#ws-term-folder')?.value;
-      if (!folder) return toast('Choose a folder.', 'warn');
+      if (!folder) return toast(tr('Choose a folder.'), 'warn');
       await act(async () => {
         const r = await hapi('/api/launch', { method: 'POST', body: { agent: 'claude', cwd: folder, remote: true } });
-        toast(r.message || (r.ok ? 'Started.' : 'Could not start.'), r.ok ? 'ok' : 'error');
+        toast(fromPC(r.message) || (r.ok ? tr('Started.') : tr('Could not start.')), r.ok ? 'ok' : 'error');
       }, el);
       break;
     }
@@ -2345,7 +2365,7 @@ document.addEventListener('click', async (e) => {
         await hapi(`/api/ws/profiles/${d.id}/resume`, { method: 'POST', body: {} });
         W.usage = null;
         await loadUsage();
-        toast('Resumed. If the limit has not reset yet, the next message is refused and it pauses again.');
+        toast(tr('Resumed. If the limit has not reset yet, the next message is refused and it pauses again.'));
       }, el);
       break;
     case 'statuses':
@@ -2364,7 +2384,7 @@ document.addEventListener('click', async (e) => {
     case 'login':
       await act(async () => {
         const r = await hapi(`/api/ws/profiles/${d.id}/login`, { method: 'POST', body: {} });
-        toast(r.message);
+        toast(fromPC(r.message));
       }, el);
       break;
     case 'default-profile':
@@ -2378,14 +2398,14 @@ document.addEventListener('click', async (e) => {
     case 'remove-project': {
       const pr = (W.boot.projects ?? []).find((x) => x.id === d.id);
       if (!pr) return;
-      openModal({ type: 'confirm', title: `Remove ${pr.name}?`, text: 'It leaves the project list. The folder and its conversations are not touched.', ok: 'Remove', onOk: async () => {
+      openModal({ type: 'confirm', title: T`Remove ${pr.name}?`, text: tr('It leaves the project list. The folder and its conversations are not touched.'), ok: tr('Remove'), onOk: async () => {
         await hapi(`/api/ws/projects/${d.id}`, { method: 'DELETE' });
       } });
       break;
     }
     case 'remove-profile': {
       const p = profileById(d.id);
-      openModal({ type: 'confirm', title: `Remove ${p.displayName}?`, text: p.isolated ? 'Its own config folder, with its login, is deleted from this PC. Conversations stay.' : 'The profile is removed from the workspace. Your normal CLI login is not touched. Conversations stay.', ok: 'Remove', danger: true, onOk: async () => {
+      openModal({ type: 'confirm', title: T`Remove ${p.displayName}?`, text: p.isolated ? tr('Its own config folder, with its login, is deleted from this PC. Conversations stay.') : tr('The profile is removed from the workspace. Your normal CLI login is not touched. Conversations stay.'), ok: tr('Remove'), danger: true, onOk: async () => {
         await hapi(`/api/ws/profiles/${d.id}`, { method: 'DELETE' });
       } });
       break;
@@ -2424,7 +2444,7 @@ document.addEventListener('change', async (e) => {
     case 'device-hosts':
       await act(async () => {
         await api(`/api/admin/devices/${encodeURIComponent(el.dataset.id)}`, { method: 'PATCH', body: { hosts: el.checked } });
-        toast(el.checked ? 'It may use the other computers now.' : 'It may no longer use the other computers.');
+        toast(el.checked ? tr('It may use the other computers now.') : tr('It may no longer use the other computers.'));
       });
       await loadHosts();
       break;
@@ -2485,6 +2505,9 @@ document.addEventListener('change', async (e) => {
     case 'project-profile':
       await act(() => hapi(`/api/ws/projects/${el.dataset.id}`, { method: 'PATCH', body: { defaultProfileId: el.value || null } }));
       break;
+    case 'language':
+      choose(el.value);
+      break;
     case 'theme':
       store.set('ws.theme', el.value === 'auto' ? null : el.value);
       applyTheme();
@@ -2515,7 +2538,7 @@ document.addEventListener('input', (e) => {
   } else if (el.id === 'ws-sw-text') {
     W.modal.text = el.value;
     const c = $('#ws-sw-count');
-    if (c) c.textContent = `${el.value.length.toLocaleString()} characters`;
+    if (c) c.textContent = T`${el.value.length.toLocaleString()} characters`;
   }
 });
 let searchTimer;
@@ -2555,14 +2578,14 @@ document.addEventListener('submit', async (e) => {
           notifyAtPercent: Number(fd.get('notifyAtPercent')),
         },
       });
-      toast('Policy saved.');
+      toast(tr('Policy saved.'));
     }, form.querySelector('[type=submit]'));
   } else if (k === 'import') {
     const file = $('#ws-import-file').files[0];
     if (!file) return;
     const prog = $('#ws-import-progress');
     await act(async () => {
-      W.importResult = await upload('/api/ws/import', file, (f) => (prog.textContent = f < 1 ? `Uploading ${Math.round(f * 100)}%` : 'Reading the export…'));
+      W.importResult = await upload('/api/ws/import', file, (f) => (prog.textContent = f < 1 ? T`Uploading ${Math.round(f * 100)}%` : tr('Reading the export…')));
       prog.textContent = '';
       await loadList();
       render();
@@ -2587,7 +2610,7 @@ document.addEventListener('keydown', async (e) => {
   }
   if (e.target.id === 'ws-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    if (W.conv && runOf(W.conv.conversation.id)) return toast('A reply is running. Stop it, or use “Add to turn”.', 'warn');
+    if (W.conv && runOf(W.conv.conversation.id)) return toast(tr('A reply is running. Stop it, or use “Add to turn”.'), 'warn');
     return send();
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -2636,7 +2659,7 @@ document.addEventListener('paste', async (e) => {
   const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));
   if (!files.length) return;
   const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
-  if (!p?.capabilities?.images) return toast(`${p?.displayName ?? 'This profile'} can’t take images.`, 'warn');
+  if (!p?.capabilities?.images) return toast(T`${p?.displayName ?? tr('This profile')} can’t take images.`, 'warn');
   e.preventDefault();
   await attachFiles(files);
 });

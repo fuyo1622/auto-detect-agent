@@ -33,6 +33,27 @@ using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyProduct("Agent Monitor")]
 [assembly: AssemblyCompany("Agent Monitor")]
 
+/// <summary>The few texts the window writes itself, before there is a page or when there is none.</summary>
+static class Texts
+{
+    // The language of Windows, until the page says which one it uses.
+    public static bool Chinese = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
+    static readonly Dictionary<string, string> ZhTW = new Dictionary<string, string>
+    {
+        { "Starting Agent Monitor…", "正在啟動 Agent Monitor…" },
+        { "Agent Monitor is not running and could not be started.", "Agent Monitor 沒有執行，也無法啟動。" },
+        { "Try again", "再試一次" },
+        { "The window could not be set up: {0}\n\nAgent Monitor opens in your browser instead.", "無法建立視窗：{0}\n\nAgent Monitor 會改在瀏覽器中開啟。" },
+        { "Agent Monitor is not set up correctly ({0}). Install it again.", "Agent Monitor 的設定不正確（{0}）。請重新安裝。" },
+    };
+
+    public static string Say(string english, string value = "")
+    {
+        return (Chinese ? ZhTW[english] : english).Replace("{0}", value);
+    }
+}
+
 sealed class Settings
 {
     public string Url;
@@ -113,7 +134,7 @@ static class Program
         catch (Exception e)
         {
             if (close) return 0;
-            MessageBox.Show("Agent Monitor is not set up correctly (" + e.Message + "). Install it again.", "Agent Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(Texts.Say("Agent Monitor is not set up correctly ({0}). Install it again.", e.Message), "Agent Monitor", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
 
@@ -267,10 +288,11 @@ sealed class AppForm : Form
         AutoScaleMode = AutoScaleMode.None;
         ReadState();
         dark = Get("theme", SystemIsDark() ? "dark" : "light") == "dark";
+        Texts.Chinese = Get("lang", Texts.Chinese ? "zh-TW" : "en") == "zh-TW";
         status.Dock = DockStyle.Fill;
         status.TextAlign = ContentAlignment.MiddleCenter;
-        status.Text = "Starting Agent Monitor…";
-        again.Text = "Try again";
+        status.Text = Texts.Say("Starting Agent Monitor…");
+        again.Text = Texts.Say("Try again");
         again.AutoSize = true;
         again.FlatStyle = FlatStyle.Flat;
         again.Padding = new Padding(8, 3, 8, 3);
@@ -330,6 +352,7 @@ sealed class AppForm : Form
         state["h"] = b.Height.ToString(CultureInfo.InvariantCulture);
         state["max"] = WindowState == FormWindowState.Maximized ? "1" : "0";
         state["theme"] = dark ? "dark" : "light";
+        state["lang"] = Texts.Chinese ? "zh-TW" : "en";
         if (web != null && loaded) state["zoom"] = web.ZoomFactor.ToString("0.###", CultureInfo.InvariantCulture);
         try
         {
@@ -445,7 +468,7 @@ sealed class AppForm : Form
         if (closing) return;
         if (problem != null)
         {
-            MessageBox.Show(this, "The window could not be set up: " + problem + "\n\nAgent Monitor opens in your browser instead.", "Agent Monitor", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, Texts.Say("The window could not be set up: {0}\n\nAgent Monitor opens in your browser instead.", problem), "Agent Monitor", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             if (await Reach()) Program.OpenOutside(settings.Url + "/" + page);
             Close();
             return;
@@ -505,9 +528,16 @@ sealed class AppForm : Form
             {
                 return;
             }
-            if (m != "theme:dark" && m != "theme:light") return;
-            dark = m == "theme:dark";
-            ApplyTheme();
+            if (m == "theme:dark" || m == "theme:light")
+            {
+                dark = m == "theme:dark";
+                ApplyTheme();
+            }
+            else if (m == "lang:zh-TW" || m == "lang:en")
+            {
+                Texts.Chinese = m == "lang:zh-TW";
+                again.Text = Texts.Say("Try again");
+            }
         };
         core.ContextMenuRequested += (s, e) =>
         {
@@ -558,13 +588,13 @@ sealed class AppForm : Form
         waiting = true;
         again.Visible = false;
         status.Visible = true;
-        status.Text = "Starting Agent Monitor…";
+        status.Text = Texts.Say("Starting Agent Monitor…");
         try
         {
             if (!await Reach())
             {
                 if (closing) return;
-                status.Text = "Agent Monitor is not running and could not be started.";
+                status.Text = Texts.Say("Agent Monitor is not running and could not be started.");
                 again.Visible = true;
                 again.BringToFront();
                 PlaceButton();

@@ -38,7 +38,7 @@ export async function startEdge() {
   for (let i = 0; i < 25 && !(await portFree(DEBUG_PORT)); i++) await sleep(200);
   if (!(await portFree(DEBUG_PORT))) throw new Error(`port ${DEBUG_PORT} is still in use`);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), PREFIX));
-  const edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', 'about:blank'], {
+  const edge = spawn(EDGE, ['--headless=new', `--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--lang=en-US', '--accept-lang=en-US', 'about:blank'], {
     stdio: 'ignore',
     detached: true,
   });

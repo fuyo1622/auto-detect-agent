@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
 import { checkGate, estimateCost, getPolicy } from './budget.ts';
@@ -98,8 +99,8 @@ export class EventBus {
 
 export interface NotifyPayload {
   kind: 'approval' | 'done' | 'limit';
-  title: string;
-  body: string;
+  title: Text;
+  body: Text;
   tag: string;
   url: string;
 }
@@ -626,7 +627,7 @@ export class Engine {
       this.d.notify?.({
         kind: 'done',
         title: status === 'complete' ? 'Reply ready' : 'Reply failed',
-        body: `${conv?.title ?? 'Conversation'} · ${run.profile.displayName}`,
+        body: { list: [conv ? { name: conv.title } : 'Conversation', { name: run.profile.displayName }] },
         tag: `ws:${run.conversationId}`,
         url: `/#c=${encodeURIComponent(run.conversationId)}`,
       });
@@ -850,7 +851,7 @@ export class Engine {
     this.d.notify?.({
       kind: 'approval',
       title: 'Approval needed',
-      body: `${redactText(req.title).slice(0, 140)} · ${conv.title}`,
+      body: { list: [{ action: redactText(req.title).slice(0, 140) }, { name: conv.title }] },
       tag: `perm:${conv.id}`,
       url: `/#c=${encodeURIComponent(conv.id)}`,
     });

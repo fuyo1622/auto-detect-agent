@@ -303,7 +303,7 @@ export class HostManager {
     const op = remoteOp(req.method, req.path);
     if (!op || op.link) throw new HostError(403, 'not_remote', 'That can only be done on the computer itself.');
     const status = this.links.get(id)?.state.status;
-    if (status === 'unauthorized' || status === 'incompatible' || status === 'identity_changed') throw new HostError(409, `host_${status}`, `${h.displayName}: ${this.links.get(id)?.state.problem ?? 'not available'}`);
+    if (status === 'unauthorized' || status === 'incompatible' || status === 'identity_changed') throw new HostError(409, `host_${status}`, `Can’t use ${h.displayName}: ${this.links.get(id)?.state.problem ?? 'not available'}`);
     if (status !== 'online') throw new HostError(503, 'host_offline', `${h.displayName} is offline. Nothing was sent.`);
     const token = await this.d.secrets.get(h.credentialRef);
     if (!token) throw new HostError(409, 'host_unauthorized', `The saved access to ${h.displayName} could not be read. Pair it again.`);

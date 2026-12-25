@@ -1,4 +1,5 @@
 import type { PushSubscription } from 'web-push';
+import { isLang, type Lang } from './i18n.ts';
 import type { NotifyPrefs, Settings } from './types.ts';
 import { readJsonFile, writeJsonAtomic } from './util.ts';
 
@@ -15,6 +16,8 @@ export interface Device {
   installationId?: string;
   /** This phone may also use the other computers this PC is paired with. Off unless turned on at the PC. */
   hosts?: boolean;
+  /** The language of its pages, for push messages. Missing: English. */
+  lang?: Lang;
   push?: { subscription: PushSubscription; prefs: NotifyPrefs; updatedAt: number };
 }
 
@@ -49,6 +52,7 @@ export class Store {
       settings: {
         keepAwake: loaded?.settings?.keepAwake ?? defaults.keepAwake,
         autoReconnect: loaded?.settings?.autoReconnect ?? defaults.autoReconnect,
+        ...(isLang(loaded?.settings?.language) ? { language: loaded.settings.language } : {}),
       },
       dismissed: loaded?.dismissed ?? {},
       stopped: loaded?.stopped ?? {},

@@ -127,6 +127,21 @@ that is part of Windows 11. It shows the same page a browser would; the service,
 - `scripts/window.ts` compiles it with the C# compiler that ships with Windows, and fetches Microsoft's WebView2 library
   from nuget.org in a pinned version with a pinned hash. Its license is packed next to it.
 
+## Languages
+
+English is the language of the code: every text is written in it, and the dictionary `web/i18n/zh-TW.js` gives the Chinese
+for it. `web/i18n/core.js` does the looking up, for the pages and for the PC (`src/i18n.ts`).
+
+- Pages: `` T`<p>Hello ${name}</p>` `` looks up "Hello {0}", so the values, which may be names or what an agent wrote, are never
+  translated. `tr('text')` is for plain texts.
+- The PC keeps sending English over the API, and the page that shows a message translates it (`fromPC`): two devices can use
+  different languages, and a paired computer of another version still makes sense. What is not in the dictionary stays
+  as it is. What an agent asks for goes through `action`, which only touches the first words ("Run …"), never the command.
+- Push messages, the tray icon and the messages of the installer have no page. The PC translates them itself, in the language that the phone or
+  the PC's own page reported (`POST /api/language`). Names in them are marked, so a conversation called "Closed" stays "Closed".
+- `scripts/i18n.ts` collects all texts from the source. `npm test` fails when one has no translation, when a translation
+  is left over, or when it fills in other values.
+
 ## Program updates
 
 `src/agents/updates.ts` knows each vendor's update command and where its newest version number is published.

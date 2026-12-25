@@ -1,5 +1,7 @@
 // Talking to the PC: JSON requests, file uploads, images, and the workspace's live event stream.
 // The phone's device token (from pairing) is sent as a Bearer token; the PC's own dashboard needs none.
+import { fromPC, T, tr } from '../i18n/index.js';
+
 export const TOKEN_KEY = 'agentMonitor.token';
 
 export function token() {
@@ -54,16 +56,16 @@ export async function settle(prefix, requestId) {
 /** The connection broke before the answer to a change came. It is never sent twice; the PC is asked about it. */
 async function lost(path, requestId) {
   const m = REMEMBERED.exec(path);
-  if (!m) throw new ApiError('Can’t reach the PC.', 0, 'offline');
+  if (!m) throw new ApiError(tr('Can’t reach the PC.'), 0, 'offline');
   for (const wait of [400, 1500, 4000]) {
     await new Promise((r) => setTimeout(r, wait));
     const s = await settle(m[1] ?? '', requestId);
     if (s?.state === 'done') return s.result ?? {};
-    if (s?.state === 'failed') throw new ApiError(s.error, s.status, s.code);
-    if (s?.state === 'not_received') throw new ApiError('The connection broke and it did not arrive. You can send it again.', 0, 'not_received');
-    if (s?.state === 'interrupted') throw new ApiError('The PC restarted while this was running. Check the conversation before you send it again.', 0, 'uncertain');
+    if (s?.state === 'failed') throw new ApiError(fromPC(s.error), s.status, s.code);
+    if (s?.state === 'not_received') throw new ApiError(tr('The connection broke and it did not arrive. You can send it again.'), 0, 'not_received');
+    if (s?.state === 'interrupted') throw new ApiError(tr('The PC restarted while this was running. Check the conversation before you send it again.'), 0, 'uncertain');
   }
-  throw new ApiError('Can’t reach the PC, so it is not certain that this arrived. It is checked as soon as the connection is back.', 0, 'uncertain', requestId);
+  throw new ApiError(tr('Can’t reach the PC, so it is not certain that this arrived. It is checked as soon as the connection is back.'), 0, 'uncertain', requestId);
 }
 
 export async function api(path, { method = 'GET', body } = {}) {
@@ -78,12 +80,21 @@ export async function api(path, { method = 'GET', body } = {}) {
     });
   } catch {
     if (requestId) return lost(path, requestId);
-    throw new ApiError('Can’t reach the PC.', 0, 'offline');
+    throw new ApiError(tr('Can’t reach the PC.'), 0, 'offline');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error || `The PC answered ${res.status}.`, res.status, data.code, data.requestId);
+  if (!res.ok) throw new ApiError(fromPC(data.error) || T`The PC answered ${res.status}.`, res.status, data.code, data.requestId);
+  if (Array.isArray(data?.profiles)) {
+    for (const p of data.profiles) {
+      if (p.displayName) [p.storedName, p.displayName] = [p.displayName, profileName(p.displayName)];
+      if (p.name) p.name = profileName(p.name); // in the usage list
+    }
+  }
   return data;
 }
+
+/** The first profile of an agent is named "Codex (your Codex login)" by the PC. Names that people gave stay as they are. */
+export const profileName = (name) => (/^(Claude Code|Codex|Antigravity) \(your \1 login\)$/.test(name) ? fromPC(name) : name);
 
 /** Sends a file as the raw request body. */
 export async function upload(path, file, onProgress) {
@@ -100,9 +111,9 @@ export async function upload(path, file, onProgress) {
         /* not JSON */
       }
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new ApiError(data.error || `The PC answered ${xhr.status}.`, xhr.status, data.code));
+      else reject(new ApiError(fromPC(data.error) || T`The PC answered ${xhr.status}.`, xhr.status, data.code));
     };
-    xhr.onerror = () => reject(new ApiError('Can’t reach the PC.', 0, 'offline'));
+    xhr.onerror = () => reject(new ApiError(tr('Can’t reach the PC.'), 0, 'offline'));
     xhr.send(file);
   });
 }
@@ -122,7 +133,7 @@ export async function blobUrl(path) {
 
 export async function download(path, filename) {
   const r = await fetch(path, { headers: headers() });
-  if (!r.ok) throw new ApiError(`The PC answered ${r.status}.`, r.status);
+  if (!r.ok) throw new ApiError(T`The PC answered ${r.status}.`, r.status);
   const url = URL.createObjectURL(await r.blob());
   const a = document.createElement('a');
   a.href = url;

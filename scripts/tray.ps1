@@ -70,53 +70,74 @@ $tray.Icon = $icons.off
 $tray.Text = 'Agent Monitor: starting'
 $tray.Visible = $true
 
+# In English until the agent answers: it sends these in the language of its pages.
+$script:texts = @{
+    gone      = 'Agent Monitor: not responding'
+    open      = 'Open Agent Monitor'
+    pair      = 'Pair a phone...'
+    log       = 'Open log'
+    remove    = 'Uninstall Agent Monitor...'
+    removeAsk = 'Remove Agent Monitor from this PC? It stops, and its shortcuts are removed. Your paired phone and settings are kept.'
+    quit      = 'Quit Agent Monitor'
+}
+
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$open = $menu.Items.Add('Open Agent Monitor')
+$open = $menu.Items.Add($texts.open)
 $open.Font = New-Object System.Drawing.Font($open.Font, [System.Drawing.FontStyle]::Bold)
 $open.add_Click({ Open-AgentMonitor })
-$pair = $menu.Items.Add('Pair a phone...')
+$pair = $menu.Items.Add($texts.pair)
 $pair.add_Click({ Open-AgentMonitor '#pc' })
 if ($LogPath) {
-    $log = $menu.Items.Add('Open log')
+    $log = $menu.Items.Add($texts.log)
     $log.add_Click({ if (Test-Path $LogPath) { Start-Process notepad.exe $LogPath } })
 }
 [void]$menu.Items.Add('-')
 if ($ExePath) {
-    $remove = $menu.Items.Add('Uninstall Agent Monitor...')
+    $remove = $menu.Items.Add($texts.remove)
     $remove.add_Click({
         $answer = [System.Windows.Forms.MessageBox]::Show(
-            'Remove Agent Monitor from this PC? It stops, and its shortcuts are removed. Your paired phone and settings are kept.',
+            $script:texts.removeAsk,
             'Agent Monitor', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { Start-Process -FilePath $ExePath -ArgumentList 'uninstall' }
     })
 }
-$quit = $menu.Items.Add('Quit Agent Monitor')
+$quit = $menu.Items.Add($texts.quit)
 $quit.add_Click({
     try { [void](Invoke-Agent '/api/admin/shutdown' 'POST') } catch { }
     $tray.Visible = $false
     [System.Windows.Forms.Application]::Exit()
 })
 $tray.ContextMenuStrip = $menu
+$items = @{ open = $open; pair = $pair; log = $log; remove = $remove; quit = $quit }
+
+function Set-Texts($said) {
+    foreach ($name in @($script:texts.Keys)) {
+        $text = [string]$said.$name
+        if (-not $text -or $text -eq $script:texts[$name]) { continue }
+        $script:texts[$name] = $text
+        if ($items[$name]) { $items[$name].Text = $text }
+    }
+}
 $tray.add_MouseClick({ param($sender, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Open-AgentMonitor } })
 
 $script:known = @{}
 $script:failures = 0
 
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 4000
+$timer.Interval = 300
 $timer.add_Tick({
     if ($AgentPid -gt 0 -and -not (Get-Process -Id $AgentPid -ErrorAction SilentlyContinue)) {
         $tray.Visible = $false
         [System.Windows.Forms.Application]::Exit()
         return
     }
+    $timer.Interval = 4000
     try {
         $s = Invoke-Agent '/api/summary'
         $script:failures = 0
         $tray.Icon = $icons[[string]$s.level]
-        $text = "Agent Monitor: $($s.live) running"
-        if ($s.problems.Count -gt 0) { $text += ", $($s.problems.Count) need attention" }
-        if ($s.awake) { $text += ' (awake)' }
+        Set-Texts $s.texts
+        $text = [string]$s.texts.tip
         if ($text.Length -gt 63) { $text = $text.Substring(0, 63) }
         $tray.Text = $text
 
@@ -134,7 +155,7 @@ $timer.add_Tick({
         $script:failures++
         if ($script:failures -ge 2) {
             $tray.Icon = $icons.off
-            $tray.Text = 'Agent Monitor: not responding'
+            $tray.Text = $script:texts.gone
         }
     }
 })

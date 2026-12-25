@@ -1,6 +1,6 @@
 // Service worker: offline app shell, push notifications, notification taps.
-const CACHE = 'agent-monitor-v3';
-const SHELL = ['/', '/app.js', '/app.css', '/ws/main.js', '/ws/hosts.js', '/ws/api.js', '/ws/markdown.js', '/ws/ws.css', '/manifest.webmanifest', '/icons/apple-touch-icon.png', '/icons/icon-192.png', '/icons/badge-72.png'];
+const CACHE = 'agent-monitor-v4';
+const SHELL = ['/', '/app.js', '/app.css', '/ws/main.js', '/ws/hosts.js', '/ws/api.js', '/ws/markdown.js', '/ws/ws.css', '/i18n/index.js', '/i18n/core.js', '/i18n/zh-TW.js', '/manifest.webmanifest', '/icons/apple-touch-icon.png', '/icons/icon-192.png', '/icons/badge-72.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}));

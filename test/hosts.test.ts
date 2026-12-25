@@ -419,7 +419,7 @@ test('administration stays on B, also for someone who has the token and skips A'
   const p = await profileOn(B, 'codex');
   const forbidden: [string, string, unknown?][] = [
     ['POST', '/api/ws/profiles', { providerId: 'openai-api', displayName: 'x' }], ['PATCH', `/api/ws/profiles/${p.id}`, { settings: { apiEnabled: true }, confirm: true, admin: true }], ['PUT', `/api/ws/profiles/${p.id}/key`, { key: 'sk-12345678' }],
-    ['POST', `/api/ws/profiles/${p.id}/login`], ['PATCH', '/api/ws/policy', {}], ['GET', '/api/ws/audit'], ['GET', '/api/admin/devices'], ['POST', '/api/admin/pairing'], ['POST', '/api/admin/shutdown'], ['PATCH', '/api/settings', { keepAwake: 'always' }],
+    ['POST', `/api/ws/profiles/${p.id}/login`], ['PATCH', '/api/ws/policy', {}], ['GET', '/api/ws/audit'], ['GET', '/api/admin/devices'], ['POST', '/api/admin/pairing'], ['POST', '/api/admin/shutdown'], ['PATCH', '/api/settings', { keepAwake: 'always' }], ['POST', '/api/language', { language: 'zh-TW' }],
     ['POST', '/api/agents/codex/update'], ['POST', '/api/apps/claude-desktop/restart'], ['GET', '/api/hosts'], ['POST', '/api/hosts/probe', { endpoint: endpoint() }], ['GET', '/api/events'],
   ];
   for (const [m, path, body] of forbidden) {

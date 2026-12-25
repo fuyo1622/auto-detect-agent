@@ -55,7 +55,7 @@ const env = {
   ...process.env,
   AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'),
   AM_WINDOW_LINKS: LINKS,
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}`,
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT} --lang=en-US --accept-lang=en-US`,
   ...(EXE ? { LOCALAPPDATA: LOCAL } : {}),
 };
 const [program, ...first] = EXE ? [EXE] : [process.execPath, path.join(ROOT, 'src', 'main.ts')];
@@ -106,7 +106,10 @@ try {
   win = run();
   let page;
   ({ browser, page } = await attach());
-  await page.waitFor(`!!document.querySelector('#ws-input')`, 20000);
+  await page.waitFor(`!!document.querySelector('#ws-input')`, 20000).catch(async (e) => {
+    const shows = await page.evaluate(`({ url: location.href, state: document.readyState, body: document.body?.className, text: document.body?.innerText.slice(0, 300) })`).catch((x) => String(x));
+    throw new Error(`${e.message}; it shows ${JSON.stringify(shows)}; ${page.consoleErrors.join(' ; ')}`);
+  });
   check('the page is shown in a window of its own', (await until(() => windowTitle(win.pid))) === 'Agent Monitor', windowTitle(win.pid));
   check('it is the PC’s own page, with the PC’s rights', await page.evaluate(`fetch('/api/whoami').then(r => r.json()).then(w => w.admin === true)`));
   check('its web data is kept with Agent Monitor, not in a browser’s profile', fs.existsSync(path.join(DATA, 'window', 'webview', 'EBWebView')));
@@ -165,6 +168,20 @@ try {
   await page.waitFor(`!!document.querySelector('input[name=ws-theme][value=dark]')`);
   await page.evaluate(`document.querySelector('input[name=ws-theme][value=dark]').click(), true`);
   await page.waitFor(`document.documentElement.getAttribute('data-theme') === 'dark'`);
+  // In Chinese, until it is open again below.
+  const pick = async (lang) => {
+    await page.evaluate(`location.hash = '#settings', true`);
+    await page.waitFor(`!!document.querySelector('input[name=ws-language][value=${lang}]')`);
+    await page.evaluate(`setTimeout(() => document.querySelector('input[name=ws-language][value=${lang}]').click(), 50), true`);
+    await page.waitFor(`document.documentElement.lang.startsWith('${lang.slice(0, 2)}') && !!document.querySelector('#ws-side .ws-side-nav')`, 20000);
+  };
+  const tip = () => fetch(`${ADMIN}/api/summary`).then((r) => r.json()).then((s) => s.texts.tip);
+  await pick('zh-TW');
+  await page.evaluate(`location.hash = '#accounts', true`);
+  check('the page is in Chinese', await page.waitFor(`/代理與帳號/.test(document.querySelector('#ws-main')?.innerText) && /工作區/.test(document.querySelector('#ws-side')?.innerText)`));
+  const left = await page.evaluate(`import('/i18n/index.js').then((m) => [...m.missing].filter((t) => !/^(Fake |ChatGPT |Claude (Pro|Max))/.test(t)))`);
+  check('nothing on it is left without a translation', left.length === 0, left.join(' | '));
+  check('the tray icon follows', /執行中/.test(await until(async () => /執行中/.test(await tip()) && tip())), await tip());
   check('no errors in the page console', page.consoleErrors.length === 0, page.consoleErrors.join(' ; '));
   await sleep(300);
   browser.close();
@@ -172,6 +189,7 @@ try {
   check('it closes when asked, and is gone by then', closing?.code === 0 && win.exitCode === 0, JSON.stringify(closing));
   check('the app keeps running without it', await answers());
   check('it remembers its size and that the page is dark', saved().theme === 'dark' && Number(saved().w) > 300, JSON.stringify(saved()));
+  check('and that it is in Chinese, for its own messages', saved().lang === 'zh-TW', JSON.stringify(saved()));
   check('closing it when it is not open does nothing', (await ended(run('--close')))?.code === 0);
   fs.writeFileSync(STATE, fs.readFileSync(STATE, 'utf8').replace(/^w=.*$/m, 'w=1000').replace(/^h=.*$/m, 'h=700'));
   await until(async () => !(await debugging()));
@@ -180,6 +198,9 @@ try {
   await page.waitFor(`!!document.querySelector('#ws-side .ws-side-nav')`, 20000); // the page's script has run
   const size = await page.evaluate(`({ w: Math.round(innerWidth * devicePixelRatio), inner: innerWidth, outer: outerWidth, ratio: devicePixelRatio, dark: document.documentElement.getAttribute('data-theme') })`);
   check('it opens in that size, with the page’s settings', size.w > 940 && size.w <= 1000 && size.dark === 'dark', JSON.stringify(size));
+  check('and in Chinese', await page.evaluate(`document.documentElement.lang === 'zh-Hant-TW' && /工作區/.test(document.querySelector('#ws-side').textContent)`)); // hidden in a window this narrow
+  await pick('en');
+  check('English again when that is picked', (await page.waitFor(`/Workspace/.test(document.querySelector('#ws-side')?.textContent)`)) && /running/.test((await until(async () => /running/.test(await tip()) && tip())) || ''), await tip());
   browser.close();
 
   step('with the app stopped');

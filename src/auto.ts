@@ -43,7 +43,7 @@ export class AutoReconnect {
       this.log.info('auto-reconnecting', s.title);
       void this.actions.session(s.key, 'reconnect', { by: 'auto-reconnect' }).then((r) => {
         void this.notifier.send('problems', {
-          title: s.title,
+          title: { name: s.title },
           body: r.ok ? 'Remote Control was lost, so it was reopened in Windows Terminal.' : `Auto-reconnect failed: ${r.message}`,
           tag: s.key,
           url: sessionUrl(s),

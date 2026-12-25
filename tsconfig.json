@@ -10,6 +10,8 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
+    "allowJs": true,
+    "checkJs": false,
     "skipLibCheck": true
   },
   "include": ["src", "test", "scripts/*.ts"]

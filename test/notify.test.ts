@@ -226,6 +226,20 @@ test('wake-up and back-online messages summarize the sessions', async () => {
   }
 });
 
+test('each phone gets its messages in its own language; names stay as they are', async () => {
+  phone('en');
+  phone('zh').lang = 'zh-TW';
+  const to = (name: string) => sent.find((x) => x.device.endsWith(name))!.payload;
+  await notifier.send('system', problemPayload(problem('dead', 0, { title: 'Closed', detail: 'Stopped while it was working' })));
+  assert.deepEqual([to('-en').title, to('-en').body], ['Closed', 'Stopped unexpectedly. Stopped while it was working']);
+  assert.deepEqual([to('-zh').title, to('-zh').body], ['Closed', '意外停止。執行到一半時停止了']);
+  sent.length = 0;
+  notifier.onAgentRemote({ id: 'codex', name: 'Codex', from: 'on', to: 'error', detail: 'Remote control has an error. Turn it off and on again.', expected: false });
+  await settle();
+  assert.equal(to('-en').body, 'It was on and now has an error. Remote control has an error. Turn it off and on again.');
+  assert.deepEqual([to('-zh').title, to('-zh').body], ['Codex 遠端控制已停止', '原本已開啟，現在發生錯誤。遠端控制發生錯誤。請關閉後再重新開啟。']);
+});
+
 test('notification text for each problem', () => {
   assert.equal(problemPayload(problem('dead', 0)).body, 'Stopped unexpectedly. detail dead');
   assert.equal(problemPayload(problem('rc-lost', 0)).body, 'Remote Control lost. detail rc-lost');

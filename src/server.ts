@@ -9,6 +9,7 @@ import type { Agents } from './agents/registry.ts';
 import type { KeepAwake } from './awake.ts';
 import type { Config } from './config.ts';
 import type { Logger } from './log.ts';
+import { isLang, speak, systemLang } from './i18n.ts';
 import type { Monitor } from './monitor.ts';
 import type { Notifier } from './notify.ts';
 import type { Pairing } from './pairing.ts';
@@ -240,6 +241,7 @@ export class Servers {
       r('GET', /^\/api\/whoami$/, 'any', (c) => ({
         admin: c.admin,
         device: c.device ? publicDevice(c.device) : undefined,
+        language: c.device ? (c.device.lang ?? 'en') : (d.store.data.settings.language ?? systemLang()),
         host: os.hostname(),
         version: d.version,
         platform: `${os.platform()} ${os.release()}`,
@@ -311,6 +313,15 @@ export class Servers {
         d.monitor.refreshSoon(0);
         return s;
       }),
+      // The language of the page that asks: push messages to that phone, and on the PC the tray icon, use the same.
+      r('POST', /^\/api\/language$/, 'any', (c) => {
+        const lang = c.body?.language;
+        if (!isLang(lang)) throw new HttpError(400, 'That language is not available.');
+        if (c.device) c.device.lang = lang;
+        else d.store.data.settings.language = lang;
+        d.store.saveNow();
+        return { language: lang };
+      }),
       r('GET', /^\/api\/push\/key$/, 'any', () => ({ publicKey: d.notifier.publicKey })),
       r('POST', /^\/api\/push\/subscribe$/, 'device', (c) => {
         const sub = c.body?.subscription as PushSubscription | undefined;
@@ -331,8 +342,8 @@ export class Servers {
         // Point the test at a real session, so tapping it also checks that alerts open the right session.
         const s = d.monitor.sessions[0];
         const payload = s
-          ? { title: 'Agent Monitor', body: `Test notification from ${os.hostname()}. Tap it to open “${s.title}”.`, tag: 'test', url: `/#s=${encodeURIComponent(s.key)}` }
-          : { title: 'Agent Monitor', body: `Test notification from ${os.hostname()}.`, tag: 'test', url: '/' };
+          ? { title: { name: 'Agent Monitor' }, body: `Test notification from ${os.hostname()}. Tap it to open “${s.title}”.`, tag: 'test', url: `/#s=${encodeURIComponent(s.key)}` }
+          : { title: { name: 'Agent Monitor' }, body: `Test notification from ${os.hostname()}.`, tag: 'test', url: '/' };
         const result = c.device ? await d.notifier.send('system', payload, c.device) : await d.notifier.send('system', payload);
         if (!result.sent && !result.failed) throw new HttpError(400, c.device ? 'Notifications are not turned on for this phone.' : 'No phone has notifications turned on.');
         return result;
@@ -408,19 +419,33 @@ export class Servers {
     return ok;
   }
 
+  /** For the tray icon, with its texts in the language of this PC. */
   private summary() {
     const sessions = this.d.monitor.sessions;
     const problems = sessions.filter((s) => PROBLEM_HEALTHS.has(s.health));
     const severe = problems.some((s) => s.health === 'dead' || s.health === 'rc-lost');
+    const { fromPC } = speak(this.d.store.data.settings.language ?? systemLang());
+    const live = sessions.filter((s) => s.alive).length;
+    const tip = `Agent Monitor: ${live} running${problems.length ? `, ${problems.length} need attention` : ''}`;
     return {
       total: sessions.length,
-      live: sessions.filter((s) => s.alive).length,
+      live,
       working: sessions.filter((s) => s.health === 'working').length,
       waiting: sessions.filter((s) => s.health === 'waiting').length,
-      problems: problems.map((s) => ({ key: s.key, title: s.title, health: s.health, detail: s.detail })),
+      problems: problems.map((s) => ({ key: s.key, title: s.title, health: s.health, detail: fromPC(s.detail) })),
       level: severe ? 'bad' : problems.length ? 'warn' : 'ok',
       awake: this.d.awake.active,
       publicUrl: this.d.cfg.publicUrl || this.d.tailscale.status.url,
+      texts: {
+        tip: fromPC(this.d.awake.active ? `${tip} (awake)` : tip),
+        gone: fromPC('Agent Monitor: not responding'),
+        open: fromPC('Open Agent Monitor'),
+        pair: fromPC('Pair a phone...'),
+        log: fromPC('Open log'),
+        remove: fromPC('Uninstall Agent Monitor...'),
+        removeAsk: fromPC('Remove Agent Monitor from this PC? It stops, and its shortcuts are removed. Your paired phone and settings are kept.'),
+        quit: fromPC('Quit Agent Monitor'),
+      },
     };
   }
 

@@ -232,6 +232,29 @@ test('phone port: a code works once; wrong codes are refused', async () => {
   assert.notEqual(stored.tokenHash, ok.json.token, 'only a hash of the token is stored');
 });
 
+test('language: each phone has its own, and the PC one for its tray icon', async () => {
+  const auth = { Authorization: `Bearer ${await pairPhone('Chinese iPhone')}` };
+  assert.equal((await request(PHONE, 'GET', '/api/whoami', { headers: auth })).json.language, 'en', 'as before, until its page says something else');
+  assert.equal((await request(PHONE, 'POST', '/api/language', { headers: auth, body: { language: 'zh-TW' } })).status, 200);
+  assert.equal((await request(PHONE, 'GET', '/api/whoami', { headers: auth })).json.language, 'zh-TW');
+  assert.equal(store.data.devices.find((d) => d.name === 'Chinese iPhone')!.lang, 'zh-TW');
+  assert.equal((await request(PHONE, 'POST', '/api/language', { headers: auth, body: { language: '../x' } })).status, 400);
+  assert.equal((await request(PHONE, 'POST', '/api/language', { body: { language: 'en' } })).status, 401);
+
+  const set = (language: string) => request(ADMIN, 'POST', '/api/language', { headers: H, body: { language } });
+  const texts = async () => (await request(ADMIN, 'GET', '/api/summary')).json.texts;
+  assert.equal(store.data.settings.language, undefined, 'a phone does not change the language of the PC');
+  await set('en');
+  assert.match((await texts()).tip, /^Agent Monitor: \d+ running/);
+  await set('zh-TW');
+  const zh = await texts();
+  assert.match(zh.tip, /^Agent Monitor：\d+ 個執行中/);
+  assert.equal(zh.open, '開啟 Agent Monitor');
+  assert.ok(Object.values(zh).every((s) => /\p{Script=Han}/u.test(String(s))), JSON.stringify(zh));
+  assert.equal(new Store(path.join(dir, 'state.json'), cfg.defaults).data.settings.language, 'zh-TW', 'written to disk');
+  delete store.data.settings.language;
+});
+
 test('phone port: a paired phone sees the state and can run actions as itself', async () => {
   const token = await pairPhone('Work iPhone');
   const auth = { Authorization: `Bearer ${token}` };

@@ -18,7 +18,6 @@ import { AnthropicAdapter } from '../src/workspace/adapters/anthropic.ts';
 import { OpenAICompatAdapter } from '../src/workspace/adapters/openai-compat.ts';
 import type { RunInput } from '../src/workspace/adapters/types.ts';
 import type { AgentEvent, Profile } from '../src/workspace/types.ts';
-// @ts-expect-error: a browser module without types
 import { renderMarkdown } from '../web/ws/markdown.js';
 import { tempDir } from './helpers.ts';
 

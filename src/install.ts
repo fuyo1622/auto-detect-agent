@@ -241,7 +241,7 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
   const running = await waitForAgent(cfg.adminPort, 30000); // by then the window is unpacked
   const app = fs.existsSync(cfg.paths.windowExe) ? cfg.paths.windowExe : INSTALLED_EXE;
   await writeShortcut({ AM_EXE: app, AM_DIR: path.dirname(app) });
-  if (!running) throw new Error('Agent Monitor did not start. See the log in ' + path.join(HOME, 'data', 'agent.log'));
+  if (!running) throw new Error(`Agent Monitor did not start. See the log in ${path.join(HOME, 'data', 'agent.log')}`);
   // With Tailscale already signed in, turn on the phone address right away (only your own devices can open it).
   const serve = await adminPost(cfg.adminPort, '/api/admin/tailscale/serve').catch(() => undefined);
   if (serve?.ok) say(serve.message);

@@ -1,7 +1,7 @@
 # Roadmap
 
-What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0), and
-the app's own window (0.8.0).
+What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0),
+the app's own window (0.8.0), and Traditional Chinese (0.9.0).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 
@@ -27,7 +27,7 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 - **More providers:** Gemini, Ollama and other OpenAI-compatible servers. The adapter interface and the
   OpenAI-compatible adapter are the starting point.
 - **Codex questions with options** (`requestUserInput`) and MCP forms: shown as a notice today.
-- **Translations.** The interface is English; its texts are still inside the page scripts.
+- **More languages.** One file like `web/i18n/zh-TW.js` each; the pages and the push messages take it from there.
 - **Automatic checkpoint choice** when a conversation gets long, with the same preview and consent as today.
 
 ## Not planned
