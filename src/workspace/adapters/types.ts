@@ -1,11 +1,10 @@
 // The contract between the workspace engine and one provider integration.
 // A run is one user turn: the adapter streams normalized AgentEvents and asks for permissions through callbacks.
 // Interrupting is aborting the signal; each adapter does it the way its provider supports.
+import type { ModelOption } from '../../types.ts';
 import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, RateLimitSnapshot } from '../types.ts';
 
-export interface ModelInfo {
-  id: string;
-  label: string;
+export interface ModelInfo extends ModelOption {
   isDefault?: boolean;
   images?: boolean;
 }
@@ -43,6 +42,8 @@ export interface RunInput {
   profile: Profile;
   mode: Mode;
   model?: string;
+  /** Thinking level. Undefined: the provider's own default for the model. */
+  effort?: string;
   /** Agent mode: the authorized project folder. Chat mode: an empty scratch folder owned by the workspace. */
   cwd: string;
   /** The user's message, with any handoff context already in front of it. */

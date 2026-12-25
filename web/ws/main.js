@@ -6,6 +6,7 @@
 import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
 import { esc, renderMarkdown } from './markdown.js';
+import { chosenLevel, keepLevel, levelName, levelsOf } from '../efforts.js';
 import { action, choose, chosen, fromPC, LANGUAGES, LOCALE, note, reason, T, tr } from '../i18n/index.js';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -76,7 +77,7 @@ const W = {
   attachments: [],
   stick: true,
   conn: 'connecting',
-  newForm: { profileId: '', mode: 'chat', folder: '', model: '' },
+  newForm: { profileId: '', mode: 'chat', folder: '', model: '', effort: '' },
   importResult: null,
 };
 
@@ -271,7 +272,7 @@ async function viewHost(key, then = {}) {
   });
   W.statuses.clear();
   W.models.clear();
-  W.newForm = { profileId: '', mode: 'chat', folder: '', model: '' };
+  W.newForm = { profileId: '', mode: 'chat', folder: '', model: '', effort: '' };
   if (key && ['import', 'hosts', 'active'].includes(W.view)) W.view = 'chat';
   if (then.view) W.view = then.view;
   W.boot = { profiles: [], providers: W.boot?.providers ?? [], projects: [], programs: [], runs: [] };
@@ -912,6 +913,7 @@ function chatHeaderHtml() {
   const c = W.conv.conversation;
   const p = profileById(c.activeProfileId);
   const imported = c.source.startsWith('import:');
+  const sel = chosenLevel(W.models.get(c.activeProfileId) ?? [], c.model, c.effort);
   return T`
     <button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button>
     <input class="ws-title" id="ws-title" value="${esc(convTitle(c.title))}" aria-label="Conversation title" maxlength="200">
@@ -919,7 +921,7 @@ function chatHeaderHtml() {
     ${hostTag()}
     <button class="ws-mode ${c.mode === 'agent' ? 'agent' : 'chat'}" data-w="mode" title="${c.mode === 'agent' ? T`Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : tr('Chat mode: no commands, no file changes. Click to switch to agent mode.')}">
       ${c.mode === 'agent' ? T`Agent · ${esc(shortPath(c.workingDir))}` : tr('Chat')}</button>
-    <button class="ws-prof" data-w="switch" title="Switch to another profile or model">${profileLabel(p, c.model)}</button>
+    <button class="ws-prof" data-w="switch" title="Switch to another profile or model">${profileLabel(p, [sel.model, sel.effort && levelName(sel.effort)].filter(Boolean).join(' · '))}</button>
     <button class="ws-icon-btn" data-w="menu" aria-label="More actions" aria-haspopup="menu">${ICON.dots}</button>
     <button class="ws-icon-btn" data-w="panel" aria-label="Toggle side panel (Ctrl+/)" aria-pressed="${W.panelOpen}">${ICON.panel}</button>`;
 }
@@ -950,7 +952,7 @@ function messageHtml(m) {
   else if (m.role === 'assistant') {
     const u = m.usage;
     const usage = u ? T`<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? tr(', cost reported by the provider') : tr(', cost estimated from your prices')) : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered ? tr(' (API-equivalent, not billed on a plan)') : ''}` : ''}</span>` : '';
-    meta = `${logo(m.providerId ?? p?.providerId)}<span>${esc(p?.displayName ?? PROVIDER_NAME[m.providerId] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
+    meta = `${logo(m.providerId ?? p?.providerId)}<span>${esc(p?.displayName ?? PROVIDER_NAME[m.providerId] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}${m.effort ? ` · ${esc(levelName(m.effort))}` : ''}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
   } else meta = '';
   const status = m.status === 'streaming' ? T`<span class="ws-typing" aria-label="Writing">●●●</span>` : m.status === 'interrupted' ? T`<span class="ws-tag">Interrupted</span>` : m.status === 'error' ? T`<span class="ws-tag bad">Failed</span>` : '';
   const body = m.content.map((b, i) => blockHtml(m, b, i)).join('');
@@ -1113,13 +1115,22 @@ function composerHtml(isNew = false) {
   </form>`;
 }
 
+/** The options of a thinking level select. `line` says what it is, where no label does. */
+function levelOptions(levels, effort, line = (x) => x) {
+  const byDefault = levels.byDefault ? T`default (${levelName(levels.byDefault)})` : tr('default');
+  return `<option value="">${esc(line(byDefault))}</option>${[...levels.efforts, ...(effort && !levels.efforts.includes(effort) ? [effort] : [])]
+    .map((e) => `<option value="${esc(e)}" ${e === effort ? 'selected' : ''}>${esc(line(levelName(e)))}</option>`)
+    .join('')}`;
+}
+
 function composerBarHtml(isNew = false) {
   const c = W.conv?.conversation;
   const pid = c?.activeProfileId ?? W.newForm.profileId;
   const p = profileById(pid);
   const running = c && runOf(c.id);
   const models = W.models.get(pid) ?? [];
-  const model = c ? c.model ?? '' : W.newForm.model;
+  const { model, effort } = chosenLevel(models, c ? c.model : W.newForm.model, c ? c.effort : W.newForm.effort);
+  const levels = levelsOf(models, model);
   const canImg = p?.capabilities?.images;
   const status = W.statuses.get(pid);
   const warn = !p
@@ -1139,6 +1150,8 @@ function composerBarHtml(isNew = false) {
       ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === model ? 'selected' : ''}>${esc(fromPC(m.label) || m.id)}${m.isDefault ? tr(' (default)') : ''}</option>`).join('')}
       ${model && !models.some((m) => m.id === model) ? `<option value="${esc(model)}" selected>${esc(model)}</option>` : ''}
     </select>
+    ${levels.efforts.length || effort ? T`<label class="ws-sr" for="ws-effort">Thinking level</label>
+    <select id="ws-effort" class="ws-select sm" data-w-change="${isNew ? 'new-effort' : 'effort'}" title="How long the model thinks before it answers. More thinking uses more of the plan.">${levelOptions(levels, effort, (x) => T`Thinking: ${x}`)}</select>` : ''}
     ${warn ? `<span class="ws-warn-text" title="${esc(warn)}">${esc(warn)}</span>` : T`<span class="ws-grow"></span>`}
     ${running
       ? T`${p?.capabilities?.steer ? T`<button type="button" class="ws-btn" data-w="steer" title="Send this to the running turn">Add to turn</button>` : ''}<button type="button" class="ws-btn danger" data-w="stop" title="Stop (Esc)">Stop</button>`
@@ -1187,7 +1200,7 @@ async function send() {
     if (!id) {
       const f = W.newForm;
       if (f.mode === 'agent' && !f.folder) throw new Error(tr('Choose the folder the agent works in.'));
-      const conv = await api(at('/api/ws/conversations', key), { method: 'POST', body: { profileId: f.profileId || undefined, mode: f.mode, workingDir: f.mode === 'agent' ? f.folder : undefined, model: f.model || undefined } });
+      const conv = await api(at('/api/ws/conversations', key), { method: 'POST', body: { profileId: f.profileId || undefined, mode: f.mode, workingDir: f.mode === 'agent' ? f.folder : undefined, model: f.model || undefined, effort: f.effort || undefined } });
       store.set('ws.draft.new', null);
       id = conv.id;
       store.set(currentKey(key), id);
@@ -1338,6 +1351,9 @@ function panelBody() {
   if (W.panel === 'session') {
     const cur = W.conv.sessions.filter((s) => s.status !== 'closed').pop();
     const caps = p?.capabilities ?? {};
+    const models = W.models.get(c.activeProfileId) ?? [];
+    const sel = chosenLevel(models, c.model, c.effort);
+    const levels = levelsOf(models, sel.model);
     const capList = Object.entries(CAPS).map(([k, label]) => `<span class="ws-cap ${caps[k] ? 'yes' : 'no'}">${label}</span>`).join('');
     return T`<dl class="ws-dl">
       ${multi() ? T`<dt>Runs on</dt><dd>${esc(hostName())}</dd>` : ''}
@@ -1345,7 +1361,8 @@ function panelBody() {
       <dt>Provider</dt><dd>${esc(PROVIDER_NAME[p?.providerId] ?? '—')}</dd>
       <dt>Billing</dt><dd>${esc(fromPC(p?.billingLabel) ?? '—')}${st?.billing && st.billing !== 'unknown' && p && st.billing !== p.billingType ? T` <span class="ws-tag bad">login bills ${esc(BILLING[st.billing] ?? st.billing)}</span>` : ''}</dd>
       <dt>Login</dt><dd>${st ? (st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown')) : '…'}${st?.problem ? `<div class="ws-small ws-bad">${esc(fromPC(st.problem))}</div>` : ''}</dd>
-      <dt>Model</dt><dd>${esc(c.model || tr('Default'))}</dd>
+      <dt>Model</dt><dd>${esc(sel.model || tr('Default'))}</dd>
+      ${levels.efforts.length || sel.effort ? T`<dt>Thinking level</dt><dd>${esc(sel.effort ? levelName(sel.effort) : levels.byDefault ? T`Default (${levelName(levels.byDefault)})` : tr('Default'))}</dd>` : ''}
       <dt>Mode</dt><dd>${c.mode === 'agent' ? T`Agent in <code>${esc(c.workingDir)}</code>` : tr('Chat')}</dd>
       <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : T`<span class="ws-muted">Not started yet</span>`}</dd>
       <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(SESSION_STATUS[s.status] ?? s.status)}${s.seedChars ? T` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : T`<span class="ws-muted">None</span>`}</dd>
@@ -1463,7 +1480,7 @@ function useProjectProfile(folder) {
   const prof = pr?.defaultProfileId && profileById(pr.defaultProfileId);
   if (!prof || !prof.enabled || prof.id === W.newForm.profileId || !prof.capabilities?.agent) return false;
   W.newForm.profileId = prof.id;
-  W.newForm.model = '';
+  W.newForm.model = W.newForm.effort = '';
   void loadModels(prof.id);
   return true;
 }
@@ -1748,20 +1765,31 @@ function renderModal() {
   el.innerHTML = `<div class="ws-backdrop" data-w="modal-close"></div><div class="ws-modal ${m.type === 'menu' ? 'menu' : ''}" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">${body}</div>`;
 }
 
+function switchLevelHtml(m) {
+  const models = W.models.get(m.toProfileId) ?? [];
+  const { model, effort } = chosenLevel(models, m.model, m.effort);
+  const levels = levelsOf(models, model);
+  if (!levels.efforts.length) return '';
+  return T`<div class="ws-field"><label class="ws-label" for="ws-sw-effort">Thinking level</label>
+      <select id="ws-sw-effort" class="ws-select" data-w-change="sw-effort">${levelOptions(levels, effort, (x) => x.charAt(0).toUpperCase() + x.slice(1))}</select></div>`;
+}
+
 function switchModalHtml(m) {
   const profiles = offered(W.boot.profiles ?? [], m.toProfileId);
   const pv = m.preview;
   const to = profileById(m.toProfileId);
   const models = W.models.get(m.toProfileId) ?? [];
   const needsCheck = pv && (pv.crossProvider || pv.crossAccount);
+  const { model } = chosenLevel(models, m.model, m.effort);
   return T`<h2 id="ws-modal-title">Switch profile or model</h2>
     <div class="ws-field"><label class="ws-label" for="ws-sw-profile">Continue with</label>
       <select id="ws-sw-profile" class="ws-select" data-w-change="sw-profile">
         ${profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(fromPC(p.billingLabel))}</option>`).join('')}
       </select></div>
     <div class="ws-field"><label class="ws-label" for="ws-sw-model">Model</label>
-      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === m.model ? 'selected' : ''}>${esc(fromPC(x.label) || x.id)}</option>`).join('')}</select></div>
-    ${!pv ? T`<p class="ws-muted">Preparing what would be sent…</p>` : pv.strategy === 'native' ? T`<p>Same profile: the conversation continues in its own session. Only the model changes.</p>` : T`
+      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === model ? 'selected' : ''}>${esc(fromPC(x.label) || x.id)}</option>`).join('')}</select></div>
+    <div id="ws-sw-level">${switchLevelHtml(m)}</div>
+    ${!pv ? T`<p class="ws-muted">Preparing what would be sent…</p>` : pv.strategy === 'native' ? T`<p>Same profile: the conversation continues in its own session. Only the model and the thinking level change.</p>` : T`
       <div class="ws-field"><span class="ws-label">What the new session gets</span>
         <div class="ws-seg" role="radiogroup">${pv.strategies.filter((s) => s !== 'native').map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="ws-sw-strategy" value="${esc(s)}" ${pv.strategy === s ? 'checked' : ''} data-w-change="sw-strategy"> ${s === 'replay' ? tr('Recent conversation') : tr('Checkpoint summary')}</label>`).join('')}</div>
       </div>
@@ -1838,7 +1866,7 @@ async function act(fn, el) {
 
 async function openSwitch() {
   const c = W.conv.conversation;
-  const m = { type: 'switch', toProfileId: c.activeProfileId ?? defaultProfile()?.id, model: c.model ?? '', preview: null, text: null };
+  const m = { type: 'switch', toProfileId: c.activeProfileId ?? defaultProfile()?.id, model: c.model ?? '', effort: c.effort ?? '', preview: null, text: null };
   openModal(m);
   void loadModels(m.toProfileId).then(() => W.modal === m && renderModal());
   await refreshPreview(m);
@@ -1863,10 +1891,11 @@ async function switchGo(el) {
   const pv = m.preview;
   const text = $('#ws-sw-text')?.value;
   if (pv.strategy !== 'native' && (pv.crossProvider || pv.crossAccount) && !$('#ws-sw-consent')?.checked) return toast(tr('Tick the box to confirm sending this content.'), 'warn');
+  const { model, effort } = chosenLevel(W.models.get(m.toProfileId) ?? [], m.model, m.effort);
   await act(async () => {
-    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy: pv.strategy, text, model: m.model || undefined, confirm: true } });
+    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy: pv.strategy, text, model: model || undefined, effort: effort || undefined, confirm: true } });
     closeModal();
-    toast(pv.strategy === 'native' ? tr('Model changed.') : tr('Switched. The context goes with your next message.'));
+    toast(pv.strategy === 'native' ? tr('Changed. It applies to your next message.') : tr('Switched. The context goes with your next message.'));
   }, el);
 }
 
@@ -2470,14 +2499,26 @@ document.addEventListener('change', async (e) => {
       await movePreview(W.modal, el.value);
       break;
     case 'model':
-      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { model: el.value || null } }));
+    case 'effort': {
+      // Always the two together, as they show on the page: a level only means something with its model.
+      const model = $('#ws-model').value;
+      const models = W.models.get(W.conv.conversation.activeProfileId) ?? [];
+      const effort = keepLevel(models, model, $('#ws-effort')?.value);
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { model: model || null, effort: effort || null } }));
       break;
+    }
     case 'new-model':
+      W.newForm.effort = keepLevel(W.models.get(W.newForm.profileId) ?? [], el.value, W.newForm.effort);
       W.newForm.model = el.value;
+      renderComposerBar();
+      $('#ws-model')?.focus();
+      break;
+    case 'new-effort':
+      W.newForm.effort = el.value;
       break;
     case 'new-profile':
       W.newForm.profileId = el.value;
-      W.newForm.model = '';
+      W.newForm.model = W.newForm.effort = '';
       if (!profileById(el.value)?.capabilities?.agent) W.newForm.mode = 'chat';
       renderMain();
       void loadModels(el.value);
@@ -2492,12 +2533,17 @@ document.addEventListener('change', async (e) => {
       break;
     case 'sw-profile':
       W.modal.toProfileId = el.value;
-      W.modal.model = '';
+      W.modal.model = W.modal.effort = '';
       void loadModels(el.value).then(() => W.modal?.type === 'switch' && renderModal());
       await refreshPreview(W.modal);
       break;
     case 'sw-model':
+      W.modal.effort = keepLevel(W.models.get(W.modal.toProfileId) ?? [], el.value, $('#ws-sw-effort')?.value);
       W.modal.model = el.value;
+      $('#ws-sw-level').innerHTML = switchLevelHtml(W.modal); // not the whole dialog: the text may have been edited
+      break;
+    case 'sw-effort':
+      Object.assign(W.modal, { model: $('#ws-sw-model').value, effort: el.value });
       break;
     case 'sw-strategy':
       await refreshPreview(W.modal, el.value);

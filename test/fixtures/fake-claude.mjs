@@ -2,6 +2,7 @@
 // answers in Claude Code's stream-json format. In agent mode (--mcp-config) it starts the permission server named
 // in that config, exactly as Claude Code would, and asks it whether it may run a Bash command before "running" it.
 // FAKE_CLAUDE_KEY_SOURCE sets apiKeySource in the init message; FAKE_CLAUDE_LOST=1 reports a missing session.
+// "level" in the prompt makes it say which --model and --effort it was started with.
 // It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
 // ("100,15", "api-key", "unsupported", "old", "silent").
 import { spawn } from 'node:child_process';
@@ -93,10 +94,11 @@ async function main() {
   }
 
   out({ type: 'stream_event', event: { type: 'message_start' } });
-  for (const t of ['Hi ', 'from ', 'fake ', 'Claude.']) {
+  const words = /\blevel\b/i.test(prompt) ? [`model=${opt('--model') ?? 'none'} `, `effort=${opt('--effort') ?? 'none'} `, `env=${process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none'}`] : ['Hi ', 'from ', 'fake ', 'Claude.'];
+  for (const t of words) {
     out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } });
   }
-  out({ type: 'assistant', message: { model: 'claude-fake', content: [{ type: 'text', text: 'Hi from fake Claude.' }] } });
+  out({ type: 'assistant', message: { model: 'claude-fake', content: [{ type: 'text', text: words.join('') }] } });
   out({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, total_cost_usd: 0.0123, usage: { input_tokens: 40, output_tokens: 6, cache_read_input_tokens: 10 } });
 }
 

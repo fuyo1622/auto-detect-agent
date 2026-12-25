@@ -280,8 +280,9 @@ export class Servers {
         if (!AGENT_IDS.includes(b.agent)) throw new HttpError(400, 'Unknown agent');
         if (typeof b.cwd !== 'string' || b.cwd.length > 400) throw new HttpError(400, 'Choose a folder');
         if (b.model !== undefined && b.model !== null && typeof b.model !== 'string') throw new HttpError(400, 'Bad model');
+        if (b.effort !== undefined && b.effort !== null && typeof b.effort !== 'string') throw new HttpError(400, 'Bad thinking level');
         const result = await d.actions.start(
-          { agent: b.agent as AgentId, cwd: b.cwd, model: b.model ?? undefined, remote: b.remote !== false },
+          { agent: b.agent as AgentId, cwd: b.cwd, model: b.model ?? undefined, effort: b.effort ?? undefined, remote: b.remote !== false },
           { by: c.who, admin: c.admin, dryRun: !!b.dryRun },
         );
         this.broadcast();

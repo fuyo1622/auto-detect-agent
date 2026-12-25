@@ -171,6 +171,10 @@ export interface AgentRemote {
 export interface ModelOption {
   id: string;
   label: string;
+  /** Thinking levels this model takes, lowest first. None: there is nothing to choose. */
+  efforts?: string[];
+  /** The level it uses when none is chosen, where that is known. */
+  defaultEffort?: string;
 }
 
 export interface AgentStatus {
@@ -213,6 +217,8 @@ export interface LaunchRequest {
   agent: AgentId;
   cwd: string;
   model?: string;
+  /** Thinking level, one of the model's `efforts`. */
+  effort?: string;
   /** Start with the agent's remote control on (where the agent turns it on per session). */
   remote: boolean;
 }

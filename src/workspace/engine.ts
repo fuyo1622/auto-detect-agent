@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { EFFORT_RE } from '../agents/efforts.ts';
 import type { Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
@@ -143,6 +144,7 @@ interface ActiveRun {
   permissions: Map<string, PendingPermission>;
   usage: TokenUsage;
   model?: string;
+  effort?: string;
   /** The next text delta starts a new text block. */
   newText: boolean;
   dirty: boolean;
@@ -155,6 +157,13 @@ export interface SendInput {
   text: string;
   attachmentIds?: string[];
   model?: string;
+}
+
+/** A thinking level goes to a program as an argument: only a plain word does. Whether the model takes it is the provider's to say. */
+function checkEffort(v: string | null | undefined): string | undefined {
+  if (!v) return undefined;
+  if (!EFFORT_RE.test(v)) throw new WorkspaceError(400, 'bad_effort', 'That thinking level is not valid.');
+  return v;
 }
 
 const MAX_TEXT = 200_000;
@@ -247,7 +256,7 @@ export class Engine {
 
   // ------------------------------------------------------------------ conversations
 
-  createConversation(input: { title?: string; projectId?: string; profileId?: string; mode?: Mode; workingDir?: string; model?: string }, who: Who): Conversation {
+  createConversation(input: { title?: string; projectId?: string; profileId?: string; mode?: Mode; workingDir?: string; model?: string; effort?: string }, who: Who): Conversation {
     const { repo } = this.d;
     const project = repo.getProject(input.projectId);
     if (input.projectId && !project) throw new WorkspaceError(400, 'bad_project', 'That project no longer exists.');
@@ -266,6 +275,7 @@ export class Engine {
       workingDir,
       activeProfileId: profile?.id,
       model: input.model?.slice(0, 100) || undefined,
+      effort: checkEffort(input.effort),
     });
     if (project) repo.updateProject(project.id, { touched: true });
     this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: conv });
@@ -280,7 +290,7 @@ export class Engine {
     return ok;
   }
 
-  updateConversation(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null; model?: string | null; profileId?: string }): Conversation {
+  updateConversation(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null; model?: string | null; effort?: string | null; profileId?: string }): Conversation {
     const { repo } = this.d;
     const conv = this.mustConv(id);
     const p: Parameters<Repo['updateConversation']>[1] = {};
@@ -292,7 +302,9 @@ export class Engine {
       if (!repo.getProject(patch.projectId)) throw new WorkspaceError(400, 'bad_project', 'That project no longer exists.');
       p.projectId = patch.projectId;
     }
+    // A level belongs to its model: another model starts at its own default, unless a level comes with it.
     if (patch.model !== undefined) p.model = patch.model ? String(patch.model).slice(0, 100) : undefined;
+    if (patch.effort !== undefined || patch.model !== undefined) p.effort = checkEffort(patch.effort);
     if (patch.profileId !== undefined) {
       // Only before anything was sent: afterwards, moving to another profile is a handoff the user previews.
       if (repo.listMessages(id).some((m) => m.role === 'user')) throw new WorkspaceError(409, 'needs_handoff', 'This conversation already has messages: use Switch to move it to another profile.');
@@ -301,6 +313,7 @@ export class Engine {
       if (conv.mode === 'agent' && !this.adapter(prof.providerId)?.capabilities(prof).agent) throw new WorkspaceError(400, 'no_agent', `${prof.displayName} can only chat.`);
       p.activeProfileId = prof.id;
       p.model = patch.model ? String(patch.model).slice(0, 100) : undefined;
+      p.effort = checkEffort(patch.effort);
       repo.closeSessions(id);
     }
     const out = repo.updateConversation(id, p)!;
@@ -361,7 +374,7 @@ export class Engine {
     const profile = repo.getProfile(conv.activeProfileId) ?? this.defaultProfile(conv.projectId);
     if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
     if (!conv.activeProfileId) repo.updateConversation(conv.id, { activeProfileId: profile.id });
-    const { adapter, caps, model } = await this.preflight(conv, profile, input.model);
+    const { adapter, caps, model, effort } = await this.preflight(conv, profile, input.model);
 
     const images: RunImage[] = [];
     const imageBlocks: ContentBlock[] = [];
@@ -379,7 +392,7 @@ export class Engine {
     if (conv.mode === 'agent' && !repo.getTask(conv.id)) repo.upsertTask(conv.id, text.slice(0, 1000));
     this.bus.publish('message.created', { conversationId: conv.id, message: userMessage });
     this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: repo.getConversation(conv.id) });
-    const assistantMessage = this.startRun(repo.getConversation(conv.id)!, profile, adapter, model, text, images, userMessage.seq);
+    const assistantMessage = this.startRun(repo.getConversation(conv.id)!, profile, adapter, { model, effort }, text, images, userMessage.seq);
     return { userMessage, assistantMessage };
   }
 
@@ -397,14 +410,14 @@ export class Engine {
     const profile = repo.getProfile(conv.activeProfileId);
     if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
     void who;
-    const { adapter, model } = await this.preflight(conv, profile, undefined);
+    const { adapter, model, effort } = await this.preflight(conv, profile, undefined);
     const images: RunImage[] = [];
     for (const b of lastUser.content) {
       if (b.type !== 'image') continue;
       const a = repo.getAttachment(b.attachmentId);
       if (a) images.push({ path: a.path, mime: a.mime });
     }
-    return this.startRun(conv, profile, adapter, model, plainText(lastUser), images, lastUser.seq);
+    return this.startRun(conv, profile, adapter, { model, effort }, plainText(lastUser), images, lastUser.seq);
   }
 
   private async preflight(conv: Conversation, profile: Profile, modelOverride: string | undefined) {
@@ -420,6 +433,7 @@ export class Engine {
     }
     const model = (modelOverride ?? conv.model ?? profile.settings.defaultModel) || undefined;
     if (model && !/^[\w.:/@[\]-]{1,100}$/.test(model)) throw new WorkspaceError(400, 'bad_model', 'That model name is not valid.');
+    const effort = modelOverride !== undefined && modelOverride !== conv.model ? undefined : checkEffort(conv.effort);
     const gate = checkGate(this.d.repo, profile, model);
     if (!gate.ok) throw new WorkspaceError(409, gate.code ?? 'blocked', gate.message ?? 'Not allowed right now.');
 
@@ -433,11 +447,12 @@ export class Engine {
       }
     }
     if (gate.warning) this.bus.publish('usage.warning', { conversationId: conv.id, profileId: profile.id, message: gate.warning });
-    return { adapter, caps, model };
+    return { adapter, caps, model, effort };
   }
 
-  private startRun(conv: Conversation, profile: Profile, adapter: AgentAdapter, model: string | undefined, text: string, images: RunImage[], userSeq: number): Message {
+  private startRun(conv: Conversation, profile: Profile, adapter: AgentAdapter, choice: { model?: string; effort?: string }, text: string, images: RunImage[], userSeq: number): Message {
     const { repo } = this.d;
+    const { model, effort } = choice;
     let session = repo.currentSession(conv.id);
     if (session && session.profileId !== profile.id) {
       repo.closeSessions(conv.id);
@@ -463,7 +478,7 @@ export class Engine {
       });
     }
     repo.updateSession(session.id, { status: 'running', mode: conv.mode, workingDir: conv.workingDir });
-    const msg = repo.addMessage({ conversationId: conv.id, role: 'assistant', content: [], status: 'streaming', providerId: profile.providerId, profileId: profile.id, model, sessionId: session.id });
+    const msg = repo.addMessage({ conversationId: conv.id, role: 'assistant', content: [], status: 'streaming', providerId: profile.providerId, profileId: profile.id, model, effort, sessionId: session.id });
     const run: ActiveRun = {
       conversationId: conv.id,
       profile,
@@ -474,6 +489,7 @@ export class Engine {
       permissions: new Map(),
       usage: {},
       model,
+      effort,
       newText: true,
       dirty: false,
       failed: false,
@@ -535,6 +551,7 @@ export class Engine {
           profile: run.profile,
           mode: conv.mode,
           model: run.model,
+          effort: run.effort,
           cwd,
           text: turnText,
           images,
@@ -612,7 +629,8 @@ export class Engine {
     run.msg.status = status;
     run.msg.usage = hasUsage ? usage : undefined;
     run.msg.model = run.model;
-    repo.updateMessage(run.msg.id, { content: run.msg.content, status, usage: run.msg.usage, model: run.model, sessionId: run.msg.sessionId, error: status === 'error' ? firstError(run.msg) : undefined });
+    run.msg.effort = run.effort;
+    repo.updateMessage(run.msg.id, { content: run.msg.content, status, usage: run.msg.usage, model: run.model, effort: run.effort, sessionId: run.msg.sessionId, error: status === 'error' ? firstError(run.msg) : undefined });
     repo.updateSession(run.session.id, { status: result.status === 'failed' && !result.nativeSessionId && !run.session.nativeSessionId ? 'error' : 'idle' });
     repo.touchConversation(run.conversationId);
     this.runs.delete(run.conversationId);
@@ -678,6 +696,7 @@ export class Engine {
       case 'message.started':
         run.newText = true;
         if (e.model) run.model = e.model;
+        if (e.effort) run.effort = e.effort;
         break;
       case 'message.delta': {
         if (!e.text) break;
@@ -741,6 +760,7 @@ export class Engine {
           u.costSource = e.usage.costSource ?? 'provider';
         }
         if (e.model) run.model = e.model;
+        if (e.effort) run.effort = e.effort;
         break;
       }
       case 'rate_limit.updated':
@@ -795,7 +815,7 @@ export class Engine {
       run.timer = undefined;
       if (!run.dirty || !this.runs.has(run.conversationId)) return;
       run.dirty = false;
-      this.d.repo.updateMessage(run.msg.id, { content: run.msg.content, model: run.model });
+      this.d.repo.updateMessage(run.msg.id, { content: run.msg.content, model: run.model, effort: run.effort });
     }, this.d.flushMs ?? 400);
   }
 
@@ -931,7 +951,7 @@ export class Engine {
   }
 
   /** Moves the conversation to another profile with the text the user saw (and maybe edited) in the preview. */
-  async switchProfile(conversationId: string, input: { toProfileId: string; strategy?: HandoffStrategy; text?: string; model?: string; confirm?: boolean }, who: Who): Promise<Conversation> {
+  async switchProfile(conversationId: string, input: { toProfileId: string; strategy?: HandoffStrategy; text?: string; model?: string; effort?: string; confirm?: boolean }, who: Who): Promise<Conversation> {
     const { repo } = this.d;
     const conv = this.mustConv(conversationId);
     this.mustBeIdle(conversationId, 'Wait for the reply to finish, or stop it, before switching.');
@@ -943,17 +963,18 @@ export class Engine {
     const from = repo.getProfile(conv.activeProfileId);
     const model = input.model ? String(input.model).slice(0, 100) : undefined;
     if (model && !/^[\w.:/@[\]-]{1,100}$/.test(model)) throw new WorkspaceError(400, 'bad_model', 'That model name is not valid.');
+    const effort = checkEffort(input.effort);
     const hasMessages = repo.listMessages(conversationId).some((m) => m.role === 'user' || m.role === 'assistant');
 
     if (!hasMessages) {
       repo.closeSessions(conversationId);
-      const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model })!;
+      const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model, effort })!;
       this.bus.publish('conversation.updated', { conversationId, conversation: out });
       return out;
     }
     const preview = await previewHandoff(repo, conv, from, to, input.strategy);
     if (preview.strategy === 'native') {
-      const out = repo.updateConversation(conversationId, { model })!;
+      const out = repo.updateConversation(conversationId, { model, effort })!;
       this.bus.publish('conversation.updated', { conversationId, conversation: out });
       return out;
     }
@@ -999,7 +1020,7 @@ export class Engine {
       providerId: to.providerId,
     });
     void who;
-    const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model })!;
+    const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model, effort })!;
     this.bus.publish('message.created', { conversationId, message: m });
     this.bus.publish('conversation.updated', { conversationId, conversation: out });
     return out;

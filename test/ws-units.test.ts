@@ -37,16 +37,18 @@ test('database: upgrading keeps every row and a copy of the old file; a newer fi
   const dir = tempDir(t);
   const file = path.join(dir, 'w.db');
   const v1 = openDb(file, MIGRATIONS.slice(0, 1));
-  const repo = new Repo(v1);
-  const prof = repo.createProfile({ providerId: 'codex', serviceId: 'codex', displayName: 'Mine', authType: 'external_cli', billingType: 'subscription', settings: {}, enabled: true } as never);
-  const conv = repo.createConversation({ title: 'Kept', mode: 'chat', activeProfileId: prof.id } as never);
-  repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text: 'hello' }], status: 'complete' } as never);
+  const prof = new Repo(v1).createProfile({ providerId: 'codex', serviceId: 'codex', displayName: 'Mine', authType: 'external_cli', billingType: 'subscription', settings: {}, enabled: true } as never);
+  // Written the way that version did it: today's code knows columns that were not there yet.
+  const conv = { id: '11111111-1111-4111-8111-111111111111' };
+  v1.prepare("insert into conversations(id, title, mode, active_profile_id, model, created_at, updated_at) values (?, 'Kept', 'chat', ?, 'gemini-4-neon-high', 1, 1)").run(conv.id, prof.id);
+  v1.prepare("insert into messages(id, conversation_id, seq, role, content, status, created_at, updated_at) values ('m1', ?, 1, 'user', '[{\"type\":\"text\",\"text\":\"hello\"}]', 'complete', 1, 1)").run(conv.id);
   v1.close();
 
   const v2 = openDb(file);
   assert.equal(userVersion(v2), SCHEMA_VERSION);
   const after = new Repo(v2);
   assert.equal(after.getConversation(conv.id)?.title, 'Kept');
+  assert.deepEqual([after.getConversation(conv.id)?.model, after.getConversation(conv.id)?.effort], ['gemini-4-neon-high', undefined]);
   assert.equal(after.listMessages(conv.id)[0].content[0].type, 'text');
   assert.equal(after.getProfile(prof.id)?.displayName, 'Mine');
   v2.close();

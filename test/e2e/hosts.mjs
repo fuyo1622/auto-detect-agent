@@ -196,6 +196,8 @@ try {
   await page.click('[data-w=perm][data-d=allow]');
   await page.until('#ws-msgs', '/Allowed by/');
   await tower.until('#ws-msgs', '/Allowed by/');
+  // The page says so before the agent has run it.
+  for (let i = 0; i < 50 && !fs.existsSync(path.join(B.project, 'ran.txt')); i++) await sleep(100);
   check('approved on Laptop, it ran on Tower only', fs.existsSync(path.join(B.project, 'ran.txt')) && !fs.existsSync(path.join(A.project, 'ran.txt')));
   check('Tower’s own page shows who allowed it', /Allowed by .*Laptop/.test(await tower.text('.ws-perm')), await tower.text('.ws-perm'));
   if (!(await page.evaluate(`document.body.classList.contains('ws-panel-open')`))) await page.click('[data-w=panel]');

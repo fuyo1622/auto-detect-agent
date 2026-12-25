@@ -1,5 +1,6 @@
 // Reading what each agent's own commands print. Pure functions, so tests can feed them recorded output.
 import type { ModelOption, QuotaWindow, RemoteState } from '../types.ts';
+import { EFFORT_RE } from './efforts.ts';
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -150,14 +151,17 @@ export function parseAgyModels(text: string): ModelOption[] {
   return out;
 }
 
-/** ~/.codex/models_cache.json: models the Codex picker lists, in its order. */
+/** ~/.codex/models_cache.json: models the Codex picker lists, in its order, with the thinking levels of each. */
 export function parseCodexModels(text: string): ModelOption[] {
   try {
     const j = JSON.parse(text);
     return (Array.isArray(j.models) ? j.models : [])
       .filter((m: any) => typeof m?.slug === 'string' && (m.visibility === undefined || m.visibility === 'list'))
       .sort((a: any, b: any) => (a.priority ?? 999) - (b.priority ?? 999))
-      .map((m: any) => ({ id: m.slug, label: typeof m.display_name === 'string' ? m.display_name : m.slug }));
+      .map((m: any) => {
+        const efforts = (Array.isArray(m.supported_reasoning_levels) ? m.supported_reasoning_levels : []).map((l: any) => l?.effort).filter((e: unknown) => typeof e === 'string' && EFFORT_RE.test(e));
+        return { id: m.slug, label: typeof m.display_name === 'string' ? m.display_name : m.slug, ...(efforts.length ? { efforts } : {}) };
+      });
   } catch {
     return [];
   }

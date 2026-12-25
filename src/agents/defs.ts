@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { ProcInfo } from '../proc/helper.ts';
 import type { AgentId, LaunchRequest, ModelOption, RemoteKind } from '../types.ts';
 import { splitCommandLine } from '../util.ts';
+import { CLAUDE_EFFORTS } from './efforts.ts';
 
 export interface AgentDef {
   id: AgentId;
@@ -109,10 +110,10 @@ export const AGENTS: Record<AgentId, AgentDef> = {
 
 /** Claude Code's model aliases always point at the latest model of each family. */
 export const CLAUDE_MODELS: ModelOption[] = [
-  { id: 'opus', label: 'Opus (latest)' },
-  { id: 'sonnet', label: 'Sonnet (latest)' },
-  { id: 'haiku', label: 'Haiku (latest)' },
-  { id: 'fable', label: 'Fable (latest)' },
+  { id: 'opus', label: 'Opus (latest)', efforts: CLAUDE_EFFORTS },
+  { id: 'sonnet', label: 'Sonnet (latest)', efforts: CLAUDE_EFFORTS },
+  { id: 'haiku', label: 'Haiku (latest)', efforts: CLAUDE_EFFORTS },
+  { id: 'fable', label: 'Fable (latest)', efforts: CLAUDE_EFFORTS },
 ];
 
 /** Finds the agent's program: the configured path, then its usual places, then PATH. */
@@ -132,18 +133,21 @@ export function findProgram(def: AgentDef, configured?: string, env: NodeJS.Proc
 }
 
 /** The command for a new session (the folder is set by the terminal tab). */
-export function launchCommand(exe: string, req: Pick<LaunchRequest, 'agent' | 'model' | 'remote'>): string[] {
+export function launchCommand(exe: string, req: Pick<LaunchRequest, 'agent' | 'model' | 'effort' | 'remote'>): string[] {
   const model = req.model?.trim();
+  const effort = req.effort;
   switch (req.agent) {
     case 'claude':
       // --remote-control takes an optional name, so it goes last.
-      return [exe, ...(model ? ['--model', model] : []), ...(req.remote ? ['--remote-control'] : [])];
+      return [exe, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []), ...(req.remote ? ['--remote-control'] : [])];
     case 'codex':
       // Remote control is the daemon's, not the session's: a session that joins the running daemon is reachable.
       // Otherwise --no-daemon: without it Codex tries to start the daemon itself, and before 0.157.1 it quits when
       // the window it runs in cannot detach one ("host Job Object prevents daemon detachment").
-      return [exe, ...(model ? ['-m', model] : []), ...(req.remote ? [] : ['--no-daemon'])];
+      // Codex has no flag of its own for the level.
+      return [exe, ...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []), ...(req.remote ? [] : ['--no-daemon'])];
     case 'antigravity':
+      // The level is part of the model's id here (see efforts.ts).
       return [exe, ...(model ? ['--model', model] : []), ...(req.remote ? ['--remote-control'] : [])];
     case 'opencode':
       return [exe];

@@ -2,6 +2,7 @@
 // One long-lived server per profile (its own CODEX_HOME for isolated profiles), started on first use and closed
 // after a while without turns. Threads are Codex's own sessions: they resume natively and show up in the Codex app.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { CODEX_TERMINAL_ONLY, EFFORT_RE } from '../../agents/efforts.ts';
 import { windowLabel } from '../../agents/parse.ts';
 import type { Logger } from '../../log.ts';
 import { profileEnv } from '../profiles.ts';
@@ -133,7 +134,8 @@ interface ThreadListener {
 class Runtime {
   readonly rpc: RpcProcess;
   readonly ready: Promise<Json>;
-  readonly loaded = new Set<string>();
+  /** Threads this process has open, with the thinking level each is set to (it stays set for later turns). */
+  readonly loaded = new Map<string, string | undefined>();
   readonly threads = new Map<string, ThreadListener>();
   rateLimits?: RateLimitSnapshot;
   onRateLimits: (s: RateLimitSnapshot) => void = () => {};
@@ -316,11 +318,19 @@ export class CodexAdapter implements AgentAdapter {
     const rt = this.runtime(profile);
     const r = await this.use(rt, async () => {
       await rt.ready;
-      return rt.rpc.request('model/list', {}, 30000);
+      const [models, own] = await Promise.all([rt.rpc.request('model/list', {}, 30000), configuredEffort(rt)]);
+      return { data: models?.data, own };
     });
     const list: ModelInfo[] = (Array.isArray(r?.data) ? r.data : [])
       .filter((m: Json) => !m.hidden && typeof m.id === 'string')
-      .map((m: Json) => ({ id: m.id, label: m.displayName || m.id, isDefault: !!m.isDefault, images: Array.isArray(m.inputModalities) && m.inputModalities.includes('image') }));
+      .map((m: Json) => {
+        const efforts: string[] = (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : []).map((e: Json) => e?.reasoningEffort).filter((e: unknown) => typeof e === 'string' && EFFORT_RE.test(e));
+        const defaultEffort = r.own && efforts.includes(r.own) ? r.own : m.defaultReasoningEffort;
+        return {
+          id: m.id, label: m.displayName || m.id, isDefault: !!m.isDefault, images: Array.isArray(m.inputModalities) && m.inputModalities.includes('image'),
+          ...(efforts.length ? { efforts: efforts.filter((e) => !CODEX_TERMINAL_ONLY.has(e)), defaultEffort: typeof defaultEffort === 'string' ? defaultEffort : undefined } : {}),
+        };
+      });
     // Not from a Codex that was updated while it answered.
     if (list.length && this.runtimes.get(profile.id) === rt) this.modelCache.set(profile.id, { at: Date.now(), list });
     return list;
@@ -340,6 +350,17 @@ export class CodexAdapter implements AgentAdapter {
       await rt.ready;
       return this.runTurn(rt, input);
     });
+  }
+
+  /** The level Codex uses by itself: the one in the user's config.toml if the model takes it, else the model's own. */
+  private async defaultEffort(rt: Runtime, input: RunInput, model: string | undefined): Promise<string | undefined> {
+    try {
+      const m = (await this.listModels(input.profile)).find((x) => x.id === model);
+      const own = await configuredEffort(rt, input.cwd);
+      return own && (!m?.efforts || m.efforts.includes(own) || CODEX_TERMINAL_ONLY.has(own)) ? own : m?.defaultEffort;
+    } catch {
+      return undefined; // Codex keeps the one the thread has
+    }
   }
 
   private async runTurn(rt: Runtime, input: RunInput): Promise<RunResult> {
@@ -364,8 +385,8 @@ export class CodexAdapter implements AgentAdapter {
     let threadId = input.nativeSessionId;
     if (threadId && !rt.loaded.has(threadId)) {
       try {
-        await rt.rpc.request('thread/resume', { threadId, cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
-        rt.loaded.add(threadId);
+        const r = await rt.rpc.request('thread/resume', { threadId, cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
+        rt.loaded.set(threadId, r?.reasoningEffort ?? undefined);
         emit({ type: 'session.resumed', nativeSessionId: threadId });
       } catch (e) {
         if ((e as AdapterError).code === 'runtime_exited') throw e;
@@ -375,10 +396,13 @@ export class CodexAdapter implements AgentAdapter {
     } else if (!threadId) {
       const r = await rt.rpc.request('thread/start', { model, cwd: input.cwd, sandbox, approvalPolicy, developerInstructions: DEVELOPER_INSTRUCTIONS, serviceName: 'Agent Monitor' }, 90000);
       threadId = String(r.thread.id);
-      rt.loaded.add(threadId);
+      rt.loaded.set(threadId, r.reasoningEffort ?? undefined);
       emit({ type: 'session.created', nativeSessionId: threadId });
     }
     const tid = threadId;
+    // A level set for one turn stays for the ones after it, so going back to the default has to be said.
+    const effort = input.effort ?? (await this.defaultEffort(rt, input, model));
+    const setEffort = effort !== undefined && effort !== rt.loaded.get(tid);
 
     const fileChanges = new Map<string, string[]>();
     const pendingApprovals = new Map<number | string, string>();
@@ -456,7 +480,7 @@ export class CodexAdapter implements AgentAdapter {
       if (!item?.type) return;
       switch (item.type) {
         case 'agentMessage':
-          if (!completed) emit({ type: 'message.started', model });
+          if (!completed) emit({ type: 'message.started', model, effort });
           else emit({ type: 'message.completed', text: typeof item.text === 'string' ? item.text : undefined });
           break;
         case 'commandExecution': {
@@ -555,9 +579,10 @@ export class CodexAdapter implements AgentAdapter {
       const images = input.images.map((i) => ({ type: 'localImage', path: i.path }));
       const r = await rt.rpc.request(
         'turn/start',
-        { threadId: tid, input: [{ type: 'text', text: input.text, text_elements: [] }, ...images], model, cwd: input.cwd, approvalPolicy, sandboxPolicy },
+        { threadId: tid, input: [{ type: 'text', text: input.text, text_elements: [] }, ...images], model, ...(setEffort ? { effort } : {}), cwd: input.cwd, approvalPolicy, sandboxPolicy },
         90000,
       );
+      if (setEffort) rt.loaded.set(tid, effort);
       turnId ??= r?.turn?.id;
       if (turnId) activeTurns.set(tid, turnId);
       if (input.signal.aborted) onAbort();
@@ -577,6 +602,15 @@ export class CodexAdapter implements AgentAdapter {
 }
 
 const activeTurns = new Map<string, string>();
+
+async function configuredEffort(rt: Runtime, cwd?: string): Promise<string | undefined> {
+  try {
+    const v = (await rt.rpc.request('config/read', { cwd }, 15000))?.config?.model_reasoning_effort;
+    return typeof v === 'string' && EFFORT_RE.test(v) ? v : undefined;
+  } catch {
+    return undefined; // a Codex without config/read
+  }
+}
 
 function codexDecision(d: PermissionDecision): string {
   return d === 'allow' ? 'accept' : d === 'allow-session' ? 'acceptForSession' : 'decline';

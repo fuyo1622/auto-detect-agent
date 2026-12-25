@@ -292,17 +292,18 @@ test('agents: the state lists them; a phone starts sessions as itself, the PC as
   assert.deepEqual(folders.json, [{ path: 'D:\\work', name: 'work', trustedBy: ['claude'] }]);
 
   calls.length = 0;
-  const phone = await request(PHONE, 'POST', '/api/launch', { headers: auth, body: { agent: 'claude', cwd: 'D:\\work', model: 'opus' } });
+  const phone = await request(PHONE, 'POST', '/api/launch', { headers: auth, body: { agent: 'claude', cwd: 'D:\\work', model: 'opus', effort: 'high' } });
   assert.equal(phone.status, 200);
-  assert.deepEqual(calls[0].args, [{ agent: 'claude', cwd: 'D:\\work', model: 'opus', remote: true }], 'remote control is on unless turned off');
+  assert.deepEqual(calls[0].args, [{ agent: 'claude', cwd: 'D:\\work', model: 'opus', effort: 'high', remote: true }], 'remote control is on unless turned off');
   assert.equal(calls[0].req.by, 'Agent phone');
   assert.equal(calls[0].req.admin, false);
 
   const pc = await request(ADMIN, 'POST', '/api/launch', { headers: H, body: { agent: 'codex', cwd: 'E:\\x', remote: false, dryRun: true } });
   assert.equal(pc.status, 200);
-  assert.deepEqual(calls[1].args, [{ agent: 'codex', cwd: 'E:\\x', model: undefined, remote: false }]);
+  assert.deepEqual(calls[1].args, [{ agent: 'codex', cwd: 'E:\\x', model: undefined, effort: undefined, remote: false }]);
   assert.equal(calls[1].req.admin, true);
   assert.equal(calls[1].req.dryRun, true);
+  assert.equal((await request(PHONE, 'POST', '/api/launch', { headers: auth, body: { agent: 'claude', cwd: 'D:\\work', effort: ['--x'] } })).status, 400);
 
   const act = await request(PHONE, 'POST', '/api/agents/codex/remote-off', { headers: auth, body: { force: true } });
   assert.equal(act.status, 200);

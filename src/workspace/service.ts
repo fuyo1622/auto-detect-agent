@@ -405,6 +405,7 @@ export class Workspace {
             mode: b.mode === 'agent' ? 'agent' : 'chat',
             workingDir: str(b.workingDir, 1000, 'Folder', false),
             model: str(b.model, 100, 'Model', false),
+            effort: str(b.effort, 20, 'Thinking level', false),
           },
           who(c),
         );
@@ -418,6 +419,7 @@ export class Workspace {
           archived: bool(b.archived),
           projectId: b.projectId === null ? null : str(b.projectId, 40, 'Project', false),
           model: b.model === null ? null : str(b.model, 100, 'Model', false),
+          effort: b.effort === null ? null : str(b.effort, 20, 'Thinking level', false),
           profileId: str(b.profileId, 40, 'Profile', false),
         });
       }),
@@ -449,7 +451,7 @@ export class Workspace {
         const strategy = STRATEGIES.has(b.strategy) ? (b.strategy as HandoffStrategy) : undefined;
         return this.engine.switchProfile(
           c.params[0],
-          { toProfileId: str(b.toProfileId, 40, 'Profile')!, strategy, text: str(b.text, 200_000, 'Context', false), model: str(b.model, 100, 'Model', false), confirm: b.confirm === true },
+          { toProfileId: str(b.toProfileId, 40, 'Profile')!, strategy, text: str(b.text, 200_000, 'Context', false), model: str(b.model, 100, 'Model', false), effort: str(b.effort, 20, 'Thinking level', false), confirm: b.confirm === true },
           who(c),
         );
       }, { json: BIG_JSON }),
@@ -738,7 +740,7 @@ export class Workspace {
 export function exportMarkdown(conv: Conversation, messages: Message[], profileName: (id: string) => string | undefined): string {
   const lines = [`# ${conv.title}`, '', `Exported from Agent Monitor on ${new Date().toISOString()}.${conv.source.startsWith('import:') ? ' This is a local copy of an imported conversation.' : ''}`, ''];
   for (const m of messages) {
-    const who = m.role === 'user' ? 'You' : m.role === 'assistant' ? `${(m.profileId && profileName(m.profileId)) || 'Assistant'}${m.model ? ` · ${m.model}` : ''}` : 'Event';
+    const who = m.role === 'user' ? 'You' : m.role === 'assistant' ? `${(m.profileId && profileName(m.profileId)) || 'Assistant'}${m.model ? ` · ${m.model}${m.effort ? ` (${m.effort})` : ''}` : ''}` : 'Event';
     lines.push(`## ${who} — ${new Date(m.createdAt).toISOString()}`, '');
     for (const b of m.content) {
       if (b.type === 'text') lines.push(b.text, '');

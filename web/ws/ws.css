@@ -439,6 +439,12 @@ body.ws-panel-open .ws-panel { display: flex; }
   .ws-composer textarea#ws-input { font-size: 16px; } /* no zoom on focus in iOS Safari */
   .ws-input, .ws-select, .ws-textarea, .ws-search input { font-size: 16px; }
   .ws-select.sm { font-size: 13px; max-width: 150px; }
+  /* Model and thinking level share the row with the buttons; a warning gets a line of its own above them. */
+  .ws-composer-bar { flex-wrap: wrap; }
+  .ws-composer-bar .ws-select.sm { flex: 1 1 110px; min-width: 0; }
+  .ws-composer-bar .ws-grow { display: none; }
+  .ws-composer-bar .ws-warn-text { order: -1; flex: 1 0 100%; white-space: normal; }
+  .ws-composer-bar > .ws-btn:last-child { margin-left: auto; }
   .ws-log { height: 45vh; }
 }
 @media (max-width: 520px) {

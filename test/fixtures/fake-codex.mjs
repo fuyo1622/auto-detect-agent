@@ -50,6 +50,7 @@ let buf = '';
 
 const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 const notify = (method, params) => send({ method, params });
+const levels = (...names) => names.map((reasoningEffort) => ({ reasoningEffort, description: '' }));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ask(method, params) {
   const id = nextId++;
@@ -95,16 +96,22 @@ async function handle(id, method, p) {
     case 'account/rateLimits/read':
       return ok({ rateLimits: rateLimits() });
     case 'model/list':
-      return ok({ data: [{ id: 'fake-model', displayName: 'Fake model', isDefault: true, inputModalities: ['text', 'image'] }, { id: 'fake-mini', displayName: 'Fake mini', inputModalities: ['text'] }, ...(version === '0.2.0' ? [{ id: 'fake-next', displayName: 'Fake next', inputModalities: ['text'] }] : [])] });
+      return ok({ data: [
+        { id: 'fake-model', displayName: 'Fake model', isDefault: true, inputModalities: ['text', 'image'], supportedReasoningEfforts: levels('low', 'medium', 'high', 'xhigh', 'ultra', 'persistent'), defaultReasoningEffort: 'low' },
+        { id: 'fake-mini', displayName: 'Fake mini', inputModalities: ['text'], supportedReasoningEfforts: levels('low', 'high'), defaultReasoningEffort: 'low' },
+        ...(version === '0.2.0' ? [{ id: 'fake-next', displayName: 'Fake next', inputModalities: ['text'] }] : []),
+      ] });
+    case 'config/read':
+      return ok({ config: { model: null, model_reasoning_effort: 'medium' } });
     case 'thread/start': {
       const tid = randomUUID();
       threads.set(tid, { cwd: p.cwd });
-      return ok({ thread: { id: tid } });
+      return ok({ thread: { id: tid }, reasoningEffort: 'medium' });
     }
     case 'thread/resume':
       if (!threads.has(p.threadId) && process.env.FAKE_CODEX_FORGET === '1') return send({ id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
       threads.set(p.threadId, { cwd: p.cwd });
-      return ok({ thread: { id: p.threadId } });
+      return ok({ thread: { id: p.threadId }, reasoningEffort: 'medium' });
     case 'turn/steer':
       notify('item/agentMessage/delta', { threadId: p.threadId, itemId: 'steer', delta: ` [steered: ${p.input?.[0]?.text ?? ''}]` });
       return ok({});

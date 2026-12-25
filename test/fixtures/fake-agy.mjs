@@ -16,7 +16,10 @@ import { randomUUID } from 'node:crypto';
 
 const argv = process.argv.slice(2);
 const account = process.env.FAKE_AGY_ACCOUNT ?? 'google';
-const MODELS = [['gemini-4-neon-high', 'Gemini 4 Neon (High)'], ['gemini-4-carbon-low', 'Gemini 4 Carbon (Low)']];
+const MODELS = [
+  ['gemini-4-neon-high', 'Gemini 4 Neon (High)'], ['gemini-4-neon-xhigh', 'Gemini 4 Neon (XHigh)'], ['gemini-4-neon-low', 'Gemini 4 Neon (Low)'],
+  ['gemini-4-carbon-medium', 'Gemini 4 Carbon (Medium)'], ['gemini-4-carbon-low', 'Gemini 4 Carbon (Low)'], ['gemini-pro-orchestrator', 'Orchestrator (Carbon)'],
+];
 if (argv[0] === '--version') {
   console.log('1.6.4');
   process.exit(0);

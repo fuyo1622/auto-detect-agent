@@ -7,6 +7,7 @@
 // One process per profile and mode, started on first use and closed after a while without turns.
 import fs from 'node:fs';
 import path from 'node:path';
+import { groupLevels, joinLevel, splitLevel } from '../../agents/efforts.ts';
 import { parseAgyModels } from '../../agents/parse.ts';
 import { runCli } from '../../launch.ts';
 import type { Logger } from '../../log.ts';
@@ -218,14 +219,14 @@ export class AntigravityAdapter implements AgentAdapter {
     const cmd = this.o.command();
     if (!cmd) return [];
     const r = await runCli(cmd[0], [...cmd.slice(1), 'models'], 30_000, profileEnv(profile));
-    const list = parseAgyModels(r.stdout).map((m) => ({ id: m.id, label: m.label, images: true }));
+    const list = groupLevels(parseAgyModels(r.stdout).map((m) => ({ id: m.id, label: m.label, images: true })));
     if (list.length) this.models = { at: Date.now(), list };
     return list;
   }
 
   /** What a new or reopened session says about the plan and the models is newer than any cached list. */
   private learn(info: AcpSessionInfo): void {
-    if (info.models.length) this.models = { at: Date.now(), list: info.models.map((m) => ({ ...m, isDefault: m.id === info.currentModel, images: true })) };
+    if (info.models.length) this.models = { at: Date.now(), list: groupLevels(info.models.map((m) => ({ ...m, isDefault: m.id === info.currentModel, images: true }))) };
     const tier = (info.meta?.antigravity as { tier?: { name?: unknown } } | undefined)?.tier?.name;
     if (typeof tier === 'string') this.plan = tier.slice(0, 60);
   }
@@ -313,7 +314,11 @@ export class AntigravityAdapter implements AgentAdapter {
       if ('lost' in s) return { status: 'failed', sessionLost: true };
       id = s.id;
       const cur = rt.sessions.get(id)!;
-      const model = input.model ?? cur.defaultModel;
+      let model = cur.defaultModel;
+      if (input.model || (input.effort && model)) {
+        const models = this.models?.list ?? (await this.listModels(input.profile));
+        model = joinLevel(models, input.model ?? splitLevel(models, model!).model, input.effort);
+      }
       if (model && model !== cur.model) {
         await rt.client.setModel(id, model);
         cur.model = model;
@@ -334,7 +339,7 @@ export class AntigravityAdapter implements AgentAdapter {
       client.prompt(id, blocks).then(
         (r) => {
           turn.open--;
-          if (r.usage) emit({ type: 'usage.updated', usage: r.usage, model: rt.sessions.get(id)?.model });
+          if (r.usage) emit({ type: 'usage.updated', usage: r.usage, ...this.using(rt, id) });
           if (r.stopReason === 'cancelled') stopped = true;
           if (turn.open > 0) return; // a steered turn ends with its last prompt
           if (r.stopReason === 'refusal') emit({ type: 'notice', text: 'The model declined to answer this.' });
@@ -395,6 +400,12 @@ export class AntigravityAdapter implements AgentAdapter {
       detach();
       this.turns.delete(id);
     }
+  }
+
+  /** The model and level a session is set to, for the reply. */
+  private using(rt: Runtime, id: string): { model?: string; effort?: string } {
+    const model = rt.sessions.get(id)?.model;
+    return model ? splitLevel(this.models?.list ?? [], model) : {};
   }
 
   private fail(e: AcpError, input: RunInput, nativeSessionId: string | undefined): RunResult {

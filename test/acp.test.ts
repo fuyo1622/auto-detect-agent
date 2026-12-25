@@ -63,7 +63,7 @@ test('ACP client: negotiates, opens sessions, routes updates of two sessions at 
   const [a, b] = await Promise.all([client.newSession(dir), client.newSession(dir)]);
   assert.notEqual(a.sessionId, b.sessionId);
   assert.equal(a.currentModel, 'gemini-4-neon-high');
-  assert.deepEqual(a.models.map((m) => m.id), ['gemini-4-neon-high', 'gemini-4-carbon-low']);
+  assert.deepEqual(a.models.slice(0, 2).map((m) => m.id), ['gemini-4-neon-high', 'gemini-4-neon-xhigh']);
   assert.deepEqual(a.modes, ['default', 'accept-edits', 'auto', 'plan']);
   assert.equal((a.meta as any).antigravity.tier.name, 'Google AI Pro', '_meta survives');
 
@@ -232,12 +232,12 @@ function world(t: TestContext, o: { env?: Record<string, string>; settings?: Pro
     said: () => w.events.map((e) => (e.type === 'message.delta' ? e.text : '')).join(''),
     of: <T extends AgentEvent['type']>(type: T) => w.events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type),
     requests: () => (fs.existsSync(reqLog) ? fs.readFileSync(reqLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []),
-    async turn(prompt: string, mode: Mode = 'agent', model?: string): Promise<RunResult> {
+    async turn(prompt: string, mode: Mode = 'agent', model?: string, effort?: string): Promise<RunResult> {
       w.events = [];
       w.asked = [];
       w.abort = new AbortController();
       const r = await w.adapter.run({
-        conversationId: 'c1', profile: w.profile, mode, model, cwd, text: prompt, images: [], history: [], nativeSessionId: w.sid, signal: w.abort.signal,
+        conversationId: 'c1', profile: w.profile, mode, model, effort, cwd, text: prompt, images: [], history: [], nativeSessionId: w.sid, signal: w.abort.signal,
         emit: (e) => void w.events.push(e),
         requestPermission: (q) => {
           w.asked.push(q);
@@ -264,7 +264,7 @@ test('Antigravity: streams a turn, keeps reasoning out, reports usage once, cont
   assert.equal(r.status, 'completed');
   assert.equal(w.said(), 'Hello from **Antigravity** 你好 👋');
   assert.ok(!JSON.stringify(w.events).includes('HIDDEN REASONING'));
-  assert.deepEqual(w.of('usage.updated').map((e) => [e.usage, e.model]), [[{ inputTokens: 100, outputTokens: 20, cachedTokens: 5 }, 'gemini-4-carbon-low']]);
+  assert.deepEqual(w.of('usage.updated').map((e) => [e.usage, e.model, e.effort]), [[{ inputTokens: 100, outputTokens: 20, cachedTokens: 5 }, 'gemini-4-carbon', 'low']]);
   assert.equal(w.of('session.created').length, 1);
   await w.turn('recall');
   assert.equal(w.said(), 'Remembered: Hi there');
@@ -277,6 +277,29 @@ test('Antigravity: streams a turn, keeps reasoning out, reports usage once, cont
   await w.turn('recall');
   assert.equal(w.of('session.resumed').length, 1);
   assert.match(w.said(), /Hi there \| recall/);
+});
+
+test('Antigravity: model and thinking level are chosen apart, and joined to the id it knows', async (t) => {
+  const w = world(t);
+  const steps: [string | undefined, string | undefined, string, string | undefined][] = [
+    // chosen model and level, then what the reply says was used
+    [undefined, undefined, 'gemini-4-neon', 'high'], // what the account starts with
+    [undefined, 'low', 'gemini-4-neon', 'low'],
+    ['gemini-4-carbon', undefined, 'gemini-4-carbon', 'medium'],
+    ['gemini-4-carbon', 'low', 'gemini-4-carbon', 'low'],
+    ['gemini-4-carbon', 'xhigh', 'gemini-4-carbon', 'medium'], // not one of its levels
+    ['gemini-pro-orchestrator', 'high', 'gemini-pro-orchestrator', undefined], // has none
+    ['gemini-4-neon-xhigh', undefined, 'gemini-4-neon', 'xhigh'], // an older conversation, with both in one id
+    [undefined, undefined, 'gemini-4-neon', 'high'],
+  ];
+  for (const [model, effort, usedModel, usedEffort] of steps) {
+    assert.equal((await w.turn('Hi', 'agent', model, effort)).status, 'completed');
+    assert.deepEqual(w.of('usage.updated').map((e) => [e.model, e.effort]), [[usedModel, usedEffort]], `${model} at ${effort}`);
+  }
+  assert.deepEqual(
+    w.requests().filter((x) => x.method === 'session/set_model').map((x) => x.params.modelId),
+    ['gemini-4-neon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-pro-orchestrator', 'gemini-4-neon-xhigh', 'gemini-4-neon-high'],
+  );
 });
 
 test('Antigravity: runs with its own settings folder and without API variables', async (t) => {
@@ -428,9 +451,14 @@ test('Antigravity: account and models are read without a turn, and without the a
   assert.deepEqual([st.installed, st.signedIn, st.billing], [true, true, 'subscription']);
   assert.ok(!/example\.com|private/.test(JSON.stringify(st)));
   assert.equal(st.rateLimits?.reached, false);
-  assert.deepEqual((await w.adapter.listModels(w.profile)).map((m) => m.id), ['gemini-4-neon-high', 'gemini-4-carbon-low']);
+  assert.deepEqual((await w.adapter.listModels(w.profile)).map((m) => [m.id, m.label, m.efforts, m.defaultEffort]), [
+    ['gemini-4-neon', 'Gemini 4 Neon', ['low', 'high', 'xhigh'], 'low'],
+    ['gemini-4-carbon', 'Gemini 4 Carbon', ['low', 'medium'], 'medium'],
+    ['gemini-pro-orchestrator', 'Orchestrator (Carbon)', undefined, undefined],
+  ]);
   await w.turn('Hi');
   assert.equal((await w.adapter.status(w.profile)).plan, 'Google AI Pro', 'the plan is learnt from the first session');
+  assert.deepEqual((await w.adapter.listModels(w.profile)).filter((m) => m.isDefault).map((m) => [m.id, m.defaultEffort]), [['gemini-4-neon', 'high']], 'and so is its default');
   process.env.FAKE_AGY_ACCOUNT = 'apikey';
   assert.equal((await w.adapter.status(w.profile)).billing, 'pay_as_you_go', 'a metered login is not taken for the plan');
   process.env.FAKE_AGY_ACCOUNT = 'none';

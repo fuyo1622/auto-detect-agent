@@ -107,7 +107,7 @@ try {
   let page;
   ({ browser, page } = await attach());
   await page.waitFor(`!!document.querySelector('#ws-input')`, 20000).catch(async (e) => {
-    const shows = await page.evaluate(`({ url: location.href, state: document.readyState, body: document.body?.className, text: document.body?.innerText.slice(0, 300) })`).catch((x) => String(x));
+    const shows = await page.evaluate(`({ url: location.href, state: document.readyState, body: document.body?.className, text: document.body?.innerText.slice(0, 300), loaded: performance.getEntriesByType('resource').map((r) => [r.name.replace(location.origin, ''), r.responseStatus, Math.round(r.startTime), Math.round(r.duration)].join(' ')) })`).catch((x) => String(x));
     throw new Error(`${e.message}; it shows ${JSON.stringify(shows)}; ${page.consoleErrors.join(' ; ')}`);
   });
   check('the page is shown in a window of its own', (await until(() => windowTitle(win.pid))) === 'Agent Monitor', windowTitle(win.pid));

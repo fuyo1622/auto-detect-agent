@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ClaudeUsageReader } from '../../agents/claude-usage.ts';
+import { CLAUDE_MODELS } from '../../agents/defs.ts';
 import { parseClaudeAuth } from '../../agents/parse.ts';
 import { runCli, type CliResult } from '../../launch.ts';
 import { NODE_FOR_SCRIPTS } from '../../config.ts';
@@ -25,12 +26,7 @@ type Runner = (file: string, args: string[], timeoutMs?: number, env?: NodeJS.Pr
 export const MCP_SERVER = 'agentmonitor';
 export const PERMISSION_TOOL = `mcp__${MCP_SERVER}__approve`;
 
-export const CLAUDE_CHAT_MODELS: ModelInfo[] = [
-  { id: 'opus', label: 'Opus (latest)', isDefault: true },
-  { id: 'sonnet', label: 'Sonnet (latest)' },
-  { id: 'haiku', label: 'Haiku (latest)' },
-  { id: 'fable', label: 'Fable (latest)' },
-];
+export const CLAUDE_CHAT_MODELS: ModelInfo[] = CLAUDE_MODELS.map((m) => ({ ...m, ...(m.id === 'opus' ? { isDefault: true } : {}) }));
 
 const CHAT_PROMPT =
   'You are being used as a general-purpose chat assistant from the Agent Monitor workspace (chat mode). No tools are available. ' +
@@ -178,6 +174,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
 
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     if (input.model) args.push('--model', input.model);
+    if (input.effort) args.push('--effort', input.effort);
     if (sessionId) args.push('--resume', sessionId);
     else args.push('--session-id', newId!);
 
@@ -209,6 +206,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     }
 
     const env = profileEnv(profile);
+    if (input.effort) delete env.CLAUDE_CODE_EFFORT_LEVEL; // it would win over the level chosen here
     env.MCP_TOOL_TIMEOUT = String(6 * 3600_000); // a permission prompt waits for the user, however long that takes
     const child = (this.o.spawn ?? defaultSpawn)(exe, args, { ...env, CLAUDE_CODE_ENTRYPOINT: env.CLAUDE_CODE_ENTRYPOINT ?? 'sdk-cli' });
     child.stdin.on('error', () => {});

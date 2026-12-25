@@ -1,7 +1,7 @@
 # Roadmap
 
 What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0),
-the app's own window (0.8.0), Traditional Chinese (0.9.0), and Claude Code's plan limits (0.10.0).
+the app's own window (0.8.0), Traditional Chinese (0.9.0), Claude Code's plan limits (0.10.0), and the thinking level apart from the model (0.10.1).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 

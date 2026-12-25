@@ -215,6 +215,14 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       create index pins_conv on pins(conversation_id, created_at);
     `,
   },
+  {
+    version: 4,
+    name: 'thinking level, apart from the model',
+    sql: `
+      alter table conversations add column effort text;
+      alter table messages add column effort text;
+    `,
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

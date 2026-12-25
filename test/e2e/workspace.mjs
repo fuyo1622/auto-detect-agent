@@ -104,6 +104,20 @@ try {
   check('the conversation is named after the first message', /Say hello/.test(title ?? ''), title);
   check('it is listed in the sidebar', /Say hello/.test(await $text('#ws-side')));
 
+  step('model and thinking level, chosen apart');
+  const options = (sel) => page.evaluate(`[...document.querySelectorAll('${sel} option')].map(o => (o.selected ? '*' : '') + o.textContent.trim()).join(', ')`);
+  const pick = (sel, value) => page.evaluate(`(() => { const s = document.querySelector('${sel}'); s.value = ${JSON.stringify('VALUE')}; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()`.replace('VALUE', value));
+  check('the levels of the default model are offered, with its own default named', (await options('#ws-effort')) === '*Thinking: default (Medium), Thinking: Low, Thinking: Medium, Thinking: High, Thinking: Extra high', await options('#ws-effort'));
+  await pick('#ws-effort', 'high');
+  await page.waitFor(`/High/.test(document.querySelector('.ws-prof')?.innerText ?? '')`, 10000);
+  await sendText('Say hello again');
+  await page.waitFor(`/fake-model · High/.test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 20000).catch(() => undefined);
+  await idle();
+  check('the reply says at which level it was written', /fake-model · High/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' ').slice(0, 160));
+  await pick('#ws-model', 'fake-mini');
+  await page.waitFor(`document.querySelectorAll('#ws-effort option').length === 3`, 10000).catch(() => undefined);
+  check('another model brings its own levels and keeps the chosen one if it has it', (await options('#ws-effort')) === 'Thinking: default (Low), Thinking: Low, *Thinking: High', await options('#ws-effort'));
+
   step('agent mode in a project folder, with approvals');
   await click('[data-w=new]');
   await page.waitFor(`!!document.querySelector('input[name=ws-new-mode][value=agent]')`);
@@ -209,7 +223,7 @@ try {
   step('update Codex from the app (stand-in updater)');
   const program = async () => (await api('GET', '/api/ws/bootstrap')).json.programs.find((p) => p.id === 'codex');
   const row = () => page.evaluate(`[...document.querySelectorAll('#ws-programs tbody tr')].find(r => /Codex/.test(r.innerText))?.innerText.replace(/\\s+/g, ' ') ?? ''`);
-  const modelNames = () => page.evaluate(`[...document.querySelectorAll('#ws-composer select option')].map(o => o.textContent.trim()).join(',')`);
+  const modelNames = () => page.evaluate(`[...document.querySelectorAll('#ws-model option')].map(o => o.textContent.trim()).join(',')`);
   const pickCodex = async () => {
     await click('[data-w=new]');
     await page.waitFor(`!!document.querySelector('input[name=ws-new-profile]')`);

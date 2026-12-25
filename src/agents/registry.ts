@@ -13,6 +13,7 @@ import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type Agent
 import { baseName, normPath, readJsonFile } from '../util.ts';
 import { probeCodex, type CodexProbe } from './codex-rpc.ts';
 import { type ClaudeUsageProber, ClaudeUsageReader, probeClaudeUsage } from './claude-usage.ts';
+import { groupLevels } from './efforts.ts';
 import { AGENTS, CLAUDE_MODELS, findProgram, parseVersion, versionLess } from './defs.ts';
 import {
   codexRemoteState,
@@ -533,7 +534,7 @@ export class Agents extends EventEmitter {
             : parsed.detail,
     };
     s.actions = ['refresh', s.remote.state === 'off' ? 'remote-on' : 'remote-off'];
-    s.models = await this.cachedModels('antigravity', async () => parseAgyModels((await this.run(exe, ['models'], 30_000)).stdout));
+    s.models = await this.cachedModels('antigravity', async () => groupLevels(parseAgyModels((await this.run(exe, ['models'], 30_000)).stdout)));
   }
 
   private async checkOpencode(exe: string, s: AgentStatus): Promise<void> {

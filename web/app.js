@@ -1,4 +1,5 @@
 // Agent Monitor: the iPhone app, and the dashboard at http://127.0.0.1:7421 on the PC.
+import { keepLevel, levelName, levelsOf } from './efforts.js';
 import { choose, chosen, fromPC, lang, LANGUAGES, LOCALE, T, tr } from './i18n/index.js';
 
 const TOKEN_KEY = 'agentMonitor.token';
@@ -802,7 +803,7 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
 async function openLaunch(agentId) {
   const agents = (S.state?.agents || []).filter((a) => a.installed);
   const pick = agents.find((a) => a.id === agentId) || agents.find((a) => a.id === S.launch?.agent) || agents[0];
-  S.launch = { agent: pick?.id, cwd: S.launch?.cwd || '', custom: '', model: '', remote: true };
+  S.launch = { agent: pick?.id, cwd: S.launch?.cwd || '', custom: '', model: '', effort: '', remote: true };
   openSheet({ type: 'launch' });
   try {
     S.folders = await api('/api/folders');
@@ -855,6 +856,12 @@ function launchHtml() {
         .map((m) => `<option value="${esc(m.id)}" ${m.id === L.model ? 'selected' : ''}>${esc(fromPC(m.label))}</option>`)
         .join('')}</select>`
     : '';
+  const levels = models ? levelsOf(a.models, L.model).efforts : [];
+  const effort = levels.length
+    ? T`<div class="label">Thinking level</div><select id="l-effort" class="field" data-act="l-effort" aria-label="Thinking level"><option value="">Default</option>${levels
+        .map((e) => `<option value="${esc(e)}" ${e === L.effort ? 'selected' : ''}>${esc(levelName(e))}</option>`)
+        .join('')}</select>`
+    : '';
 
   let remote;
   if (a.id === 'claude' || a.id === 'antigravity') {
@@ -871,7 +878,7 @@ function launchHtml() {
   return T`${head}
     <div class="label">Agent</div><div class="picks">${picks}</div>
     <div class="label">Folder</div>${folderField}${custom}${trustNote}
-    ${models}
+    ${models}${effort}
     <div class="label">Remote</div>${remote}
     <button class="btn primary block go ${busy ? 'busy' : ''}" data-act="launch-go" ${cwd ? '' : 'disabled'}>${busy ? tr('Starting…') : T`Start ${esc(a.name)}`}</button>
     <p class="help">It opens in a new Windows Terminal tab on the PC.</p>`;
@@ -885,7 +892,7 @@ async function launchGo() {
   S.busy.add('launch');
   renderSheet();
   try {
-    const r = await api('/api/launch', { method: 'POST', body: { agent: L.agent, cwd, model: L.model || undefined, remote: !!L.remote } });
+    const r = await api('/api/launch', { method: 'POST', body: { agent: L.agent, cwd, model: L.model || undefined, effort: L.effort || undefined, remote: !!L.remote } });
     if (!r.ok) {
       toast(fromPC(r.message), 'error');
       return;
@@ -1208,7 +1215,7 @@ document.addEventListener('click', (e) => {
       break;
     case 'l-agent':
       S.launch.agent = d.agent;
-      S.launch.model = '';
+      S.launch.model = S.launch.effort = '';
       if (!S.launch.custom && !(S.folders || []).find((f) => f.path === S.launch.cwd && f.trustedBy.includes(d.agent))) {
         S.launch.cwd = defaultFolder(d.agent) || S.launch.cwd;
       }
@@ -1323,7 +1330,11 @@ document.addEventListener('change', (e) => {
     S.launch.cwd = el.value;
     renderSheet();
   } else if (d.act === 'l-model' && S.launch) {
+    S.launch.effort = keepLevel(S.state?.agents?.find((x) => x.id === S.launch.agent)?.models ?? [], el.value, S.launch.effort);
     S.launch.model = el.value;
+    renderSheet();
+  } else if (d.act === 'l-effort' && S.launch) {
+    S.launch.effort = el.value;
   } else if (d.act === 'l-remote' && S.launch) {
     S.launch.remote = el.checked;
   }

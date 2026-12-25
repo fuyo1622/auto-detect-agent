@@ -396,7 +396,61 @@ test('Antigravity: chat, then agent mode with an approval from the phone, a diff
   const diff = await phone('GET', `/api/ws/conversations/${c.id}/diff`);
   assert.match(JSON.stringify(diff.json), /hello\.txt/);
   fs.rmSync(path.join(project, 'hello.txt'));
-  assert.deepEqual((await phone('GET', `/api/ws/profiles/${p.id}/models`)).json.models.map((m: any) => m.id), ['gemini-4-neon-high', 'gemini-4-carbon-low']);
+  assert.deepEqual((await phone('GET', `/api/ws/profiles/${p.id}/models`)).json.models.map((m: any) => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator']);
+});
+
+// ---------------------------------------------------------------- thinking level
+
+test('the thinking level is chosen apart from the model, kept with the conversation and shown on the reply', async () => {
+  const claude = await profileOf('claude-code');
+  process.env.CLAUDE_CODE_EFFORT_LEVEL = 'low'; // would win over the flag
+  try {
+    const c = (await phone('POST', '/api/ws/conversations', { profileId: claude.id, model: 'opus', effort: 'max' })).json;
+    assert.deepEqual([c.model, c.effort], ['opus', 'max']);
+    await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'which level?' });
+    let v = await settled(c.id);
+    assert.equal(lastText(v), 'model=opus effort=max env=none');
+    assert.equal(v.messages.at(-1).effort, 'max');
+
+    const only = (await phone('PATCH', `/api/ws/conversations/${c.id}`, { effort: 'high' })).json;
+    assert.deepEqual([only.model, only.effort], ['opus', 'high'], 'the level alone');
+    const both = (await phone('PATCH', `/api/ws/conversations/${c.id}`, { model: 'sonnet', effort: 'low' })).json;
+    assert.deepEqual([both.model, both.effort], ['sonnet', 'low']);
+    const model = (await phone('PATCH', `/api/ws/conversations/${c.id}`, { model: 'haiku' })).json;
+    assert.deepEqual([model.model, model.effort], ['haiku', undefined], 'another model starts at its own default');
+    await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'which level?' });
+    v = await settled(c.id);
+    assert.equal(lastText(v), 'model=haiku effort=none env=low', 'nothing chosen: Claude Code’s own setting counts');
+    assert.equal(v.messages.at(-1).effort, undefined);
+
+    const md = await phone('GET', `/api/ws/conversations/${c.id}/export`);
+    assert.match(md.text, /\(max\)/);
+    for (const effort of ['--dangerously-skip-permissions', 'High', 'a b', 5]) {
+      assert.equal((await phone('PATCH', `/api/ws/conversations/${c.id}`, { effort })).status, 400, String(effort));
+      assert.equal((await phone('POST', '/api/ws/conversations', { profileId: claude.id, effort })).status, 400, String(effort));
+    }
+  } finally {
+    delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  }
+});
+
+test('Codex: the level is set for a turn only when it changes, and back to the user’s own setting', async () => {
+  const codex = await profileOf('codex');
+  const models = (await phone('GET', `/api/ws/profiles/${codex.id}/models`)).json.models;
+  assert.deepEqual(models.map((m: any) => [m.id, m.efforts, m.defaultEffort]).slice(0, 2), [
+    ['fake-model', ['low', 'medium', 'high', 'xhigh'], 'medium'], // "medium" is from config.toml
+    ['fake-mini', ['low', 'high'], 'low'], // which this model doesn't take
+  ]);
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  const used: unknown[] = [];
+  for (const patch of [{}, { effort: 'xhigh' }, {}, { effort: null }, { model: 'fake-mini', effort: null }]) {
+    if (Object.keys(patch).length) assert.equal((await phone('PATCH', `/api/ws/conversations/${c.id}`, patch)).status, 200);
+    await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Hello' });
+    used.push((await settled(c.id)).messages.at(-1).effort);
+  }
+  assert.deepEqual(used, ['medium', 'xhigh', 'xhigh', 'medium', 'low']);
+  const all = fs.readFileSync(codexLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(all.filter((m) => m.method === 'turn/start').slice(-5).map((m) => m.params.effort), [undefined, 'xhigh', undefined, 'medium', 'low']);
 });
 
 test('switching provider: preview, consent, and exactly the previewed text goes to the new provider once', async () => {

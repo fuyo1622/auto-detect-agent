@@ -83,6 +83,7 @@ function toConversation(r: Row): Conversation {
     mode: r.mode,
     activeProfileId: opt(r.active_profile_id),
     model: opt(r.model),
+    effort: opt(r.effort),
     workingDir: opt(r.working_dir),
     pinned: !!r.pinned,
     archived: !!r.archived,
@@ -101,6 +102,7 @@ function toMessage(r: Row): Message {
     providerId: opt(r.provider_id),
     profileId: opt(r.profile_id),
     model: opt(r.model),
+    effort: opt(r.effort),
     sessionId: opt(r.session_id),
     content: json<ContentBlock[]>(r.content, []),
     status: r.status,
@@ -334,6 +336,7 @@ export class Repo {
       mode: c.mode ?? 'chat',
       activeProfileId: c.activeProfileId,
       model: c.model,
+      effort: c.effort,
       workingDir: c.workingDir,
       pinned: !!c.pinned,
       archived: !!c.archived,
@@ -343,10 +346,10 @@ export class Repo {
     };
     this.db
       .prepare(
-        `insert into conversations(id, title, project_id, mode, active_profile_id, model, working_dir, pinned, archived, source, created_at, updated_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `insert into conversations(id, title, project_id, mode, active_profile_id, model, effort, working_dir, pinned, archived, source, created_at, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(conv.id, conv.title, conv.projectId ?? null, conv.mode, conv.activeProfileId ?? null, conv.model ?? null, conv.workingDir ?? null, conv.pinned ? 1 : 0, conv.archived ? 1 : 0, conv.source, conv.createdAt, conv.updatedAt);
+      .run(conv.id, conv.title, conv.projectId ?? null, conv.mode, conv.activeProfileId ?? null, conv.model ?? null, conv.effort ?? null, conv.workingDir ?? null, conv.pinned ? 1 : 0, conv.archived ? 1 : 0, conv.source, conv.createdAt, conv.updatedAt);
     return conv;
   }
 
@@ -375,13 +378,13 @@ export class Repo {
     return rows.map(toConversation);
   }
 
-  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'mode' | 'activeProfileId' | 'model' | 'workingDir' | 'pinned' | 'archived' | 'projectId'>>): Conversation | undefined {
+  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'mode' | 'activeProfileId' | 'model' | 'effort' | 'workingDir' | 'pinned' | 'archived' | 'projectId'>>): Conversation | undefined {
     const c = this.getConversation(id);
     if (!c) return undefined;
     const n = { ...c, ...patch, updatedAt: Date.now() };
     this.db
-      .prepare('update conversations set title = ?, mode = ?, active_profile_id = ?, model = ?, working_dir = ?, pinned = ?, archived = ?, project_id = ?, updated_at = ? where id = ?')
-      .run(n.title, n.mode, n.activeProfileId ?? null, n.model ?? null, n.workingDir ?? null, n.pinned ? 1 : 0, n.archived ? 1 : 0, n.projectId ?? null, n.updatedAt, id);
+      .prepare('update conversations set title = ?, mode = ?, active_profile_id = ?, model = ?, effort = ?, working_dir = ?, pinned = ?, archived = ?, project_id = ?, updated_at = ? where id = ?')
+      .run(n.title, n.mode, n.activeProfileId ?? null, n.model ?? null, n.effort ?? null, n.workingDir ?? null, n.pinned ? 1 : 0, n.archived ? 1 : 0, n.projectId ?? null, n.updatedAt, id);
     return n;
   }
 
@@ -398,7 +401,7 @@ export class Repo {
   // ------------------------------------------------------------------ messages
 
   /** Appends a message at the next position of its conversation. */
-  addMessage(m: { conversationId: string; role: Role; content: ContentBlock[]; status?: MessageStatus; providerId?: ProviderId; profileId?: string; model?: string; sessionId?: string; createdAt?: number }): Message {
+  addMessage(m: { conversationId: string; role: Role; content: ContentBlock[]; status?: MessageStatus; providerId?: ProviderId; profileId?: string; model?: string; effort?: string; sessionId?: string; createdAt?: number }): Message {
     const now = m.createdAt ?? Date.now();
     const seqRow = this.db.prepare('select coalesce(max(seq), 0) + 1 as next from messages where conversation_id = ?').get(m.conversationId) as Row;
     const msg: Message = {
@@ -409,6 +412,7 @@ export class Repo {
       providerId: m.providerId,
       profileId: m.profileId,
       model: m.model,
+      effort: m.effort,
       sessionId: m.sessionId,
       content: m.content,
       status: m.status ?? 'complete',
@@ -417,15 +421,15 @@ export class Repo {
     };
     this.db
       .prepare(
-        `insert into messages(id, conversation_id, seq, role, provider_id, profile_id, model, session_id, content, status, created_at, updated_at)
-         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `insert into messages(id, conversation_id, seq, role, provider_id, profile_id, model, effort, session_id, content, status, created_at, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(msg.id, msg.conversationId, msg.seq, msg.role, msg.providerId ?? null, msg.profileId ?? null, msg.model ?? null, msg.sessionId ?? null, JSON.stringify(msg.content), msg.status, now, now);
+      .run(msg.id, msg.conversationId, msg.seq, msg.role, msg.providerId ?? null, msg.profileId ?? null, msg.model ?? null, msg.effort ?? null, msg.sessionId ?? null, JSON.stringify(msg.content), msg.status, now, now);
     if (!m.createdAt) this.touchConversation(m.conversationId);
     return msg;
   }
 
-  updateMessage(id: string, patch: Partial<Pick<Message, 'content' | 'status' | 'error' | 'usage' | 'model' | 'sessionId'>>): void {
+  updateMessage(id: string, patch: Partial<Pick<Message, 'content' | 'status' | 'error' | 'usage' | 'model' | 'effort' | 'sessionId'>>): void {
     const sets: string[] = [];
     const args: (string | number | null)[] = [];
     if (patch.content !== undefined) sets.push('content = ?'), args.push(JSON.stringify(patch.content));
@@ -433,6 +437,7 @@ export class Repo {
     if (patch.error !== undefined) sets.push('error = ?'), args.push(patch.error);
     if (patch.usage !== undefined) sets.push('usage = ?'), args.push(JSON.stringify(patch.usage));
     if (patch.model !== undefined) sets.push('model = ?'), args.push(patch.model);
+    if (patch.effort !== undefined) sets.push('effort = ?'), args.push(patch.effort);
     if (patch.sessionId !== undefined) sets.push('session_id = ?'), args.push(patch.sessionId);
     if (!sets.length) return;
     sets.push('updated_at = ?');

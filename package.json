@@ -1,6 +1,6 @@
 {
   "name": "auto-detect-agent",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "description": "Keeps Claude Code Remote Control reachable from your iPhone: finds sessions on this PC, reconnects them, and alerts you.",
   "type": "module",

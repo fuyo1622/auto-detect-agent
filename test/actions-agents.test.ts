@@ -145,6 +145,34 @@ test('start: refused for unknown or missing agents, missing folders and odd mode
   assert.equal(opened.length, 0);
 });
 
+test('start: the thinking level goes along in each agent’s own way, and only one the model has', async (t) => {
+  const { actions, opened, known } = setup(t, {
+    statuses: [
+      status('claude', { models: [{ id: 'opus', label: 'Opus', efforts: ['low', 'high', 'max'] }, { id: 'haiku', label: 'Haiku', efforts: ['low', 'high'] }] }),
+      status('codex', { models: [{ id: 'gpt-a', label: 'A', efforts: ['low', 'high', 'ultra'] }] }),
+      status('antigravity', { models: [{ id: 'neon', label: 'Neon', efforts: ['low', 'medium'], defaultEffort: 'medium' }, { id: 'orchestrator', label: 'Orchestrator' }] }),
+      status('opencode'),
+    ],
+  });
+  const command = async (agent: AgentId, model?: string, effort?: string) => {
+    const r = await actions.start({ agent, cwd: known, model, effort, remote: false }, { by: 'iPhone' });
+    return r.ok ? opened.pop()!.command.slice(1).join(' ') : r.message;
+  };
+  assert.equal(await command('claude', 'opus', 'max'), '--model opus --effort max');
+  assert.equal(await command('claude', undefined, 'high'), '--effort high');
+  assert.equal(await command('codex', 'gpt-a', 'ultra'), '-m gpt-a -c model_reasoning_effort=ultra --no-daemon');
+  assert.equal(await command('antigravity', 'neon', 'low'), '--model neon-low');
+  assert.equal(await command('antigravity', 'neon'), '--model neon-medium');
+  assert.equal(await command('antigravity', 'orchestrator'), '--model orchestrator');
+  const refused = /Pick a thinking level/;
+  assert.match(await command('claude', 'haiku', 'max'), refused, 'not a level of this model');
+  assert.match(await command('claude', undefined, 'max'), refused, 'not a level of every model');
+  assert.match(await command('claude', 'opus', 'high --dangerously-skip-permissions'), refused);
+  assert.match(await command('antigravity', undefined, 'low'), refused);
+  assert.match(await command('opencode', undefined, 'low'), refused);
+  assert.equal(opened.length, 0);
+});
+
 test('start: dry run plans the command and opens nothing', async (t) => {
   const { actions, opened, remembered, known } = setup(t, { dryRun: true });
   const r = await actions.start({ agent: 'antigravity', cwd: known, model: 'gemini-4', remote: true }, { by: 'PC', admin: true });

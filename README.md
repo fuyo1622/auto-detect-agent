@@ -78,6 +78,10 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 - **Antigravity** runs through its official ACP server (`agy acp`) with rules of its own: your Antigravity settings are
   neither used nor changed, and paid AI credits are off. There is one Google login per Windows user. Conversations of
   the Antigravity app and CLI stay separate; its own Remote Control reaches those.
+- **Model and thinking level** are two choices next to the message box, for Claude Code, Codex and Antigravity. Only the
+  levels of the chosen model are offered, and each reply names the one it used. **Default** leaves it to the agent's own
+  settings, which are never changed. Codex's *Ultra* and *Persistent* run extra agents or keep going by themselves, so they
+  are offered only for sessions in a terminal (New session, below).
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
 - **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets.
@@ -144,7 +148,7 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
 | Antigravity | Google account | per model group, 5 hours and week | always-on (`agy remote-control`), and per session | Antigravity app or site |
 | opencode | its sign-ins | not reported | phone access over your tailnet (see below) | Safari, with a one-time link |
 
-- **New session** (Sessions tab, or on a card): pick the agent, folder and model, and it opens in a new Windows
+- **New session** (Sessions tab, or on a card): pick the agent, folder, model and thinking level, and it opens in a new Windows
   Terminal tab on the PC, with remote control on where the agent has it. The phone lists the folders your agents
   already trust and those you started from here; the PC can also type any folder. The first time in a folder, the
   agent may ask in the terminal whether to trust it.
@@ -319,7 +323,7 @@ traffic over your tailnet.
 - **What the phone can do in the monitor:** only the listed actions (reconnect or resume known sessions, restart or start the Claude
   app, start an agent, turn an agent's remote control on or off) and the settings above, except Start when you sign
   in. It can never run arbitrary commands: it starts only the four agents' own programs, in a folder from the list,
-  with a model from the agent's list, and nothing else on the command line. It can't install or update programs.
+  with a model and thinking level from the agent's list, and nothing else on the command line. It can't install or update programs.
 - **What the phone can do in the workspace:** read and write conversations, use agent mode in folders from the list, and
   answer approvals. An approval lets the agent run that command on this PC, so pair only phones you trust. Profiles, API
   keys, budgets, imports and new folders are PC-only.

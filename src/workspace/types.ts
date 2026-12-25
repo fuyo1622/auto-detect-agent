@@ -82,6 +82,8 @@ export interface Conversation {
   mode: Mode;
   activeProfileId?: string;
   model?: string;
+  /** Thinking level. Undefined: the default of the model. */
+  effort?: string;
   workingDir?: string;
   pinned: boolean;
   archived: boolean;
@@ -149,6 +151,8 @@ export interface Message {
   providerId?: ProviderId;
   profileId?: string;
   model?: string;
+  /** The thinking level it was written at, where that is known. */
+  effort?: string;
   sessionId?: string;
   content: ContentBlock[];
   status: MessageStatus;
@@ -239,14 +243,14 @@ export interface Capabilities {
 export type AgentEvent =
   | { type: 'session.created'; nativeSessionId: string }
   | { type: 'session.resumed'; nativeSessionId: string }
-  | { type: 'message.started'; model?: string }
+  | { type: 'message.started'; model?: string; effort?: string }
   | { type: 'message.delta'; text: string }
   | { type: 'message.completed'; text?: string }
   | { type: 'tool.started'; id: string; tool: string; title: string; input?: string }
   | { type: 'tool.output'; id: string; delta: string }
   | { type: 'tool.completed'; id: string; status: ToolStatus; output?: string; exitCode?: number | null; files?: string[] }
   | { type: 'diff.updated'; diff: string }
-  | { type: 'usage.updated'; usage: TokenUsage; model?: string }
+  | { type: 'usage.updated'; usage: TokenUsage; model?: string; effort?: string }
   | { type: 'rate_limit.updated'; snapshot: RateLimitSnapshot }
   | { type: 'rate_limit.reached'; message: string; resetsAt?: number }
   | { type: 'notice'; text: string }

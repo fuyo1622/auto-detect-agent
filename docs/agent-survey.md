@@ -33,6 +33,7 @@ sessions.
 | Long-lived protocol | none official (Agent SDK; third-party ACP adapter) | **`codex app-server`**: documented JSON-RPC over stdio or WebSocket (`thread/*`, `turn/*`, approvals) | **`agy acp`** (Agent Client Protocol), `agy agentapi` | **HTTP server** (`opencode serve` / background service), `opencode acp` |
 | List / resume sessions | `~/.claude/sessions/*.json` (used today), `--resume`, `claude agents --json`, `--bg` | `codex resume`, `thread/list` | `agy conversations`, `--conversation` | `opencode session list` |
 | Quota / usage | no command; the `get_usage` control request over stream-json input (experimental, verified with 2.1.328; used since 0.10.0) | `account/rateLimits/read`, `account/usage/read` in app-server (verified in the generated schema) | `agy usage` (verified: weekly and 5-hour limits, per model family) | `opencode stats` |
+| Thinking level | `--effort low…max`; `CLAUDE_CODE_EFFORT_LEVEL` wins over it; the `initialize` control request lists the levels per model | per model in `model/list` and `models_cache.json`; `effort` in `turn/start` (stays for later turns), `-c model_reasoning_effort=…` | part of the model id (`gemini-4-neon-high`), as `agy models` lists it | none found |
 
 ## 3. Three ways to do remote control
 

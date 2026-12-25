@@ -87,11 +87,11 @@ test('Codex: models from models_cache.json, hidden ones left out, in picker orde
     models: [
       { slug: 'b', display_name: 'B', visibility: 'list', priority: 2 },
       { slug: 'hidden', display_name: 'Hidden', visibility: 'hide', priority: 0 },
-      { slug: 'a', display_name: 'A', visibility: 'list', priority: 1 },
+      { slug: 'a', display_name: 'A', visibility: 'list', priority: 1, default_reasoning_level: 'low', supported_reasoning_levels: [{ effort: 'low' }, { effort: 'ultra' }, { effort: '--x' }, {}] },
     ],
   });
   assert.deepEqual(parseCodexModels(text), [
-    { id: 'a', label: 'A' },
+    { id: 'a', label: 'A', efforts: ['low', 'ultra'] },
     { id: 'b', label: 'B' },
   ]);
   assert.deepEqual(parseCodexModels('{'), []);

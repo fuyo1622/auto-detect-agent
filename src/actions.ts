@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENTS, launchCommand } from './agents/defs.ts';
+import { EFFORT_RE, joinLevel } from './agents/efforts.ts';
 import type { Agents } from './agents/registry.ts';
 import type { Config } from './config.ts';
 import { describeLaunch, isAlive, killTree, launchInTerminal, launchPackagedApp } from './launch.ts';
@@ -93,13 +94,23 @@ export class Actions extends EventEmitter {
     if (model && !req.admin && status?.models.length && !status.models.some((m) => m.id === model)) {
       return { ok: false, message: 'Pick a model from the list.' };
     }
+    const effort = input.effort?.trim() || undefined;
+    if (effort) {
+      // Without a model it has to be a level that all of them take: the agent picks the model itself.
+      const offered = (model ? status?.models.filter((m) => m.id === model) : status?.models) ?? [];
+      if (!def.launchModels || !EFFORT_RE.test(effort) || !offered.length || !offered.every((m) => m.efforts?.includes(effort))) {
+        return { ok: false, message: 'Pick a thinking level from the list.' };
+      }
+    }
+    // Antigravity knows a model and its level by one id.
+    const modelId = model && input.agent === 'antigravity' ? joinLevel(status?.models ?? [], model, effort) : model;
 
     const folder = known?.path ?? cwd;
     const name = baseName(folder) ?? folder;
     const remote = status?.remote;
     // Codex sessions are reachable only by joining its remote-control daemon, so only when that is on.
     const wantsRemote = input.agent === 'codex' ? !!input.remote && remote?.state === 'on' : !!input.remote;
-    const spec: ResumeSpec = { cwd: folder, title: `${def.name} · ${name}`, command: launchCommand(exe, { agent: input.agent, model, remote: wantsRemote }) };
+    const spec: ResumeSpec = { cwd: folder, title: `${def.name} · ${name}`, command: launchCommand(exe, { agent: input.agent, model: modelId, effort, remote: wantsRemote }) };
     const steps: Step[] = [{ describe: `Open Windows Terminal. ${describeLaunch(spec)}`, run: () => this.launch.inTerminal(spec, this.log) }];
 
     let hint = '';
