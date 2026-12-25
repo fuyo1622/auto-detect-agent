@@ -121,6 +121,8 @@ export class Workspace {
         },
         log,
         bridge: this.bridge,
+        usage: d.agents.claudeUsage,
+        onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
         runsDir: path.join(this.dataDir, 'runs'),
         permissionServer: () => (PACKAGED ? { command: process.execPath, args: ['mcp-permission'] } : { command: process.execPath, args: [path.join(ROOT, 'src', 'main.ts'), 'mcp-permission'] }),
       }),
@@ -649,7 +651,11 @@ export class Workspace {
       }),
 
       // ---------------------------------------------------------- usage and policy
-      r('GET', /^\/api\/ws\/usage$/, 'any', () => this.usage()),
+      r('GET', /^\/api\/ws\/usage$/, 'any', () => {
+        // New limits arrive as an event a few seconds later.
+        for (const p of this.repo.listProfiles()) if (p.enabled) this.engine.adapter(p.providerId)?.refreshLimits?.(p);
+        return this.usage();
+      }),
       r('PATCH', /^\/api\/ws\/policy$/, 'admin', (c) => {
         const next = cleanPolicy({ ...getPolicy(this.repo), ...(c.body ?? {}) });
         this.repo.setSetting('usagePolicy', next);

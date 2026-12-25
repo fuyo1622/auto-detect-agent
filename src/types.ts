@@ -186,7 +186,7 @@ export interface AgentStatus {
   plan?: string;
   remote: AgentRemote;
   quota: QuotaWindow[];
-  /** Why there is no quota, e.g. "Shown inside Claude Code (/usage)". */
+  /** Why there is no quota, e.g. "not reported by opencode." */
   quotaNote?: string;
   models: ModelOption[];
   /** Launching a session takes a model choice (otherwise the agent picks its default). */

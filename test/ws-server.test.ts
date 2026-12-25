@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, before, test } from 'node:test';
+import { ClaudeUsageReader, probeClaudeUsage } from '../src/agents/claude-usage.ts';
 import { loadConfig } from '../src/config.ts';
 import { Notifier } from '../src/notify.ts';
 import { Pairing } from '../src/pairing.ts';
@@ -66,6 +67,7 @@ before(async () => {
   agents = Object.assign(new EventEmitter(), {
     exe: () => undefined,
     list: [codexProgram('0.1.0', '0.2.0')],
+    claudeUsage: new ClaudeUsageReader((exe, env) => probeClaudeUsage(exe, env, cfg.paths.data)),
     folders: () => [
       { path: project, name: 'project', trustedBy: ['codex'] },
       { path: os.homedir(), name: 'home', trustedBy: ['claude'] },
@@ -291,6 +293,17 @@ test('Codex: Stop interrupts a streaming reply and keeps what arrived', async ()
 });
 
 // ---------------------------------------------------------------- Claude Code
+
+test('opening the usage page brings Claude Code’s plan limits, without a turn', async () => {
+  const claude = await profileOf('claude-code');
+  const limits = await until('the limits', async () => (await phone('GET', '/api/ws/usage')).json.profiles.find((p: any) => p.profileId === claude.id).rateLimits);
+  assert.deepEqual(limits.windows.map((w: any) => [w.label, w.usedPercent]), [['5 hours', 42], ['Week', 15]]);
+  assert.ok(limits.windows.every((w: any) => w.resetsAt > Date.now()));
+  assert.equal(limits.reached, false);
+  const usage = (await admin('GET', '/api/ws/usage')).json.profiles.find((p: any) => p.profileId === claude.id);
+  assert.equal(usage.usageKind, 'quota');
+  assert.equal(usage.today.events, 0, 'asking is not a turn');
+});
 
 test('Claude Code headless needs an explicit opt-in, then chats through the user’s own CLI', async () => {
   const claude = await profileOf('claude-code');

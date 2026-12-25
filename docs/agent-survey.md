@@ -32,7 +32,7 @@ sessions.
 | Structured output | `--output-format stream-json`, `--input-format stream-json` | `exec --json` (JSONL) | `--output-format stream-json`, `--input-format stream-json` | HTTP API, `session export` |
 | Long-lived protocol | none official (Agent SDK; third-party ACP adapter) | **`codex app-server`**: documented JSON-RPC over stdio or WebSocket (`thread/*`, `turn/*`, approvals) | **`agy acp`** (Agent Client Protocol), `agy agentapi` | **HTTP server** (`opencode serve` / background service), `opencode acp` |
 | List / resume sessions | `~/.claude/sessions/*.json` (used today), `--resume`, `claude agents --json`, `--bg` | `codex resume`, `thread/list` | `agy conversations`, `--conversation` | `opencode session list` |
-| Quota / usage | none from the CLI (only `/usage` inside a session) | `account/rateLimits/read`, `account/usage/read` in app-server (verified in the generated schema) | `agy usage` (verified: weekly and 5-hour limits, per model family) | `opencode stats` |
+| Quota / usage | no command; the `get_usage` control request over stream-json input (experimental, verified with 2.1.328; used since 0.10.0) | `account/rateLimits/read`, `account/usage/read` in app-server (verified in the generated schema) | `agy usage` (verified: weekly and 5-hour limits, per model family) | `opencode stats` |
 
 ## 3. Three ways to do remote control
 
@@ -81,7 +81,7 @@ because it is the most complete documented protocol.
    on, open the right link.
 3. **Sessions:** one list for all agents. Keep Claude's alerts and reconnect; add Codex (daemon status, threads) and
    Antigravity (daemon status, conversations).
-4. **Quota panel:** Codex rate limits and Antigravity usage now; Claude and opencode where something is readable.
+4. **Quota panel:** Claude Code, Codex and Antigravity limits now; opencode where something is readable.
 
 Not tested yet, because each one turns on remote access to this PC: Codex's remote-control daemon after updating to
 0.157.1, `agy remote-control start`, and opencode pairing. These are the first checks of the build.

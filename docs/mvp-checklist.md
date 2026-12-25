@@ -7,7 +7,7 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-25, version 0.9.0. `npm test`: 285/285. `npm run e2e:workspace:exe`: 42/42.
+Last updated 2026-12-25, version 0.10.0. `npm test`: 295/295. `npm run e2e:workspace:exe`: 44/44.
 `npm run e2e:hosts:exe`: 43/43. `npm run e2e:window:exe`: 33/33. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug.
 
 ## Phase A — Foundation
@@ -90,6 +90,7 @@ Last updated 2026-12-25, version 0.9.0. `npm test`: 285/285. `npm run e2e:worksp
 | [x] | Limits in Chinese and pinned requirements survive handoffs (0.7.0) | U, B |
 | [x] | The app opens in a window of its own instead of the browser (0.8.0) | U, `npm run e2e:window:exe` with the real web view. Not tried on Windows 10 |
 | [x] | Traditional Chinese next to English: pages, messages of the PC, push, tray icon, window (0.9.0) | U (fails when a text has no translation), `npm run e2e:window:exe`, M at desktop and phone size. Push in Chinese not seen on a real iPhone |
+| [x] | Claude Code's 5-hour and weekly limits, in the monitor and the workspace (0.10.0) | U, B, L 2026-12-25 (Pro plan, no tokens used). Limits of single models not seen live |
 
 ## Still to verify (needs the user)
 

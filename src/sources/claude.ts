@@ -61,6 +61,8 @@ export class ClaudeSource {
   private readonly desktopMetaFiles = new Map<string, { mtimeMs: number; meta: DesktopMeta }>();
   /** Session processes (pid:start) that had Remote Control on at some point. */
   private readonly rcSeen = new Set<string>();
+  /** Records of running `claude -p` commands (a workspace turn, a question about usage): never sessions to go back to. */
+  private readonly oneOffs = new Set<string>();
   private readonly superseded: Record<string, number>;
   private readonly onSupersededChange: () => void;
 
@@ -102,9 +104,13 @@ export class ClaudeSource {
     for (const proc of sessionProcs) {
       const args = splitCommandLine(proc.cmd ?? '').slice(1);
       const desktop = proc.ppid === appPid || args.includes('--input-format');
-      if (!desktop && !isInteractiveCli(args)) continue;
       const reg = (regByPid.get(proc.pid) ?? []).find((r) => sameProcess(r, proc));
       if (reg) linked.add(reg);
+      // One-off commands register too. Their process is alive, so the record is not a crash either.
+      if (args.includes('--no-session-persistence') || (!desktop && !isInteractiveCli(args))) {
+        if (reg) this.oneOffs.add(recordId(reg));
+        continue;
+      }
       if (reg?.spare) continue;
       // The Claude app also runs helper processes; only the ones it registered are sessions.
       if (desktop && !reg) continue;
@@ -139,6 +145,16 @@ export class ClaudeSource {
           changed = true;
         }
       }
+    }
+    // A one-off command that was stopped (a workspace turn, say) leaves its record behind: not a crash.
+    const known = new Map(registry.map((r) => [recordId(r), r]));
+    for (const id of this.oneOffs) {
+      const reg = known.get(id);
+      if (reg && linked.has(reg)) continue;
+      this.oneOffs.delete(id);
+      if (!reg) continue;
+      this.superseded[id] = now;
+      changed = true;
     }
     for (const [id, at] of Object.entries(this.superseded)) {
       if (now - at > retention + 3600_000) {

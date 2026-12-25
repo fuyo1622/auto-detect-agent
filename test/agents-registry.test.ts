@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
+import type { ClaudeUsageAnswer } from '../src/agents/claude-usage.ts';
 import type { CodexProbe } from '../src/agents/codex-rpc.ts';
 import { Agents, type RemoteChange, type TailscaleLike, type VersionChange } from '../src/agents/registry.ts';
 import { fetchLatest, lastLines, runUpdater } from '../src/agents/updates.ts';
@@ -19,7 +20,7 @@ import { baseView, memoryLog, tempDir } from './helpers.ts';
 
 type Answer = Partial<CliResult> | ((args: string[]) => Partial<CliResult>);
 
-function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error> } = {}) {
+function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error>; usage?: () => ClaudeUsageAnswer } = {}) {
   const dir = tempDir(t);
   const cfg = loadConfig(path.join(dir, 'no-config.json'));
   cfg.paths.claudeJson = path.join(dir, '.claude.json');
@@ -65,6 +66,11 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
         : { connected: true, remoteStatus: 'disabled', rateLimits: { rateLimits: { primary: { usedPercent: 10, windowDurationMins: 300 }, planType: 'pro' } } })
     );
   };
+  const asks = { claude: 0 };
+  const probeClaude = async (): Promise<ClaudeUsageAnswer> => {
+    asks.claude++;
+    return opts.usage?.() ?? { response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 32, resets_at: '2026-12-25T16:10:00+00:00' }, seven_day: { utilization: 5, resets_at: null } } } };
+  };
   const served: [number, string | undefined][] = [];
   const tsStatus: TailscaleStatus = { installed: true, running: true, serving: true, dnsName: 'pc.tail1.ts.net', url: 'https://pc.tail1.ts.net', proxies: { '443': 'http://127.0.0.1:7420' }, checkedAt: 0 };
   const tailscale: TailscaleLike = {
@@ -90,8 +96,8 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
     if (v instanceof Error) throw v;
     return v;
   };
-  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, fetchLatest, isScratch: () => false });
-  return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked };
+  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, fetchLatest, isScratch: () => false });
+  return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked, asks };
 }
 
 test('every installed agent: version, plan, quota, remote control and actions', async (t) => {
@@ -106,6 +112,11 @@ test('every installed agent: version, plan, quota, remote control and actions', 
   assert.match(byId.claude.remote.detail!, /1 of 2 sessions/);
   assert.ok(byId.claude.models.some((m) => m.id === 'opus'));
   assert.deepEqual(byId.claude.actions, ['refresh']);
+  assert.deepEqual(byId.claude.quota, [
+    { label: '5 hours', usedPercent: 32, resetsAt: Date.UTC(2026, 11, 25, 16, 10) },
+    { label: 'Week', usedPercent: 5, resetsAt: undefined },
+  ]);
+  assert.equal(byId.claude.quotaNote, undefined);
 
   assert.equal(byId.codex.plan, 'ChatGPT Pro');
   assert.deepEqual(byId.codex.quota, [{ label: '5 hours', usedPercent: 10, resetsAt: undefined }]);
@@ -122,6 +133,31 @@ test('every installed agent: version, plan, quota, remote control and actions', 
   assert.equal(byId.opencode.remote.state, 'off');
   assert.deepEqual(byId.opencode.actions, ['refresh', 'remote-on']);
   assert.ok(agents.list.every((a) => !a.pending && !a.problem), JSON.stringify(agents.list.map((a) => a.problem)));
+});
+
+test('Claude Code is asked for its limits only now and then, and again after another login', async (t) => {
+  const { agents, answers, asks } = setup(t);
+  await agents.refresh();
+  await agents.refresh();
+  await agents.refresh(true);
+  assert.equal(asks.claude, 1, 'the last answer is still fresh');
+  answers['claude.exe auth status'] = { stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'pro' }) };
+  await agents.refresh();
+  assert.equal(asks.claude, 2);
+  answers['claude.exe auth status'] = { stdout: JSON.stringify({ loggedIn: false }) };
+  await agents.refresh();
+  assert.equal(asks.claude, 2, 'signed out: nothing to ask');
+  assert.deepEqual(agents.get('claude')!.quota, []);
+});
+
+test('Claude Code limits that cannot be read say why, and nothing else breaks', async (t) => {
+  const { agents } = setup(t, { usage: () => ({ error: 'Claude Code did not answer in time' }) });
+  await agents.refresh();
+  const claude = agents.get('claude')!;
+  assert.deepEqual(claude.quota, []);
+  assert.equal(claude.quotaNote, 'could not be read (Claude Code did not answer in time)');
+  assert.equal(claude.problem, undefined);
+  assert.equal(claude.plan, 'Claude Max');
 });
 
 test('a missing program is "not installed"; a disabled agent is not listed', async (t) => {

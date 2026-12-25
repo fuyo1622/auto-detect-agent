@@ -54,6 +54,37 @@ export function parseCodexRateLimits(result: any): { quota: QuotaWindow[]; plan?
   return { quota, plan };
 }
 
+export type ExtraUsage = 'available' | 'none' | 'unknown';
+
+/**
+ * The answer to Claude Code's `get_usage`: a 5-hour and a weekly window for the whole plan, and on some plans weekly
+ * windows for single models. `reached` looks at the first two only, since a full model leaves the others usable.
+ */
+export function parseClaudeUsage(r: any): { quota: QuotaWindow[]; reached: boolean; extraUsage: ExtraUsage; noPlan: boolean } {
+  const quota: QuotaWindow[] = [];
+  const out = { quota, reached: false, extraUsage: 'unknown' as ExtraUsage, noPlan: r?.rate_limits_available === false };
+  const rl = r?.rate_limits;
+  if (!rl || typeof rl !== 'object') return out;
+  const add = (label: string, w: any): boolean => {
+    if (typeof w?.utilization !== 'number' || quota.some((q) => q.label === label)) return false;
+    const resets = Date.parse(String(w.resets_at ?? ''));
+    // To the minute: the same window must not look like a new one because its reset time moved by a fraction of a second.
+    quota.push({ label, usedPercent: clampPct(w.utilization), resetsAt: Number.isFinite(resets) ? Math.round(resets / 60_000) * 60_000 : undefined });
+    // The percentage shown is rounded up, so 99.2 already reads 100.
+    return (typeof w.utilization_precise === 'number' ? w.utilization_precise : w.utilization) >= 100;
+  };
+  const session = add('5 hours', rl.five_hour);
+  const week = add('Week', rl.seven_day);
+  out.reached = session || week;
+  add('Opus · week', rl.seven_day_opus);
+  add('Sonnet · week', rl.seven_day_sonnet);
+  for (const m of Array.isArray(rl.model_scoped) ? rl.model_scoped : []) {
+    if (typeof m?.display_name === 'string' && m.display_name) add(`${m.display_name.slice(0, 40)} · week`, m);
+  }
+  if (typeof rl.extra_usage?.is_enabled === 'boolean') out.extraUsage = rl.extra_usage.is_enabled ? 'available' : 'none';
+  return out;
+}
+
 /** Codex's remote-control status ("disabled", "connecting", "connected", "errored"). */
 export function codexRemoteState(status: string | undefined): RemoteState {
   switch (status) {

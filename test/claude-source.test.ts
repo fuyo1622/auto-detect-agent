@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
+import { CLAUDE_USAGE_ARGS } from '../src/agents/claude-usage.ts';
 import { buildSnapshot } from '../src/proc/helper.ts';
 import { ClaudeSource } from '../src/sources/claude.ts';
 
@@ -30,6 +31,8 @@ const ID = {
   bare: '44444444-4444-4444-8444-444444444444',
   desktop: '55555555-5555-4555-8555-555555555555',
   forkParent: '66666666-6666-4666-8666-666666666666',
+  oneOff: '77777777-7777-4777-8777-777777777777',
+  question: '88888888-8888-4888-8888-888888888888',
 };
 
 function registry(pid: number, startMs: number, extra: object) {
@@ -64,6 +67,10 @@ registry(600, NOW - 600_000, { sessionId: ID.desktop, status: 'busy', entrypoint
 transcript(ID.forkParent, [{ type: 'user', timestamp: t(9_000_000), message: { content: 'old' } }]);
 fs.utimesSync(path.join(projectDir, `${ID.forkParent}.jsonl`), new Date(NOW - 9_000_000), new Date(NOW - 9_000_000));
 
+// 500: a one-off `claude -p` (a workspace turn), and 510: the question about usage. Claude Code registers both.
+registry(500, NOW - 60_000, { sessionId: ID.oneOff, status: 'busy', entrypoint: 'sdk-cli' });
+registry(510, NOW - 1000, { sessionId: ID.question, status: 'idle', entrypoint: 'sdk-cli' });
+
 const DESKTOP_EXE = 'C:\\Program Files\\WindowsApps\\Claude_1.0_x64__abc\\app\\Claude.exe';
 const CLI_EXE = 'C:\\nowhere\\claude.exe';
 const proc = (pid: number, ppid: number, startMs: number, cmd: string, extra: object = {}) => ({
@@ -82,6 +89,7 @@ const snap = buildSnapshot(NOW, [
   proc(300, 1, NOW - 1800_000, `"${CLI_EXE}" --remote-control --resume ${ID.unregistered}`),
   proc(400, 1, NOW - 60_000, `"${CLI_EXE}" --remote-control`),
   proc(500, 1, NOW - 60_000, `"${CLI_EXE}" -p "summarize"`),
+  proc(510, 1, NOW - 1000, `"${CLI_EXE}" ${CLAUDE_USAGE_ARGS.join(' ')}`),
   proc(800, 1, NOW - 30_000, `"${CLI_EXE}" --resume ${ID.forkParent} --fork-session`),
   { pid: 900, ppid: 1, name: 'Claude.exe', startFt: ft(NOW - 9_000_000), exe: DESKTOP_EXE, cmd: `"${DESKTOP_EXE}"` },
   proc(600, 900, NOW - 600_000, `"${CLI_EXE}" --output-format stream-json --input-format stream-json`),
@@ -128,8 +136,17 @@ test('a bare process is matched to the newest transcript in its folder', () => {
 
 test('one-off commands and unregistered app helpers are ignored', () => {
   assert.equal(byPid.has(500), false);
+  assert.equal(byPid.has(510), false, 'the question about usage');
   assert.equal(byPid.has(700), false);
   assert.equal(byPid.has(900), false);
+});
+
+test('a one-off command is no crashed session, while it runs or after it was stopped', () => {
+  const oneOffs = (list: typeof facts) => list.filter((f) => f.sessionId === ID.oneOff || f.sessionId === ID.question);
+  assert.deepEqual(oneOffs(facts), [], 'their processes are alive');
+  const later = source.collect(buildSnapshot(NOW + 1000, []), NOW + 1000, undefined);
+  assert.deepEqual(oneOffs(later), [], 'stopped before they could remove their records');
+  assert.ok(later.some((f) => f.sessionId === ID.registered && f.staleRecord), 'a real session is still reported');
 });
 
 test('Claude app sessions are marked as desktop', () => {

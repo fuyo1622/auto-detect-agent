@@ -73,7 +73,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     officialApp: { name: 'Claude', url: 'https://claude.ai/code' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: false, resume: true, fork: true,
-      images: false, permissions: true, diff: true, usage: 'cost', models: 'static',
+      images: false, permissions: true, diff: true, usage: 'quota', models: 'static',
     },
     about:
       'Runs your own unmodified Claude Code program (claude -p, stream-json) with its own login. The workspace never reads, stores or forwards Claude credentials.',

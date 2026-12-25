@@ -2,6 +2,8 @@
 // answers in Claude Code's stream-json format. In agent mode (--mcp-config) it starts the permission server named
 // in that config, exactly as Claude Code would, and asks it whether it may run a Bash command before "running" it.
 // FAKE_CLAUDE_KEY_SOURCE sets apiKeySource in the init message; FAKE_CLAUDE_LOST=1 reports a missing session.
+// It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
+// ("100,15", "api-key", "unsupported", "old", "silent").
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -21,6 +23,8 @@ if (args[0] === 'auth' && args[1] === 'status') {
   process.stdout.write(JSON.stringify(status), () => process.exit(0));
 } else if (args[0] === '--version') {
   process.stdout.write('2.0.0 (Claude Code)\n', () => process.exit(0));
+} else if (opt('--input-format') === 'stream-json') {
+  usageServer();
 } else {
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (d) => (prompt += d));
@@ -30,6 +34,42 @@ if (args[0] === 'auth' && args[1] === 'status') {
   }));
 }
 
+
+function usageServer() {
+  const mode = process.env.FAKE_CLAUDE_USAGE ?? '42,15';
+  if (mode === 'old') {
+    process.stderr.write("error: unknown option '--safe-mode'\n", () => process.exit(1));
+    return;
+  }
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    buf += d;
+    for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+      const m = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      // Anything but the question would be a message, which costs the user a turn.
+      if (m.type !== 'control_request' || m.request?.subtype !== 'get_usage') throw new Error(`unexpected input: ${m.type}`);
+      if (mode === 'silent') continue;
+      const reply = (r) => out({ type: 'control_response', response: { request_id: m.request_id, ...r } });
+      if (mode === 'unsupported') reply({ subtype: 'error', error: 'Unsupported control request subtype: get_usage' });
+      else if (mode === 'api-key') reply({ subtype: 'success', response: { subscription_type: null, rate_limits_available: false, rate_limits: null } });
+      else {
+        const [five, week] = mode.split(',').map(Number);
+        const at = (ms) => new Date(Math.ceil((Date.now() + ms) / 600_000) * 600_000).toISOString();
+        reply({
+          subtype: 'success',
+          response: {
+            subscription_type: 'pro',
+            rate_limits_available: true,
+            rate_limits: { five_hour: { utilization: five, resets_at: at(2 * 3600_000) }, seven_day: { utilization: week, resets_at: at(5 * 86400_000) }, seven_day_opus: null, extra_usage: { is_enabled: false } },
+          },
+        });
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+}
 
 async function main() {
   if (opt('--resume') && process.env.FAKE_CLAUDE_LOST === '1') {

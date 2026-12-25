@@ -6,6 +6,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ClaudeUsageReader } from '../../agents/claude-usage.ts';
 import { parseClaudeAuth } from '../../agents/parse.ts';
 import { runCli, type CliResult } from '../../launch.ts';
 import { NODE_FOR_SCRIPTS } from '../../config.ts';
@@ -13,7 +14,7 @@ import type { Logger } from '../../log.ts';
 import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
-import type { Capabilities, PermissionDecision, Profile } from '../types.ts';
+import type { Capabilities, PermissionDecision, Profile, RateLimitSnapshot } from '../types.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type PermissionRequest, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
@@ -34,6 +35,9 @@ export const CLAUDE_CHAT_MODELS: ModelInfo[] = [
 const CHAT_PROMPT =
   'You are being used as a general-purpose chat assistant from the Agent Monitor workspace (chat mode). No tools are available. ' +
   'Answer conversationally in Markdown.';
+
+/** After a turn the limits are read again when the last reading is older than this. */
+const USAGE_AFTER_TURN_MS = 2 * 60_000;
 
 export type PermissionAnswer = { behavior: 'allow'; updatedInput: Json } | { behavior: 'deny'; message: string };
 
@@ -74,6 +78,9 @@ export interface ClaudeOptions {
   bridge: PermissionBridge;
   /** Per-run files (the MCP config). */
   runsDir: string;
+  /** Asks Claude Code for the plan limits; shared with the monitor. */
+  usage?: Pick<ClaudeUsageReader, 'read'>;
+  onRateLimits?: (profileId: string, snap: RateLimitSnapshot) => void;
   spawn?: Spawner;
   run?: Runner;
 }
@@ -102,6 +109,9 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   readonly providerId = 'claude-code' as const;
   private readonly o: ClaudeOptions;
   private readonly statusCache = new Map<string, { at: number; status: AccountStatus }>();
+  /** Profile -> time of the reading it was last given. */
+  private readonly limitsAt = new Map<string, number>();
+  private disposed = false;
 
   constructor(o: ClaudeOptions) {
     this.o = o;
@@ -111,7 +121,23 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     return PROVIDERS['claude-code'].capabilities;
   }
 
-  dispose(): void {}
+  dispose(): void {
+    this.disposed = true;
+  }
+
+  refreshLimits(profile: Profile, maxAgeMs?: number): void {
+    const exe = this.o.exe();
+    if (!exe || !this.o.usage || profile.billingType !== 'subscription') return;
+    this.o.usage
+      .read(exe, profileEnv(profile), maxAgeMs)
+      .then((u) => {
+        // The same reading twice must not undo what happened since (a limit that was hit, or resumed by the user).
+        if (this.disposed || !u.quota.length || this.limitsAt.get(profile.id) === u.at) return;
+        this.limitsAt.set(profile.id, u.at);
+        this.o.onRateLimits?.(profile.id, { windows: u.quota, reached: u.reached, extraUsage: u.extraUsage, updatedAt: u.at });
+      })
+      .catch((e: Error) => this.o.log.warn(`could not store Claude Code's limits: ${e.message}`));
+  }
 
   async listModels(): Promise<ModelInfo[]> {
     return CLAUDE_CHAT_MODELS;
@@ -125,6 +151,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const r = await (this.o.run ?? runWithEnv)(exe, ['auth', 'status'], 20000, profileEnv(profile));
     const status = claudeAuthStatus(r.stdout);
     status.installed = true;
+    // In the background: a turn that is about to start doesn't wait for it.
+    if (status.signedIn && status.billing === 'subscription') this.refreshLimits(profile);
     if (!profile.settings.allowHeadless) {
       status.detail = 'Headless use is off for this profile. Turn it on in Agents & accounts, or open conversations in the Claude Code terminal.';
     }
@@ -317,6 +345,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     input.signal.removeEventListener('abort', onAbort);
     if (token) this.o.bridge.unregister(token);
     if (mcpFile) fs.rmSync(mcpFile, { force: true });
+    this.refreshLimits(profile, USAGE_AFTER_TURN_MS);
 
     if (aborted) return { status: 'interrupted', nativeSessionId: native };
     if (lost) return { status: 'failed', sessionLost: true };

@@ -12,6 +12,7 @@ import type { TailscaleStatus } from '../tailscale.ts';
 import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type AgentStatus, type AgentUpdate, type FolderOption, type ModelOption, type QuotaWindow, type SessionView } from '../types.ts';
 import { baseName, normPath, readJsonFile } from '../util.ts';
 import { probeCodex, type CodexProbe } from './codex-rpc.ts';
+import { type ClaudeUsageProber, ClaudeUsageReader, probeClaudeUsage } from './claude-usage.ts';
 import { AGENTS, CLAUDE_MODELS, findProgram, parseVersion, versionLess } from './defs.ts';
 import {
   codexRemoteState,
@@ -47,6 +48,7 @@ export interface AgentsDeps {
   sessions?: () => SessionView[];
   run?: Runner;
   probeCodex?: CodexProber;
+  probeClaude?: ClaudeUsageProber;
   /** Looks up the newest version of an npm package. */
   fetchLatest?: (pkg: string, tag: string) => Promise<string | undefined>;
   /** Folders not worth offering (temp and scratch folders). Tests replace it, since their folders are in temp. */
@@ -75,12 +77,16 @@ export interface VersionChange {
 export const CODEX_REMOTE_MIN = '0.157.1';
 const MODELS_TTL_MS = 6 * 3600_000;
 const FOLDERS_TTL_MS = 30_000;
+/** The refresh button asks Claude Code for its limits again when the last answer is older than this. */
+const CLAUDE_USAGE_FORCED_MS = 60_000;
 const EXPECT_CHANGE_MS = 3 * 60_000;
 const LATEST_TTL_MS = 6 * 3600_000;
 const LATEST_RETRY_MS = 30 * 60_000;
 
 export class Agents extends EventEmitter {
   list: AgentStatus[] = [];
+  /** Also used by the workspace, so both ask Claude Code for its limits only once. */
+  readonly claudeUsage: ClaudeUsageReader;
   private readonly d: AgentsDeps;
   private readonly run: Runner;
   private readonly runUpdate: Runner;
@@ -95,6 +101,8 @@ export class Agents extends EventEmitter {
   /** Agent -> until when a remote-control change is ours (from an action), not a drop. */
   private readonly expectChange = new Map<AgentId, number>();
   private opencodePort: number | undefined;
+  /** Claude Code's version and what it said about its login, last time. */
+  private claudeLogin = '';
   private readonly latest = new Map<AgentId, { at: number; version?: string }>();
   private readonly updates = new Map<AgentId, Pick<AgentUpdate, 'state' | 'message' | 'at'>>();
 
@@ -105,6 +113,13 @@ export class Agents extends EventEmitter {
     this.run = d.run ?? ((file, args, ms) => runCli(...viaNode(file, args), ms));
     this.runUpdate = d.run ?? ((file, args, ms) => runUpdater(...viaNode(file, args), ms));
     this.probe = d.probeCodex ?? ((exe, args, ms) => probeCodex(...viaNode(exe, args), ms));
+    this.claudeUsage = new ClaudeUsageReader(
+      d.probeClaude ??
+        ((exe, env) => {
+          fs.mkdirSync(d.cfg.paths.data, { recursive: true });
+          return probeClaudeUsage(exe, env, d.cfg.paths.data);
+        }),
+    );
     this.list = this.enabled().map((id) => ({ ...blank(id, Date.now()), pending: true }));
   }
 
@@ -439,8 +454,14 @@ export class Agents extends EventEmitter {
     const r = await this.run(exe, ['auth', 'status'], 20_000);
     Object.assign(s, parseClaudeAuth(r.stdout));
     s.models = CLAUDE_MODELS;
-    s.quotaNote = 'shown inside a Claude Code session (type /usage).';
     s.remote = claudeRemote(this.d.sessions?.() ?? []);
+    const login = `${s.version}\n${r.stdout}`;
+    if (login !== this.claudeLogin) this.claudeUsage.forget();
+    this.claudeLogin = login;
+    if (s.signedIn === false) return;
+    const usage = await this.claudeUsage.read(exe, process.env, Date.now() - this.lastForcedAt < 10_000 ? CLAUDE_USAGE_FORCED_MS : undefined);
+    s.quota = usage.quota;
+    s.quotaNote = usage.note;
   }
 
   private async checkCodex(exe: string, s: AgentStatus): Promise<void> {

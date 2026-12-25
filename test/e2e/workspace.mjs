@@ -174,6 +174,20 @@ try {
   const after = await page.evaluate(`document.querySelector('#ws-msgs').innerText`);
   check('Claude Code answers after the switch, and the handoff is recorded', /Hi from fake Claude/.test(after) && /hi-from-fake-claude/.test(after) && /Switched|handoff|Handed/i.test(after), after.replace(/\s+/g, ' ').slice(-200));
 
+  step('plan limits of Claude Code');
+  await page.evaluate(`document.querySelector('[data-w=view][data-view=usage]').click(), true`);
+  const claudeCard = `[...document.querySelectorAll('.ws-card')].find(c => /Claude Code/.test(c.innerText))?.innerText.replace(/\\s+/g, ' ') ?? ''`;
+  await page.waitFor(`/15%/.test(${claudeCard})`, 15000).catch(() => undefined);
+  const limits = await page.evaluate(claudeCard);
+  check('the usage page shows the 5-hour and the weekly limit', /5 hours 42% · resets .+ Week 15% · resets /.test(limits), limits);
+  const agent = await (async () => {
+    for (const end = Date.now() + 15000; ; await sleep(300)) {
+      const a = (await api('GET', '/api/state')).json.agents.find((x) => x.id === 'claude');
+      if (a?.quota.length || Date.now() > end) return a;
+    }
+  })();
+  check('the monitor has the same limits', agent?.quota.map((q) => `${q.label} ${q.usedPercent}`).join() === '5 hours 42,Week 15', JSON.stringify(agent?.quota ?? agent));
+
   step('a project gets its own profile');
   await page.evaluate(`document.querySelector('[data-w=view][data-view=accounts]').click(), true`);
   await page.waitFor(`!!document.querySelector('[data-w-change=project-profile]')`, 10000);

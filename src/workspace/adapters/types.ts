@@ -78,6 +78,8 @@ export interface AgentAdapter {
   steer?(profile: Profile, nativeSessionId: string, text: string): Promise<boolean>;
   /** Why this profile may not run at all right now (checked before a message is accepted), if anything. */
   blocked?(profile: Profile): { code: string; message: string } | undefined;
+  /** Reads the plan limits again in the background (the usage page was opened), for a provider that has to be asked. */
+  refreshLimits?(profile: Profile): void;
   /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
   reload?(): void;
   /** The profile was removed: close what runs for it and delete what the adapter kept for it. */

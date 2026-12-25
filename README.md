@@ -139,7 +139,7 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
 
 | Agent | Plan shown | Usage | Remote control | Continue on the phone in |
 |---|---|---|---|---|
-| Claude Code | Claude Pro, Max… | type `/usage` in a session | per session (`--remote-control`) | Claude app (claude.ai/code) |
+| Claude Code | Claude Pro, Max… | 5-hour and weekly limits | per session (`--remote-control`) | Claude app (claude.ai/code) |
 | Codex | ChatGPT Plus, Pro… | 5-hour and weekly limits | always-on, for the whole PC (`codex remote-control`) | ChatGPT app → Codex |
 | Antigravity | Google account | per model group, 5 hours and week | always-on (`agy remote-control`), and per session | Antigravity app or site |
 | opencode | its sign-ins | not reported | phone access over your tailnet (see below) | Safari, with a one-time link |
@@ -298,7 +298,10 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
 - **Other agents' sessions:** `codex.exe`, `agy.exe` and `opencode.exe` processes, leaving out their servers and
   one-off commands (`app-server`, `serve`, `usage`, `--version`…) and the copies that belong to the Codex app.
 - **Agent status:** each agent's own commands: `claude auth status`, `codex login status`, `agy usage`,
-  `agy remote-control status`, `agy models`, `opencode auth list`, `opencode service status`. Codex limits and remote
+  `agy remote-control status`, `agy models`, `opencode auth list`, `opencode service status`. Claude Code's limits come
+  from a `get_usage` request to the program itself (`claude -p` with stream-json input, in safe mode). No message is
+  sent, so it uses no tokens. Anthropic calls that request experimental: if it changes, the card says the usage could
+  not be read. It is asked every few minutes, and at most once a minute. Codex limits and remote
   control come from its app server (`codex app-server`, JSON-RPC over stdin and stdout). Folders come from the trusted
   lists in `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/antigravity-cli/settings.json`.
 
@@ -334,4 +337,4 @@ traffic over your tailnet.
 - Reconnecting Codex, Antigravity or opencode sessions: their remote control is the agent's own, so there is nothing
   to reconnect per session. Only Claude Code sessions get the reconnect and resume buttons.
 - Busy or idle for the other agents: they don't report it, so they show Running.
-- Usage for Claude Code (only inside a session, with `/usage`) and opencode (not reported).
+- Usage for opencode (not reported), and for Claude Code with an API key (only a Claude plan has limits).

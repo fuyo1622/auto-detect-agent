@@ -10,6 +10,9 @@
     "codex": {
       "command": "test/fixtures/fake-codex.mjs"
     },
+    "claude": {
+      "command": "test/fixtures/fake-claude.mjs"
+    },
     "antigravity": {
       "command": "test/fixtures/fake-agy.mjs"
     }
