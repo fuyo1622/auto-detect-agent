@@ -1,6 +1,6 @@
 {
   "name": "auto-detect-agent",
-  "version": "0.6.0",
+  "version": "0.8.0",
   "private": true,
   "description": "Keeps Claude Code Remote Control reachable from your iPhone: finds sessions on this PC, reconnects them, and alerts you.",
   "type": "module",
@@ -16,6 +16,7 @@
     "dev": "node --env-file=scripts/dev.env src/main.ts",
     "dev:status": "node --env-file=scripts/dev.env src/main.ts status",
     "build": "node scripts/build.ts",
+    "window": "node scripts/window.ts",
     "check": "tsc --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "e2e": "node test/e2e/e2e.mjs",
@@ -23,12 +24,19 @@
     "e2e:agents": "node test/e2e/agents-live.mjs",
     "e2e:workspace": "node test/e2e/workspace.mjs",
     "e2e:workspace:exe": "node test/e2e/workspace.mjs --exe",
+    "e2e:hosts": "node test/e2e/hosts.mjs",
+    "e2e:hosts:exe": "node test/e2e/hosts.mjs --exe",
+    "e2e:window": "node test/e2e/window.mjs",
+    "e2e:window:exe": "node test/e2e/window.mjs --exe",
+    "live:antigravity": "node test/live/antigravity.mjs",
     "icons": "node scripts/make-icons.ts"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
     "@anthropic-ai/sdk": "^1.23.0",
     "qrcode": "^1.5.4",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.19.0",

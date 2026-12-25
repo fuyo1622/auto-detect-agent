@@ -1065,7 +1065,7 @@ function pcHtml() {
     : `<div class="row"><div class="grow">The QR code appears once the phone address is on.<small>Code for later: <b>${code}</b></small></div></div>`;
   const devices = (S.devices || [])
     .map(
-      (d) => `<div class="row"><div class="grow">${esc(d.name)}<small>Paired ${esc(clock(d.createdAt))} · last seen ${esc(ago(d.lastSeenAt, Date.now()))}${d.push ? ' · notifications on' : ''}</small></div>
+      (d) => `<div class="row"><div class="grow">${esc(d.name)}<small>${d.kind === 'desktop' ? 'Computer · ' : ''}Paired ${esc(clock(d.createdAt))} · last seen ${esc(ago(d.lastSeenAt, Date.now()))}${d.push ? ' · notifications on' : ''}</small></div>
         <button class="btn small danger" data-act="pc-remove" data-id="${esc(d.id)}">Remove</button></div>`,
     )
     .join('');
@@ -1078,8 +1078,8 @@ function pcHtml() {
       <li>Open <b>Agents</b> from the Home Screen and enter the code.</li>
       <li>In the app’s Settings tab, turn on notifications.</li>
     </ol>
-    <div class="label">Paired phones</div>
-    <div class="group">${devices || '<div class="row"><div class="grow">No phone is paired yet.</div></div>'}
+    <div class="label">Paired devices</div>
+    <div class="group">${devices || '<div class="row"><div class="grow">No device is paired yet. Computers are added in Workspace → Computers.</div></div>'}
       ${S.devices?.length ? '<div class="row"><button class="btn small" data-act="push-test-all">Send a test notification</button></div>' : ''}</div>`;
 }
 

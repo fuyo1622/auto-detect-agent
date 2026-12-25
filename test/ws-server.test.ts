@@ -1,5 +1,6 @@
 // The AI workspace through its HTTP API, end to end: real servers, database, engine, Windows key encryption and
-// permission bridge, with stand-in programs for Codex (app-server protocol) and Claude Code (stream-json + MCP).
+// permission bridge, with stand-in programs for Codex (app-server protocol), Claude Code (stream-json + MCP) and
+// Antigravity (Agent Client Protocol).
 // Nothing here reaches a real provider or spends anything.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -25,7 +26,7 @@ const dir = tempDir(undefined, 'ws-server-test-');
 const cfg = loadConfig(path.join(dir, 'no-config.json'));
 cfg.paths.data = path.join(dir, 'data');
 fs.mkdirSync(cfg.paths.data, { recursive: true });
-cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') } };
+cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') }, antigravity: { command: path.join(FIXTURES, 'fake-agy.mjs') } };
 const log = memoryLog();
 const store = new Store(path.join(dir, 'state.json'), cfg.defaults);
 const notifier = new Notifier(cfg, store, log);
@@ -132,7 +133,7 @@ test('bootstrap: the PC sees admin rights; a paired phone does not; an unpaired 
   const a = await admin('GET', '/api/ws/bootstrap');
   assert.equal(a.status, 200);
   assert.equal(a.json.admin, true);
-  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['claude-code', 'codex']);
+  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex']);
   const p = await phone('GET', '/api/ws/bootstrap');
   assert.equal(p.status, 200);
   assert.equal(p.json.admin, false);
@@ -349,6 +350,41 @@ test('Claude Code with an API key behind a subscription profile is stopped befor
 });
 
 // ---------------------------------------------------------------- handoff
+
+test('Antigravity: chat, then agent mode with an approval from the phone, a diff, and its account on the PC only', async () => {
+  const p = await profileOf('antigravity');
+  assert.equal(p.status.signedIn, true);
+  assert.equal(p.status.billing, 'subscription');
+  assert.ok(!JSON.stringify(p).includes('example.com'), 'the address stays out of the app');
+  assert.equal((await admin('POST', '/api/ws/profiles', { providerId: 'antigravity', displayName: 'Second', isolated: true })).status, 400);
+  assert.equal((await admin('PATCH', `/api/ws/profiles/${p.id}`, { settings: { agentApprovals: 'auto' } })).json.code, 'needs_confirm');
+
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: p.id })).json;
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Hi' });
+  assert.equal(lastText(await settled(c.id)), 'Hello from **Antigravity** 你好 👋');
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'force' });
+  const chat = await settled(c.id);
+  assert.match(lastText(chat), /declined/);
+  assert.ok(!chat.messages.at(-1).content.some((b: any) => b.type === 'permission'));
+
+  const on = await phone('POST', `/api/ws/conversations/${c.id}/mode`, { mode: 'agent', workingDir: project, confirm: true });
+  assert.equal(on.status, 200, on.text);
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'read and edit' });
+  const perm = await pendingPermission(c.id);
+  assert.equal(perm.title, 'Edit hello.txt');
+  assert.deepEqual(perm.options, ['allow', 'deny']);
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'allow-session' })).status, 400, 'not offered, not accepted');
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'allow' })).status, 200);
+  const again = await admin('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'deny' });
+  assert.equal(again.json.code, 'already_answered');
+  const done = await settled(c.id);
+  assert.match(lastText(done), /Wrote hello\.txt/);
+  assert.equal(done.messages.at(-1).content.find((b: any) => b.type === 'permission').by, 'Test iPhone');
+  const diff = await phone('GET', `/api/ws/conversations/${c.id}/diff`);
+  assert.match(JSON.stringify(diff.json), /hello\.txt/);
+  fs.rmSync(path.join(project, 'hello.txt'));
+  assert.deepEqual((await phone('GET', `/api/ws/profiles/${p.id}/models`)).json.models.map((m: any) => m.id), ['gemini-4-neon-high', 'gemini-4-carbon-low']);
+});
 
 test('switching provider: preview, consent, and exactly the previewed text goes to the new provider once', async () => {
   const codex = await profileOf('codex');

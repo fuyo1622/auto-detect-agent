@@ -11,15 +11,16 @@ phone gets a notification, and one tap reconnects it.
 ```
 PC (Windows)                                           iPhone
 Claude Code, Codex,      ──► Agent Monitor ◄── Tailscale (HTTPS, private) ──► "Agents" app (PWA)
-Antigravity, opencode         ├─ dashboard  http://127.0.0.1:7421 (this PC only)
+Antigravity, opencode         ├─ its own window (this PC only)
                               └─ tray icon
 Each agent's own remote control ─────────────────────────────────────────────► Claude / ChatGPT / Antigravity apps
 ```
 
 It has two parts, and a button in each switches to the other:
 
-- **Workspace** (opens first): chat and coding-agent conversations with Codex, Claude Code or your own API keys in one
-  window, kept on this PC. See [AI workspace](#ai-workspace).
+- **Workspace** (opens first): chat and coding-agent conversations with Codex, Claude Code, Antigravity or your own API
+  keys in one window, kept on this PC. It can also work on your other computers. See [AI workspace](#ai-workspace) and
+  [Several computers](#several-computers).
 - **Monitor:** the sessions and agents running on this PC, and the phone setup.
 
 Agent Monitor never signs in to an agent or reuses its login. It starts each agent's own program, which uses your own
@@ -34,12 +35,18 @@ subscription, and reads the status that program reports.
    ```
    The result is `dist\AgentMonitor.exe`, one file with everything inside (it carries its own Node).
 2. **Double-click `dist\AgentMonitor.exe`.** It installs itself for your Windows user (no admin rights): a Start menu
-   entry and an entry in Settings → Apps. Then it starts, shows a tray icon (maybe under **^**), and opens the setup
-   page. It doesn't start by itself when you sign in unless you turn that on (Settings → **Start when you sign in**).
+   entry and an entry in Settings → Apps. Then it starts, shows a tray icon (maybe under **^**), and opens its window at
+   the phone setup. It doesn't start by itself when you sign in unless you turn that on (Settings → **Start when you sign in**).
    A copy downloaded from the internet is unsigned, so Windows may warn first: **More info → Run anyway**.
 
-**Update:** build again and double-click the new `dist\AgentMonitor.exe`. It replaces the running copy. Paired phones
-and settings are kept.
+**Open it** from the Start menu or by clicking the tray icon. It is a window of its own, not a browser tab: pin it to the
+taskbar if you like. Closing the window leaves Agent Monitor running next to the clock; **Quit Agent Monitor** in the
+tray menu stops it. Links to other sites open in your default browser.
+
+**Update:** build again and double-click the new `dist\AgentMonitor.exe`. It replaces the running copy. Paired phones,
+settings and conversations are kept. The first start of a version with a new database format keeps a copy of the old one
+next to it (`workspace.db.bak-v<n>`); to go back to an older version, quit Agent
+Monitor, delete `workspace.db`, `workspace.db-wal` and `workspace.db-shm`, and rename that copy to `workspace.db`.
 
 ## Phone setup (once, about 10 minutes)
 
@@ -62,11 +69,15 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 - **Chat** needs no project: no commands, no file changes. **Agent** mode works in a folder you choose, shows each
   command and file change, and asks before anything that isn't read-only. Each profile can allow "auto inside the
   folder" instead, after a confirmation.
-- **Profiles** say who answers and who pays. Codex and Claude Code run through your own installed program and its
-  login. OpenAI and Anthropic API profiles use your own key and are off until you turn on paid usage.
+- **Profiles** say who answers and who pays. Codex, Claude Code and Antigravity run through your own installed program
+  and its login. OpenAI and Anthropic API profiles use your own key and are off until you turn on paid usage.
 - **Claude Code** is off in the workspace until you allow headless use for its profile. Without that, it opens in a
   terminal with Remote Control.
+- **Antigravity** runs through its official ACP server (`agy acp`) with rules of its own: your Antigravity settings are
+  neither used nor changed, and paid AI credits are off. There is one Google login per Windows user. Conversations of
+  the Antigravity app and CLI stay separate; its own Remote Control reaches those.
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
+- **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets.
 - **Import** reads the export files of ChatGPT and Claude. Nothing is synced with their websites.
 - For the Anthropic API, server-side fallback is on: if the model declines a request, Anthropic may answer with
@@ -74,8 +85,31 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 
 More: [overview](docs/architecture/overview.md), [what works with each provider](docs/architecture/provider-capabilities.md),
 [sessions and handoff](docs/architecture/session-and-handoff.md),
-[sign-in and billing](docs/architecture/authentication-and-billing.md), [checklist](docs/mvp-checklist.md),
-[roadmap](docs/roadmap.md).
+[sign-in and billing](docs/architecture/authentication-and-billing.md),
+[Antigravity](docs/architecture/antigravity-acp.md), [several computers](docs/architecture/multi-host.md),
+[security between computers](docs/architecture/remote-security.md), checklists
+([MVP](docs/mvp-checklist.md), [0.7.0](docs/v0.7.0-checklist.md)), [roadmap](docs/roadmap.md).
+
+## Several computers
+
+Work on another PC from this one: its agents, logins, projects and files stay there, and this one shows them. The PCs
+talk to each other directly over your tailnet. A task goes on when you disconnect.
+
+1. Install Agent Monitor 0.7.0 or newer on both, with Tailscale signed in to the same account.
+2. **On the PC that does the work:** Monitor → Phone setup → **Turn on phone address**. Then Workspace → **Computers →
+   Show a code**.
+3. **On the PC you sit at:** Workspace → **Computers → Add a computer**. Enter the address, compare the fingerprint on
+   both screens, and enter the code.
+4. Pick the computer in the list at the top left, or under **Runs on** in a new conversation.
+
+- The other PC decides what is allowed: only folders it already knows, with its own approvals. Logins, keys, budgets,
+  settings and updates can only be changed there.
+- **All computers** shows the conversations of all of them, and **Running now** everything that is running.
+- **… → Move to another computer** starts a new conversation there with text you see first. Files don't move.
+- A phone sees the other computers only after you allow it on the PC it is paired with (Computers, at the bottom).
+- To end it: Computers → **Remove**, on either PC.
+
+Problems, limits and how it works: [multi-host.md](docs/architecture/multi-host.md).
 
 ## Updating the agents
 
@@ -162,6 +196,8 @@ Remote Control**.
 - **The phone says "Can't reach your PC":** the PC must be awake with Agent Monitor running, and Tailscale must be
   running and connected on both the PC (its tray icon) and the phone. The dashboard's Phone setup page shows whether
   the phone address is on.
+- **It opens in the browser instead of its window:** the PC has no WebView2 runtime. Windows 11 has it; on Windows 10,
+  install Microsoft's "Evergreen" WebView2 runtime. The same page is always at <http://127.0.0.1:7421> on this PC.
 - **No tray icon:** Agent Monitor isn't running: after a restart it starts by itself only if **Start when you sign
   in** is on, and **Quit Agent Monitor** in its menu stops it. Start it from the Start menu.
 - **Log:** tray icon → **Open log**, or `%LOCALAPPDATA%\AgentMonitor\data\agent.log`.
@@ -169,7 +205,7 @@ Remote Control**.
 ## Commands
 
 ```
-AgentMonitor.exe                     install this copy, or open the dashboard of the installed one
+AgentMonitor.exe                     install this copy, or open the window of the installed one
 AgentMonitor.exe status              list agents and sessions in the console
 AgentMonitor.exe pair                show a pairing code and QR code in the console
 AgentMonitor.exe stop                stop the running agent
@@ -187,11 +223,17 @@ npm run start:bg       run in the background
 npm run status         list sessions (also: npm run pair, npm run stop)
 npm test               run the tests
 npm run check          type-check
-npm run build          build dist\AgentMonitor.exe
+npm run build          build dist\AgentMonitor.exe (the first time it fetches Microsoft's WebView2 library, 9.8 MB)
+npm run window         build the app's window into bin\window; without it, a copy run from source opens in the browser
 npm run e2e:exe        end-to-end test of dist\AgentMonitor.exe with real actions on fake sessions (about 5 minutes;
                        self-closing Windows Terminal tabs open). npm run e2e does the same from source.
 npm run e2e:workspace  browser test of the workspace with stand-in programs (about a minute; e2e:workspace:exe tests
                        dist\AgentMonitor.exe).
+npm run e2e:hosts      browser test with two copies that work with each other (about a minute; e2e:hosts:exe tests
+                       dist\AgentMonitor.exe).
+npm run e2e:window     test of the app's window, which shows on the screen for a moment (about a minute;
+                       e2e:window:exe tests dist\AgentMonitor.exe).
+npm run live:antigravity   checks the real Antigravity with a few small turns of your plan, in throwaway folders.
 npm run e2e:agents     starts each installed agent (not Claude Code; add -- --with-claude) in this folder with remote
                        control off, checks it is listed, then closes it. About a minute; console windows open and close.
 npm run dev            a dry-run copy on ports 17420/17421: sees real sessions, never closes or opens anything
@@ -205,15 +247,17 @@ node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone,
 | | Installed | From source |
 |---|---|---|
 | Program | `%LOCALAPPDATA%\Programs\AgentMonitor\AgentMonitor.exe` | this folder |
-| Settings and paired phones | `%LOCALAPPDATA%\AgentMonitor\data\state.json` | `data\state.json` |
+| Settings and paired devices | `%LOCALAPPDATA%\AgentMonitor\data\state.json` | `data\state.json` |
+| This PC's id and name for other computers | `%LOCALAPPDATA%\AgentMonitor\data\host.json` | `data\host.json` |
 | Conversations, profiles, usage | `%LOCALAPPDATA%\AgentMonitor\data\workspace.db` | `data\workspace.db` |
 | Attachments and working files | `%LOCALAPPDATA%\AgentMonitor\data\workspace\` | `data\workspace\` |
-| API keys (encrypted for your Windows user) | `%LOCALAPPDATA%\AgentMonitor\data\secrets\` | `data\secrets\` |
+| API keys and access to other computers (encrypted for your Windows user) | `%LOCALAPPDATA%\AgentMonitor\data\secrets\` | `data\secrets\` |
 | Separate Codex and Claude Code logins | `%LOCALAPPDATA%\AgentMonitor\data\profiles\` | `data\profiles\` |
 | Log | `%LOCALAPPDATA%\AgentMonitor\data\agent.log` | `data\agent.log` |
 | Configuration (optional) | `%LOCALAPPDATA%\AgentMonitor\config.json` | `config.json` |
+| The window's size, and the web view's own files | `%LOCALAPPDATA%\AgentMonitor\data\window\` | `data\window\` |
 
-The installed copy unpacks its web app, tray script and process helper into `%LOCALAPPDATA%\AgentMonitor\app`.
+The installed copy unpacks its web app, window, tray script and process helper into `%LOCALAPPDATA%\AgentMonitor\app`.
 
 ## Configuration
 
@@ -252,8 +296,8 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
   control come from its app server (`codex app-server`, JSON-RPC over stdin and stdout). Folders come from the trusted
   lists in `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/antigravity-cli/settings.json`.
 
-Nothing is sent anywhere except push notifications (through Apple's push service) and the app's own traffic over your
-tailnet.
+Nothing is sent anywhere except push notifications (through Apple's push service), the version check, and the app's own
+traffic over your tailnet.
 
 ## Security
 
@@ -270,6 +314,9 @@ tailnet.
 - **What the phone can do in the workspace:** read and write conversations, use agent mode in folders from the list, and
   answer approvals. An approval lets the agent run that command on this PC, so pair only phones you trust. Profiles, API
   keys, budgets, imports and new folders are PC-only.
+- **Other computers:** each one is paired by hand and gets a fixed list of operations, less than a phone in the monitor.
+  The address must be HTTPS, and the other PC has to prove with its key that it is the one you paired. What each device
+  may do, and how it is enforced: [remote-security.md](docs/architecture/remote-security.md).
 - **API keys** are encrypted for your Windows user (DPAPI) and are never sent to the page, the phone or the log.
 - **Remote control is each agent's own.** Turning it on lets that agent's app on your account reach this PC, through
   the agent maker's service. Agent Monitor asks before turning it on, tells you when it stops by itself, and never

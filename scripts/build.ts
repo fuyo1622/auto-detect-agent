@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import * as ResEdit from 'resedit';
+import { buildWindow } from './window.ts';
 
 const require = createRequire(import.meta.url);
 const { inject } = require('postject') as { inject: (file: string, name: string, data: Buffer, opts: { sentinelFuse: string }) => Promise<void> };
@@ -28,6 +29,10 @@ const csc = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Fra
 const helperExe = path.join(BUILD, 'proc-helper.exe');
 execFileSync(csc, ['-nologo', '-optimize+', '-target:exe', '-platform:x64', `-out:${helperExe}`, path.join(ROOT, 'helper', 'ProcHelper.cs')], { stdio: 'inherit' });
 
+step('compiling the window');
+const windowDir = path.join(BUILD, 'window');
+const windowFiles = await buildWindow(windowDir, version);
+
 step('bundling the agent');
 await esbuild.build({
   entryPoints: [path.join(ROOT, 'src', 'main.ts')],
@@ -45,8 +50,9 @@ await esbuild.build({
   logLevel: 'warning',
 });
 
-step('packing the web app, tray script and helper');
+step('packing the web app, window, tray script and helper');
 const assets: Record<string, string> = { 'tray.ps1': path.join(ROOT, 'scripts', 'tray.ps1'), 'proc-helper.exe': helperExe };
+for (const f of windowFiles) assets[`window/${f}`] = path.join(windowDir, f);
 for (const f of fs.readdirSync(path.join(ROOT, 'web'), { recursive: true }) as string[]) {
   const full = path.join(ROOT, 'web', f);
   if (fs.statSync(full).isFile()) assets[`web/${f.replace(/\\/g, '/')}`] = full;

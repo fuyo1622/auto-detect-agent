@@ -79,7 +79,7 @@ export const AGENTS: Record<AgentId, AgentDef> = {
     candidates: () => [path.join(LOCAL, 'agy', 'bin', 'agy.exe')],
     notSessions: new Set([
       'acp', 'agent', 'agents', 'changelog', 'conversations', 'help', 'install', 'mcp', 'mic-serve', 'models', 'plugin',
-      'plugins', 'remote-control', 'update', 'usage', 'agentapi', 'daemon', 'serve',
+      'plugins', 'remote-control', 'update', 'usage', 'agentapi', 'daemon', 'serve', 'server', 'login', 'logout', 'agentview',
     ]),
     valueFlags: new Set([
       '--add-dir', '--agent', '--conversation', '-r', '--resume', '--effort', '--input-format', '--json-schema', '--log-file',

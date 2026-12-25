@@ -85,15 +85,16 @@ export async function connectBrowser() {
   return { send, on: (fn) => listeners.add(fn), off: (fn) => listeners.delete(fn), close: () => ws.close() };
 }
 
-/** Attaches to the first page target (creating one if needed) and returns helpers for it. */
-export async function openPage(browser, url) {
+/** Attaches to the first page target (creating one if needed) and returns helpers for it. `own`: a new window instead. */
+export async function openPage(browser, url, { own = false } = {}) {
   const { targetInfos } = await browser.send('Target.getTargets');
-  let target = targetInfos.find((t) => t.type === 'page');
-  if (!target) target = { targetId: (await browser.send('Target.createTarget', { url: 'about:blank' })).targetId };
+  let target = own ? undefined : targetInfos.find((t) => t.type === 'page');
+  if (!target) target = { targetId: (await browser.send('Target.createTarget', { url: 'about:blank', ...(own ? { newWindow: true } : {}) })).targetId };
   const { sessionId } = await browser.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
   const page = (method, params) => browser.send(method, params, sessionId);
   await page('Page.enable');
   await page('Runtime.enable');
+  if (own) await page('Emulation.setFocusEmulationEnabled', { enabled: true });
   const consoleErrors = [];
   browser.on((m) => {
     if (m.sessionId !== sessionId) return;

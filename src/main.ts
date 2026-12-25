@@ -8,7 +8,7 @@ import { AutoReconnect } from './auto.ts';
 import { KeepAwake } from './awake.ts';
 import { CLI_COMMANDS, runCliCommand } from './cli.ts';
 import { loadConfig, PACKAGED, ROOT, type Config } from './config.ts';
-import { install, isInstalledCopy, messageBox, openUrl, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
+import { install, isInstalledCopy, messageBox, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
 import { detectClaudeAppId } from './launch.ts';
 import { createLogger, type Logger } from './log.ts';
 import { Monitor } from './monitor.ts';
@@ -20,6 +20,7 @@ import { Store } from './store.ts';
 import { Tailscale } from './tailscale.ts';
 import { sleep } from './util.ts';
 import { VERSION } from './version.ts';
+import { closeWindow, openWindow, windowConfig, writeWindowConfig } from './window.ts';
 import { runPermissionMcp } from './workspace/permission-mcp.ts';
 import { Workspace } from './workspace/service.ts';
 
@@ -28,7 +29,7 @@ const command = args.find((a) => !a.startsWith('-'));
 const background = args.includes('--background');
 
 const USAGE = `Agent Monitor ${VERSION}
-  (no arguments)   install this copy, or open the dashboard of the running one
+  (no arguments)   install this copy, or open the installed one
   --background     run in the background (what the sign-in shortcut does)
   --foreground     run in this console (Ctrl+C to stop)
   status | pair | stop
@@ -90,7 +91,6 @@ async function installCommand(cfg: Config, which: 'install' | 'uninstall'): Prom
 }
 
 async function openOrInstall(cfg: Config): Promise<number> {
-  const dashboard = `http://127.0.0.1:${cfg.adminPort}`;
   try {
     if (!isInstalledCopy()) {
       console.log(`Setting up Agent Monitor ${VERSION}...`);
@@ -102,7 +102,7 @@ async function openOrInstall(cfg: Config): Promise<number> {
       startInstalled();
       if (!(await waitForAgent(cfg.adminPort, 30000))) throw new Error('Agent Monitor did not start.');
     }
-    openUrl(dashboard);
+    openWindow(cfg);
     return 0;
   } catch (e) {
     console.error((e as Error).message);
@@ -120,6 +120,11 @@ async function runAgent(cfg: Config): Promise<void> {
     process.exit(0);
   }
   unpackAssets(cfg, (...a) => log.warn(...a));
+  try {
+    writeWindowConfig(cfg);
+  } catch (e) {
+    log.warn('the window could not be set up:', (e as Error).message);
+  }
 
   const store = new Store(path.join(cfg.paths.data, 'state.json'), cfg.defaults);
   const helper = new ProcHelper({ exe: cfg.paths.helperExe, source: cfg.paths.helperSource, log });
@@ -143,6 +148,7 @@ async function runAgent(cfg: Config): Promise<void> {
       cfg,
       log,
       agents,
+      version,
       notify: (p) => void notifier.send('workspace', { title: p.title, body: p.body, tag: p.tag, url: p.url }),
     });
   } catch (e) {
@@ -157,7 +163,7 @@ async function runAgent(cfg: Config): Promise<void> {
     log.info(`stopping (${why})`);
     monitor.stop();
     agents.stop();
-    const closing = servers.close();
+    const closing = Promise.all([servers.close(), closeWindow(cfg)]);
     await awake.release();
     helper.stop();
     tray?.kill();
@@ -238,6 +244,7 @@ function startTray(cfg: Config, log: Logger): ChildProcess | undefined {
         '-AdminUrl', `http://127.0.0.1:${cfg.adminPort}`,
         '-AgentPid', String(process.pid),
         '-LogPath', path.join(cfg.paths.data, 'agent.log'),
+        ...(cfg.paths.windowExe ? ['-WindowExe', cfg.paths.windowExe, '-WindowConfig', windowConfig(cfg)] : []),
         // The installed exe can remove itself; from source there is nothing to uninstall.
         ...(PACKAGED ? ['-ExePath', process.execPath] : []),
       ],

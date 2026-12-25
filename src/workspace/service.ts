@@ -7,9 +7,15 @@ import type http from 'node:http';
 import path from 'node:path';
 import type { Agents, VersionChange } from '../agents/registry.ts';
 import { NODE_FOR_SCRIPTS, PACKAGED, ROOT, type Config } from '../config.ts';
+import { remoteOp } from '../hosts/allowlist.ts';
+import type { HostTimings } from '../hosts/client.ts';
+import { cleanName, HostIdentity } from '../hosts/identity.ts';
+import { HostManager } from '../hosts/manager.ts';
+import { hostRoutes, mayUseHosts } from '../hosts/routes.ts';
 import { HttpError, type Ctx, type Route } from '../http-util.ts';
 import type { Logger } from '../log.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
+import { AntigravityAdapter } from './adapters/antigravity.ts';
 import { ClaudeCodeAdapter, PermissionBridge } from './adapters/claude-code.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { OpenAICompatAdapter } from './adapters/openai-compat.ts';
@@ -21,8 +27,9 @@ import { FolderError } from './folders.ts';
 import { gitState } from './git.ts';
 import { ImportError, parseExport, saveImport } from './importers.ts';
 import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
-import { isMetered, PROVIDERS, billingLabel } from './providers.ts';
+import { billingLabel, isCli, isMetered, PROVIDERS } from './providers.ts';
 import { cleanSettings, Repo } from './repo.ts';
+import { requestId, RequestLog } from './requests.ts';
 import { SecretStore } from './secrets.ts';
 import { seedProfiles } from './profiles.ts';
 import type { Conversation, HandoffStrategy, Message, Mode, Profile, ProviderId } from './types.ts';
@@ -37,7 +44,14 @@ export interface WorkspaceDeps {
   adapters?: Partial<Record<ProviderId, AgentAdapter>>;
   secrets?: SecretStore;
   dbFile?: string;
+  /** This copy's version, as other programs and hosts are told. */
+  version?: string;
+  /** Tests: shorter pauses between connection attempts to other hosts. */
+  hostTimings?: Partial<HostTimings>;
 }
+
+/** Only for devices that may use the other hosts. */
+const HOST_EVENTS = new Set(['remote', 'remote.reset', 'hosts.updated']);
 
 const ATTACH_LIMIT = 10 * 1024 * 1024;
 const IMPORT_LIMIT = 300 * 1024 * 1024;
@@ -65,7 +79,10 @@ export class Workspace {
   readonly dataDir: string;
   readonly profilesDir: string;
   private readonly d: WorkspaceDeps;
-  private readonly streams = new Set<http.ServerResponse>();
+  readonly identity: HostIdentity;
+  readonly hosts: HostManager;
+  readonly requests: RequestLog;
+  private readonly streams = new Map<http.ServerResponse, Ctx>();
   private readonly heartbeat: NodeJS.Timeout;
   private readonly unsubscribe: () => void;
 
@@ -78,6 +95,9 @@ export class Workspace {
     this.repo = new Repo(openDb(d.dbFile ?? path.join(cfg.paths.data, 'workspace.db')));
     seedProfiles(this.repo);
     this.secrets = d.secrets ?? new SecretStore(path.join(cfg.paths.data, 'secrets'));
+    this.identity = new HostIdentity(cfg.paths.data, this.secrets, d.version ?? '0.0.0');
+    this.repo.setSetting('hostId', this.identity.id);
+    this.requests = new RequestLog(this.repo);
     this.bridge = new PermissionBridge(() => `http://127.0.0.1:${cfg.adminPort}/api/ws/bridge/permission`);
 
     let engine: Engine | undefined;
@@ -104,6 +124,18 @@ export class Workspace {
         runsDir: path.join(this.dataDir, 'runs'),
         permissionServer: () => (PACKAGED ? { command: process.execPath, args: ['mcp-permission'] } : { command: process.execPath, args: [path.join(ROOT, 'src', 'main.ts'), 'mcp-permission'] }),
       }),
+      antigravity: new AntigravityAdapter({
+        command: () => {
+          const c = cfg.agents.antigravity?.command;
+          if (c && /\.m?js$/i.test(c)) return [NODE_FOR_SCRIPTS, path.isAbsolute(c) ? c : path.resolve(ROOT, c)];
+          const exe = d.agents.exe('antigravity');
+          return exe ? [exe] : undefined;
+        },
+        dataDir: path.join(this.dataDir, 'antigravity'),
+        log,
+        version: d.version,
+        quota: () => d.agents.list?.find((a) => a.id === 'antigravity')?.quota,
+      }),
       'openai-api': new OpenAICompatAdapter(),
       'anthropic-api': new AnthropicAdapter(),
     };
@@ -118,6 +150,15 @@ export class Workspace {
       knownFolders: () => d.agents.folders().map((f) => f.path),
     });
     this.engine = engine;
+    this.hosts = new HostManager({
+      repo: this.repo,
+      secrets: this.secrets,
+      identity: this.identity,
+      log,
+      version: d.version ?? '0.0.0',
+      publish: (type, data, bytes) => void this.engine.bus.publish(type, data, bytes),
+      timings: d.hostTimings,
+    });
     const stop = engine.bus.subscribe((e) => this.write(e));
     let shown = JSON.stringify(this.programs());
     const onAgents = () => {
@@ -136,7 +177,7 @@ export class Workspace {
       d.agents.off?.('version-changed', onVersion);
     };
     this.heartbeat = setInterval(() => {
-      for (const res of this.streams) res.write(`: ping ${Date.now()}\n\n`);
+      for (const res of this.streams.keys()) res.write(`: ping ${Date.now()}\n\n`);
     }, 15000);
     this.heartbeat.unref();
   }
@@ -148,9 +189,9 @@ export class Workspace {
       .map(({ id, name, vendor, version, update, actions }) => ({ id, name, vendor, version, update, canUpdate: actions.includes('update') }));
   }
 
-  /** Codex or Claude Code was updated, from here or in a terminal: use the new version and offer its models without a restart. */
+  /** An agent's program was updated, from here or in a terminal: use the new version and offer its models without a restart. */
   private programUpdated(c: VersionChange): void {
-    const providerId: ProviderId | undefined = c.id === 'codex' ? 'codex' : c.id === 'claude' ? 'claude-code' : undefined;
+    const providerId = PROVIDER_IDS.find((id) => PROVIDERS[id].agentId === c.id);
     if (!providerId) return;
     this.d.log.info(`${c.name} changed from ${c.from} to ${c.to}: the workspace uses the new version from the next turn`);
     this.engine.adapter(providerId)?.reload?.();
@@ -174,7 +215,8 @@ export class Workspace {
   async close(): Promise<void> {
     clearInterval(this.heartbeat);
     this.unsubscribe();
-    for (const res of this.streams) res.end();
+    this.hosts.close();
+    for (const res of this.streams.keys()) res.end();
     this.streams.clear();
     await this.engine.shutdown(3000);
     try {
@@ -187,7 +229,52 @@ export class Workspace {
   private write(e: WsEvent): void {
     if (!this.streams.size) return;
     const data = `id: ${e.seq}\nevent: ws\ndata: ${JSON.stringify(e)}\n\n`;
-    for (const res of this.streams) res.write(data);
+    for (const [res, c] of this.streams) if (!HOST_EVENTS.has(e.type) || mayUseHosts(c)) res.write(data);
+  }
+
+  /** The device's access changed or ended: close its event streams (it comes back with what it may see now, or not at all). */
+  dropDevice(id: string): void {
+    for (const [res, c] of this.streams) {
+      if (c.device?.id !== id) continue;
+      this.streams.delete(res);
+      res.end();
+    }
+  }
+
+  /** For what happens outside a paired device's own requests: pairing and taking access away. */
+  note(who: { id?: string; name: string; kind: string }, action: string, outcome: string): void {
+    this.repo.audit({ actorId: who.id, actorName: who.name, actorKind: who.kind, action, outcome });
+  }
+
+  /** Who a request belongs to when it is repeated or asked about. */
+  private actor(c: Ctx): string {
+    return c.device?.id ?? 'pc';
+  }
+
+  /**
+   * Runs a request's handler. A change with an X-Request-Id runs once, however often it arrives; changes from other
+   * devices are written to the audit log.
+   */
+  async once(c: Ctx, handler: () => Promise<unknown>): Promise<unknown> {
+    const method = c.req.method ?? 'GET';
+    const op = remoteOp(method, c.url.pathname);
+    if (!op?.write) return handler();
+    const id = requestId(c.req.headers['x-request-id']);
+    if (!id && c.device?.kind === 'desktop') throw new HttpError(400, 'Changes from another computer need a request id.', 'request_id_required');
+    const run = async () => {
+      const note = (outcome: string) => {
+        if (c.device) this.repo.audit({ actorId: c.device.id, actorName: c.who, actorKind: c.device.kind ?? 'phone', action: op.action, target: c.params[0], outcome });
+      };
+      try {
+        const out = await handler();
+        note((out as { ok?: unknown })?.ok === false ? 'refused' : 'ok');
+        return out;
+      } catch (e) {
+        note(e instanceof HttpError ? `refused (${e.code ?? e.status})` : 'failed');
+        throw e;
+      }
+    };
+    return id ? this.requests.run(this.actor(c), id, `${method} ${c.url.pathname}`, run) : run();
   }
 
   // ------------------------------------------------------------------ views
@@ -210,11 +297,14 @@ export class Workspace {
     const sessions = this.repo.listSessions(conv.id).map(({ seedContext, ...s }) => ({ ...s, seedChars: seedContext?.length ?? 0 }));
     const task = this.repo.getTask(conv.id);
     return {
+      /** The last event this already contains: a client applies only later ones. */
+      seq: this.engine.bus.lastSeq,
       conversation: conv,
-      messages: this.repo.listMessages(conv.id),
+      messages: this.engine.messages(conv.id),
       sessions,
       task,
       checkpoint: task ? this.repo.latestCheckpoint(task.id) : undefined,
+      pins: this.repo.listPins(conv.id),
       running: this.engine.isRunning(conv.id),
     };
   }
@@ -274,9 +364,11 @@ export class Workspace {
         epoch: this.engine.bus.epoch,
         seq: this.engine.bus.lastSeq,
         admin: c.admin,
+        host: { id: this.identity.id, name: this.identity.name, version: this.d.version },
+        hosts: mayUseHosts(c) ? this.hosts.list() : undefined,
         providers: PROVIDER_IDS.map((id) => {
           const def = PROVIDERS[id];
-          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, available: !!this.engine.adapter(id) };
+          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, cli: isCli(id), isolatedLogin: !!def.isolatedLogin, isolationNote: def.isolationNote, approvals: def.approvals, available: !!this.engine.adapter(id) };
         }),
         profiles: this.repo.listProfiles().map((p) => this.publicProfile(p)),
         projects: this.repo.listProjects(),
@@ -286,6 +378,9 @@ export class Workspace {
         dryRun: this.d.cfg.dryRun,
       })),
       r('GET', /^\/api\/ws\/events$/, 'any', (c) => this.openStream(c)),
+      // What became of a change whose answer got lost. One that never arrived is refused from now on.
+      r('POST', new RegExp(`^/api/ws/requests/${ID}/settle$`), 'any', (c) => this.requests.settle(this.actor(c), c.params[0])),
+      r('GET', /^\/api\/ws\/audit$/, 'admin', (c) => ({ entries: this.repo.listAudit(Number(c.url.searchParams.get('limit')) || 100) })),
 
       // ---------------------------------------------------------- conversations
       r('GET', /^\/api\/ws\/conversations$/, 'any', (c) => {
@@ -296,7 +391,7 @@ export class Workspace {
           archived: q.get('archived') === '1',
           limit: Number(q.get('limit')) || 200,
         });
-        return { conversations: list, runs: this.engine.activeRuns() };
+        return { seq: this.engine.bus.lastSeq, conversations: list, runs: this.engine.activeRuns() };
       }),
       r('POST', /^\/api\/ws\/conversations$/, 'any', (c) => {
         const b = c.body ?? {};
@@ -331,7 +426,7 @@ export class Workspace {
         return this.engine.send(c.params[0], { text: str(b.text, 200_000, 'Message')!, attachmentIds: ids, model: str(b.model, 100, 'Model', false) }, who(c));
       }, { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', (c) => this.engine.retry(c.params[0], who(c))),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0]) })),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0], str(c.body?.messageId, 40, 'Message', false)) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/steer$`), 'any', (c) => this.engine.steer(c.params[0], str(c.body?.text, 200_000, 'Message')!), { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/permissions/([^/]{1,200})$`), 'any', (c) => {
         this.engine.decidePermission(c.params[0], c.params[1], c.body?.decision, who(c));
@@ -353,6 +448,22 @@ export class Workspace {
         return this.engine.switchProfile(
           c.params[0],
           { toProfileId: str(b.toProfileId, 40, 'Profile')!, strategy, text: str(b.text, 200_000, 'Context', false), model: str(b.model, 100, 'Model', false), confirm: b.confirm === true },
+          who(c),
+        );
+      }, { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/pins$`), 'any', (c) => this.engine.addPin(c.params[0], str(c.body?.text, 4000, 'Text')!, str(c.body?.messageId, 40, 'Message', false))),
+      r('DELETE', new RegExp(`^/api/ws/conversations/${ID}/pins/${ID}$`), 'any', (c) => ({ ok: this.engine.removePin(c.params[0], c.params[1]) })),
+      // Moving to another computer: the text is made here, shown to the user, and received by a new conversation there.
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/transfer/preview$`), 'any', (c) => this.engine.previewTransfer(c.params[0], STRATEGIES.has(c.body?.strategy) ? (c.body.strategy as HandoffStrategy) : undefined)),
+      r('POST', /^\/api\/ws\/conversations\/transfer$/, 'any', (c) => {
+        const b = c.body ?? {};
+        const pins = Array.isArray(b.pins) ? b.pins.slice(0, 50).map((p: unknown) => str(p, 2000, 'Pin')!) : [];
+        return this.engine.receiveTransfer(
+          {
+            title: str(b.title, 200, 'Title', false) ?? '', text: str(b.text, 200_000, 'Context')!, pins, fromHost: cleanName(b.fromHost) || 'another computer',
+            strategy: b.strategy === 'checkpoint' ? 'checkpoint' : 'replay', profileId: str(b.profileId, 40, 'Profile')!, mode: b.mode === 'agent' ? 'agent' : 'chat',
+            workingDir: str(b.workingDir, 1000, 'Folder', false), model: str(b.model, 100, 'Model', false), confirm: b.confirm === true,
+          },
           who(c),
         );
       }, { json: BIG_JSON }),
@@ -422,6 +533,8 @@ export class Workspace {
       r('POST', /^\/api\/ws\/profiles$/, 'admin', (c) => {
         const b = c.body ?? {};
         if (!PROVIDER_IDS.includes(b.providerId)) throw new HttpError(400, 'Unknown provider.');
+        const def = PROVIDERS[b.providerId as ProviderId];
+        if (b.isolated === true && isCli(b.providerId) && !def.isolatedLogin) throw new HttpError(400, def.isolationNote ?? 'This provider can’t have a second login.', 'no_isolation');
         const p = createProfile(this.repo, this.profilesDir, {
           providerId: b.providerId,
           displayName: str(b.displayName, 80, 'Name')!,
@@ -453,7 +566,7 @@ export class Workspace {
           if (next.apiEnabled && !p.settings.apiEnabled && b.confirm !== true) throw new HttpError(400, 'Confirm that this profile may use paid API usage.', 'needs_confirm');
           if (next.allowHeadless && !p.settings.allowHeadless && b.confirm !== true) throw new HttpError(400, 'Confirm that the workspace may run Claude Code headless with your login.', 'needs_confirm');
           if (next.agentApprovals === 'auto' && p.settings.agentApprovals !== 'auto' && b.confirm !== true) throw new HttpError(400, 'Confirm that agents may change files in the chosen folder without asking.', 'needs_confirm');
-          if (next.agentApprovals && p.providerId !== 'codex' && p.providerId !== 'claude-code') delete next.agentApprovals;
+          if (next.agentApprovals && !PROVIDERS[p.providerId].approvals) delete next.agentApprovals;
           if (next.allowHeadless && p.providerId !== 'claude-code') delete next.allowHeadless;
           patch.settings = next;
         }
@@ -468,6 +581,7 @@ export class Workspace {
         if (this.engine.activeRuns().some((x) => x.profileId === p.id)) throw new HttpError(409, 'This profile is answering right now. Stop it first.');
         this.secrets.remove(p.credentialRef);
         removeProfileDir(p, this.profilesDir);
+        this.engine.adapter(p.providerId)?.forgetProfile?.(p);
         this.repo.deleteProfile(p.id);
         this.engine.forgetStatus(p.id);
         this.engine.bus.publish('profiles.updated', {});
@@ -560,6 +674,9 @@ export class Workspace {
         if (!out) throw new HttpError(403, 'Unknown run');
         return out;
       }, { json: 16 * 1024 * 1024 }),
+
+      // ---------------------------------------------------------- other computers
+      ...hostRoutes({ hosts: this.hosts, identity: this.identity, repo: this.repo }),
     ];
   }
 
@@ -577,23 +694,22 @@ export class Workspace {
     res.write('retry: 2000\n\n');
     const replay = epoch === bus.epoch && Number.isFinite(since) ? bus.since(since) : undefined;
     if (replay) {
-      for (const e of replay) res.write(`id: ${e.seq}\nevent: ws\ndata: ${JSON.stringify(e)}\n\n`);
+      for (const e of replay) if (!HOST_EVENTS.has(e.type) || mayUseHosts(c)) res.write(`id: ${e.seq}\nevent: ws\ndata: ${JSON.stringify(e)}\n\n`);
     } else {
       // A new server, or too far behind: the client reloads what it shows, then follows from here.
       res.write(`event: reset\ndata: ${JSON.stringify({ epoch: bus.epoch, seq: bus.lastSeq })}\n\n`);
     }
-    this.streams.add(res);
+    this.streams.set(res, c);
     req.on('close', () => this.streams.delete(res));
     return undefined;
   }
 
   /** Opens the provider's own sign-in in a console window, with this profile's config folder. */
   private async openLogin(p: Profile): Promise<{ ok: boolean; message: string }> {
-    const id = p.providerId === 'codex' ? 'codex' : p.providerId === 'claude-code' ? 'claude' : undefined;
-    if (!id) throw new HttpError(400, 'API profiles use a key: paste it in the profile instead.');
+    const { agentId: id, loginArgs: args } = PROVIDERS[p.providerId];
+    if (!id || !args) throw new HttpError(400, 'API profiles use a key: paste it in the profile instead.');
     const exe = this.d.agents.exe(id);
     if (!exe) throw new HttpError(400, `${PROVIDERS[p.providerId].name} is not installed on this PC.`);
-    const args = id === 'codex' ? ['login'] : ['auth', 'login'];
     const label = `${path.basename(exe)} ${args.join(' ')}`;
     if (this.d.cfg.dryRun) return { ok: true, message: `Dry run: would open "${label}" for ${p.displayName}.` };
     const q = (s: string) => `"${s.replace(/"/g, '')}"`;

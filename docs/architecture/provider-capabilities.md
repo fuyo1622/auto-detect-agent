@@ -6,12 +6,13 @@ What each integration can do, how it is done, and how sure we are. Status values
 - **Experimentally verified**: tested live against the real provider on this PC (date given), outside the vendor's
   promises.
 - **Stand-in only**: implemented and covered by automated tests against a local stand-in that speaks the
-  protocol (`test/fixtures/fake-codex.mjs`, `fake-claude.mjs`, local HTTP servers), but not yet seen with the real
+  protocol (`test/fixtures/fake-codex.mjs`, `fake-claude.mjs`, `fake-agy.mjs`, local HTTP servers), but not yet seen with the real
   provider.
 - **Unsupported**: not possible, or not allowed, through this integration.
 - **Unknown**: not checked.
 
-Last updated 2026-12-24 (version 0.5.0; Codex rechecked with CLI 0.180.0, first checked with 0.157.0). Live checks used a ChatGPT Plus login for Codex. Claude Code could not be
+Last updated 2026-12-24 (version 0.7.0; Codex checked with CLI 0.180.0, first with 0.157.0; Antigravity with CLI 1.6.4).
+Live checks used a ChatGPT Plus login for Codex and a Google AI Pro login for Antigravity. Claude Code could not be
 checked live because its login on this PC has expired. No API keys were used, so no paid API calls were made.
 
 ## Codex (`codex app-server`)
@@ -44,6 +45,34 @@ One app-server process per profile, started on demand.
 | Codex signed in with an API key | detected from `account/read`; refused on a subscription profile unless API usage is allowed | Stand-in only |
 | Separate profiles (`CODEX_HOME` per profile) | its own config folder with `cli_auth_credentials_store = "file"` | Unknown (needs a second real login; environment handling is unit-tested) |
 | ChatGPT memory, custom GPTs, ChatGPT history | not part of Codex | Unsupported |
+
+## Antigravity (`agy acp`)
+
+Runs the user's own Antigravity CLI through its official Agent Client Protocol server, with the login it already has.
+The full matrix, with what is documented and what was seen, is in [antigravity-acp.md](antigravity-acp.md).
+
+| Capability | How | Status |
+|---|---|---|
+| Interface | `agy acp`: documented by Google for any ACP client | Officially supported |
+| Sign-in state | `agy login --status`; the address is not kept | Experimentally verified 2026-12-24 |
+| Models | `session/new`, `agy models` | Experimentally verified 2026-12-24 |
+| Chat (no tools at all) | an agent definition without tools, deny rules, and every request declined | Experimentally verified 2026-12-24 |
+| Streaming text, token usage | `agent_message_chunk`, `usage` in the result | Experimentally verified 2026-12-24 |
+| Agent mode approvals | every tool set to "ask"; `session/request_permission` → allow once / deny | Experimentally verified 2026-12-24 (file change allowed, command denied, reading and writing outside the folder denied) |
+| "Auto inside the folder" (opt-in) | file changes inside the folder answered by the workspace after checking the real path; commands still asked | Experimentally verified 2026-12-24 |
+| Allow for the whole session | not offered by Antigravity | Unsupported |
+| Continue after a restart | `session/resume` | Experimentally verified 2026-12-24 |
+| Session lost | one new session with the conversation so far | Experimentally verified 2026-12-24 (the error); replacement: stand-in only |
+| Stop, also while an approval is open | `session/cancel` | Experimentally verified 2026-12-24 |
+| Add to a running turn | a second `session/prompt` | Experimentally verified 2026-12-24 |
+| Images | image blocks | Experimentally verified 2026-12-24 |
+| A project's own hooks | asked about first, since Antigravity runs them without asking | Experimentally verified 2026-12-24 |
+| Quota used up, signed out, crash | error with a clear reason; the profile is paused on a used-up quota | Stand-in only |
+| Paid AI credits | switched off in the workspace's own settings | Setting accepted; not provoked |
+| Cost | not reported | Unsupported (shown as unavailable) |
+| Several accounts | the login belongs to the Windows user | Unsupported |
+| Taking over sessions of the CLI, App or IDE | they are kept elsewhere | Unsupported |
+| Together with the official Remote Control | separate programs; no conflict documented | Unknown (not run at the same time) |
 
 ## Claude Code (`claude -p`)
 
@@ -112,8 +141,9 @@ terminal with Remote Control.
 
 ## Kept from the monitor
 
-Antigravity and opencode stay managed by the monitor (status, usage, remote control, starting sessions). They are not
-workspace chat providers.
+opencode stays managed by the monitor (status, remote control, starting sessions). It is not a workspace chat provider.
+It has an ACP server too, so it is the natural next one. Antigravity's sessions outside the workspace, its usage and
+its official Remote Control also stay in the monitor.
 
 ## Architecture only (no provider yet)
 

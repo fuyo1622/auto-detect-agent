@@ -3,6 +3,9 @@ param(
     [string]$AdminUrl = 'http://127.0.0.1:7421',
     [int]$AgentPid = 0,
     [string]$LogPath = '',
+    # The app's own window and its settings; without them the page opens in the browser.
+    [string]$WindowExe = '',
+    [string]$WindowConfig = '',
     # The installed AgentMonitor.exe (empty when running from source): enables "Uninstall".
     [string]$ExePath = ''
 )
@@ -53,17 +56,26 @@ function Invoke-Agent([string]$path, [string]$method = 'GET') {
     } finally { $resp.Close() }
 }
 
+function Open-AgentMonitor([string]$page = '') {
+    if ($WindowExe -and (Test-Path -LiteralPath $WindowExe) -and (Test-Path -LiteralPath $WindowConfig)) {
+        $arguments = "--config `"$WindowConfig`""
+        if ($page) { $arguments += " --page `"$page`"" }
+        try { Start-Process -FilePath $WindowExe -ArgumentList $arguments; return } catch { }
+    }
+    Start-Process "$AdminUrl/$page"
+}
+
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = $icons.off
 $tray.Text = 'Agent Monitor: starting'
 $tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$open = $menu.Items.Add('Open dashboard')
+$open = $menu.Items.Add('Open Agent Monitor')
 $open.Font = New-Object System.Drawing.Font($open.Font, [System.Drawing.FontStyle]::Bold)
-$open.add_Click({ Start-Process $AdminUrl })
+$open.add_Click({ Open-AgentMonitor })
 $pair = $menu.Items.Add('Pair a phone...')
-$pair.add_Click({ Start-Process "$AdminUrl/#pc" })
+$pair.add_Click({ Open-AgentMonitor '#pc' })
 if ($LogPath) {
     $log = $menu.Items.Add('Open log')
     $log.add_Click({ if (Test-Path $LogPath) { Start-Process notepad.exe $LogPath } })
@@ -85,7 +97,7 @@ $quit.add_Click({
     [System.Windows.Forms.Application]::Exit()
 })
 $tray.ContextMenuStrip = $menu
-$tray.add_MouseClick({ param($sender, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Start-Process $AdminUrl } })
+$tray.add_MouseClick({ param($sender, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Open-AgentMonitor } })
 
 $script:known = @{}
 $script:failures = 0

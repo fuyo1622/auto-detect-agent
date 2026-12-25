@@ -9,7 +9,7 @@ import type { Logger } from '../log.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
 import { checkGate, estimateCost, getPolicy } from './budget.ts';
 import { validateWorkingDir } from './folders.ts';
-import { buildCheckpoint, buildReplay, previewHandoff, type HandoffPreview } from './handoff.ts';
+import { buildCheckpoint, buildReplay, previewHandoff, previewTransfer, type HandoffPreview, type TransferPreview } from './handoff.ts';
 import { isMetered, PROVIDERS } from './providers.ts';
 import { redactText } from './redact.ts';
 import type { Repo } from './repo.ts';
@@ -22,6 +22,7 @@ import type {
   HandoffStrategy,
   Message,
   Mode,
+  Pin,
   PermissionDecision,
   Profile,
   ProviderId,
@@ -50,22 +51,27 @@ export interface WsEvent {
 export class EventBus {
   readonly epoch = crypto.randomBytes(4).toString('hex');
   private seq = 0;
-  private readonly ring: WsEvent[] = [];
+  private readonly ring: { e: WsEvent; bytes: number }[] = [];
+  private bytes = 0;
   private readonly listeners = new Set<(e: WsEvent) => void>();
   private readonly max: number;
+  private readonly maxBytes: number;
 
-  constructor(max = 5000) {
+  constructor(max = 5000, maxBytes = 32 * 1024 * 1024) {
     this.max = max;
+    this.maxBytes = maxBytes;
   }
 
   get lastSeq(): number {
     return this.seq;
   }
 
-  publish(type: string, data: Record<string, unknown> = {}): WsEvent {
+  /** `bytes`: memory this event holds on its own (one passed on from another host; local ones share the conversation's data). */
+  publish(type: string, data: Record<string, unknown> = {}, bytes = 0): WsEvent {
     const e: WsEvent = { ...data, seq: ++this.seq, type };
-    this.ring.push(e);
-    if (this.ring.length > this.max) this.ring.splice(0, this.ring.length - this.max);
+    this.ring.push({ e, bytes });
+    this.bytes += bytes;
+    while (this.ring.length > this.max || (this.bytes > this.maxBytes && this.ring.length > 1)) this.bytes -= this.ring.shift()!.bytes;
     for (const l of this.listeners) {
       try {
         l(e);
@@ -79,9 +85,9 @@ export class EventBus {
   /** Events after `seq`; undefined if some of them are no longer buffered. */
   since(seq: number): WsEvent[] | undefined {
     if (seq >= this.seq) return [];
-    const first = this.ring[0]?.seq ?? this.seq + 1;
+    const first = this.ring[0]?.e.seq ?? this.seq + 1;
     if (seq + 1 < first) return undefined;
-    return this.ring.filter((e) => e.seq > seq);
+    return this.ring.filter((x) => x.e.seq > seq).map((x) => x.e);
   }
 
   subscribe(fn: (e: WsEvent) => void): () => void {
@@ -161,6 +167,8 @@ export class Engine {
   readonly bus: EventBus;
   private readonly d: EngineDeps;
   private readonly runs = new Map<string, ActiveRun>();
+  /** Conversations whose next turn is being checked and started: a second message must not start another one. */
+  private readonly starting = new Set<string>();
   private readonly statusCache = new Map<string, { at: number; status: AccountStatus }>();
   private readonly limitNotified = new Map<string, string>();
 
@@ -175,6 +183,21 @@ export class Engine {
 
   isRunning(conversationId: string): boolean {
     return this.runs.has(conversationId);
+  }
+
+  /** Holds the conversation while a turn is prepared, so two clients can't both start one. */
+  private async reserve<T>(id: string, busy: string, fn: () => Promise<T>): Promise<T> {
+    this.mustBeIdle(id, busy);
+    this.starting.add(id);
+    try {
+      return await fn();
+    } finally {
+      this.starting.delete(id);
+    }
+  }
+
+  private mustBeIdle(id: string, message: string): void {
+    if (this.runs.has(id) || this.starting.has(id)) throw new WorkspaceError(409, 'busy', message);
   }
 
   activeRuns(): { conversationId: string; profileId: string; startedAt: number; waiting: number }[] {
@@ -217,7 +240,7 @@ export class Engine {
     const all = repo.listProfiles().filter(usable);
     const policy = getPolicy(repo);
     const order = (p: Profile) =>
-      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : 3);
+      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : p.providerId === 'antigravity' ? 2 : 3);
     return all.sort((a, b) => order(a) - order(b))[0];
   }
 
@@ -249,7 +272,7 @@ export class Engine {
   }
 
   deleteConversation(id: string): boolean {
-    if (this.runs.has(id)) throw new WorkspaceError(409, 'busy', 'Stop the reply that is running first.');
+    this.mustBeIdle(id, 'Stop the reply that is running first.');
     const ok = this.d.repo.deleteConversation(id);
     fs.rmSync(path.join(this.d.dataDir, 'scratch', safeName(id)), { recursive: true, force: true });
     if (ok) this.bus.publish('conversation.deleted', { conversationId: id });
@@ -288,11 +311,11 @@ export class Engine {
   setMode(id: string, input: { mode: Mode; workingDir?: string; confirm?: boolean }, who: Who): Conversation {
     const { repo } = this.d;
     const conv = this.mustConv(id);
-    if (this.runs.has(id)) throw new WorkspaceError(409, 'busy', 'Wait for the reply to finish, or stop it, before changing mode.');
+    this.mustBeIdle(id, 'Wait for the reply to finish, or stop it, before changing mode.');
     let text: string;
     if (input.mode === 'agent') {
       const profile = repo.getProfile(conv.activeProfileId);
-      if (profile && !this.adapter(profile.providerId)?.capabilities(profile).agent) throw new WorkspaceError(400, 'no_agent', `${profile.displayName} can only chat. Switch to Codex or Claude Code first.`);
+      if (profile && !this.adapter(profile.providerId)?.capabilities(profile).agent) throw new WorkspaceError(400, 'no_agent', `${profile.displayName} can only chat. Switch to a coding agent first.`);
       const dir = this.checkFolder(input.workingDir ?? conv.workingDir ?? repo.getProject(conv.projectId)?.path, who);
       if (input.confirm !== true) throw new WorkspaceError(400, 'needs_confirm', 'Agent mode lets the agent read and change files and run commands in that folder (asking you first). Confirm to continue.');
       repo.setConversationMode(id, 'agent', dir);
@@ -323,10 +346,14 @@ export class Engine {
 
   // ------------------------------------------------------------------ sending
 
-  async send(conversationId: string, input: SendInput, who: Who): Promise<{ userMessage: Message; assistantMessage: Message }> {
+  send(conversationId: string, input: SendInput, who: Who): Promise<{ userMessage: Message; assistantMessage: Message }> {
+    return this.reserve(conversationId, 'A reply is still running. Stop it first, or add to it.', () => this.sendNow(conversationId, input, who));
+  }
+
+  private async sendNow(conversationId: string, input: SendInput, who: Who): Promise<{ userMessage: Message; assistantMessage: Message }> {
     const { repo } = this.d;
+    void who;
     const conv = this.mustConv(conversationId);
-    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'A reply is still running. Stop it first, or add to it.');
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new WorkspaceError(400, 'empty', 'Type a message first.');
     if (text.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That message is too long.');
@@ -356,10 +383,13 @@ export class Engine {
   }
 
   /** Runs the last user message again, as a new reply (the earlier one stays in the history). */
-  async retry(conversationId: string, who: Who): Promise<Message> {
+  retry(conversationId: string, who: Who): Promise<Message> {
+    return this.reserve(conversationId, 'A reply is still running.', () => this.retryNow(conversationId, who));
+  }
+
+  private async retryNow(conversationId: string, who: Who): Promise<Message> {
     const { repo } = this.d;
     const conv = this.mustConv(conversationId);
-    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'A reply is still running.');
     const msgs = repo.listMessages(conversationId);
     const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
     if (!lastUser) throw new WorkspaceError(400, 'nothing', 'There is nothing to retry.');
@@ -412,6 +442,13 @@ export class Engine {
       repo.closeSessions(conv.id);
       session = undefined;
     }
+    let seedContext: string | undefined;
+    if (session?.nativeSessionId && adapter.modeBound && (session.mode !== conv.mode || (conv.mode === 'agent' && session.workingDir !== conv.workingDir))) {
+      // This provider can't give a running session other tools or another folder: a new one gets the text so far.
+      repo.closeSessions(conv.id);
+      session = undefined;
+      seedContext = buildReplay(repo.listMessages(conv.id).filter((m) => m.seq < userSeq), this.pinTexts(conv.id)) || undefined;
+    }
     if (!session) {
       session = repo.createSession({
         conversationId: conv.id,
@@ -421,6 +458,7 @@ export class Engine {
         mode: conv.mode,
         startSeq: userSeq - 1,
         capabilities: adapter.capabilities(profile),
+        seedContext,
       });
     }
     repo.updateSession(session.id, { status: 'running', mode: conv.mode, workingDir: conv.workingDir });
@@ -521,7 +559,7 @@ export class Engine {
         // Same profile, same account: start a fresh native session and give it the conversation so far.
         repo.closeSessions(conv.id);
         const earlier = repo.listMessages(conv.id).filter((m) => m.seq < userSeq);
-        const seed = buildReplay(earlier);
+        const seed = buildReplay(earlier, this.pinTexts(conv.id));
         const fresh = repo.createSession({
           conversationId: conv.id,
           profileId: run.profile.id,
@@ -741,6 +779,12 @@ export class Engine {
     }
   }
 
+  /** A conversation's messages as they are right now, including text of a running reply that is not saved yet. */
+  messages(conversationId: string): Message[] {
+    const run = this.runs.get(conversationId);
+    return this.d.repo.listMessages(conversationId).map((m) => (run && m.id === run.msg.id ? { ...m, content: structuredClone(run.msg.content) } : m));
+  }
+
   /** Saves streamed content at most every flushMs; structural changes are pushed to clients right away. */
   private changed(run: ActiveRun, structural: boolean): void {
     if (structural) this.bus.publish('message.updated', { conversationId: run.conversationId, message: { ...run.msg, content: run.msg.content } });
@@ -820,13 +864,19 @@ export class Engine {
   decidePermission(conversationId: string, permissionId: string, decision: unknown, who: Who): void {
     const run = this.runs.get(conversationId);
     const p = run?.permissions.get(permissionId);
-    if (!run || !p) throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
+    if (!run || !p) {
+      // The first answer counts. Whoever comes second is told what was decided, and nothing runs twice.
+      const earlier = this.d.repo.getPermission(conversationId, permissionId);
+      if (earlier?.decision) throw new WorkspaceError(409, 'already_answered', `Already answered: ${earlier.decision === 'deny' ? 'denied' : 'allowed'}${earlier.decidedBy ? ` from ${earlier.decidedBy}` : ''}.`);
+      throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
+    }
     const b = run.msg.content[p.index];
     if (b?.type !== 'permission') throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
     if (decision !== 'allow' && decision !== 'allow-session' && decision !== 'deny') throw new WorkspaceError(400, 'bad_decision', 'Unknown answer.');
     if (!b.options.includes(decision)) throw new WorkspaceError(400, 'bad_decision', 'That answer isn’t offered for this request.');
     b.state = decision === 'deny' ? 'denied' : 'allowed';
     b.decision = decision;
+    b.by = who.name.slice(0, 80);
     run.permissions.delete(permissionId);
     this.d.repo.decidePermission(permissionId, decision, who.name);
     p.resolve(decision);
@@ -836,9 +886,11 @@ export class Engine {
 
   // ------------------------------------------------------------------ interrupt and steer
 
-  interrupt(conversationId: string): boolean {
+  /** With a message id, only that reply is stopped: a late Stop can't hit the next turn. */
+  interrupt(conversationId: string, messageId?: string): boolean {
     const run = this.runs.get(conversationId);
-    if (!run) return false;
+    if (!run || (messageId && run.msg.id !== messageId)) return false;
+    if (run.abort.signal.aborted) return true;
     run.abort.abort();
     for (const [id, p] of run.permissions) {
       const b = run.msg.content[p.index];
@@ -881,7 +933,7 @@ export class Engine {
   async switchProfile(conversationId: string, input: { toProfileId: string; strategy?: HandoffStrategy; text?: string; model?: string; confirm?: boolean }, who: Who): Promise<Conversation> {
     const { repo } = this.d;
     const conv = this.mustConv(conversationId);
-    if (this.runs.has(conversationId)) throw new WorkspaceError(409, 'busy', 'Wait for the reply to finish, or stop it, before switching.');
+    this.mustBeIdle(conversationId, 'Wait for the reply to finish, or stop it, before switching.');
     const to = repo.getProfile(input.toProfileId);
     if (!to) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
     const adapter = this.adapter(to.providerId);
@@ -949,6 +1001,70 @@ export class Engine {
     const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model })!;
     this.bus.publish('message.created', { conversationId, message: m });
     this.bus.publish('conversation.updated', { conversationId, conversation: out });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ pinned requirements
+
+  private pinTexts(conversationId: string): string[] {
+    return this.d.repo.listPins(conversationId).map((p) => p.text);
+  }
+
+  addPin(conversationId: string, text: string, messageId?: string): Pin {
+    this.mustConv(conversationId);
+    const t = text.trim();
+    if (!t) throw new WorkspaceError(400, 'empty', 'Type what should be remembered.');
+    if (t.length > 2000) throw new WorkspaceError(413, 'too_long', 'That is too long to pin. Pin the sentence that matters.');
+    const pins = this.d.repo.listPins(conversationId);
+    const same = pins.find((p) => p.text === t);
+    if (same) return same;
+    if (pins.length >= 50) throw new WorkspaceError(409, 'too_many', 'There are already 50 pins here. Remove one first.');
+    if (messageId && this.d.repo.getMessage(messageId)?.conversationId !== conversationId) messageId = undefined;
+    const pin = this.d.repo.addPin(conversationId, t, messageId);
+    this.bus.publish('pins.updated', { conversationId, pins: this.d.repo.listPins(conversationId) });
+    return pin;
+  }
+
+  removePin(conversationId: string, id: string): boolean {
+    const ok = this.d.repo.deletePin(conversationId, id);
+    if (ok) this.bus.publish('pins.updated', { conversationId, pins: this.d.repo.listPins(conversationId) });
+    return ok;
+  }
+
+  // ------------------------------------------------------------------ moving to another computer
+
+  previewTransfer(conversationId: string, strategy?: HandoffStrategy): Promise<TransferPreview> {
+    return previewTransfer(this.d.repo, this.mustConv(conversationId), strategy);
+  }
+
+  /** Starts a new conversation here from text that another computer's conversation handed over. The original stays there. */
+  receiveTransfer(input: { title: string; text: string; pins: string[]; fromHost: string; strategy: HandoffStrategy; profileId: string; mode: Mode; workingDir?: string; model?: string; confirm: boolean }, who: Who): Conversation {
+    const { repo } = this.d;
+    if (!input.confirm) throw new WorkspaceError(400, 'needs_confirm', 'Review what will be sent to the other computer, then confirm.');
+    const text = input.text.trim();
+    if (!text) throw new WorkspaceError(400, 'empty', 'There is nothing to hand over.');
+    const to = repo.getProfile(input.profileId);
+    if (!to) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
+    const adapter = this.adapter(to.providerId);
+    if (!adapter) throw new WorkspaceError(400, 'no_adapter', 'That provider is not available.');
+    const conv = this.createConversation({ title: input.title, profileId: to.id, mode: input.mode, workingDir: input.workingDir, model: input.model }, who);
+    repo.setConversationSource(conv.id, `handoff:${input.fromHost}`.slice(0, 100));
+    for (const p of input.pins) repo.addPin(conv.id, p);
+    repo.createSession({ conversationId: conv.id, profileId: to.id, providerId: to.providerId, workingDir: conv.workingDir, mode: conv.mode, startSeq: 1, capabilities: adapter.capabilities(to), seedContext: text });
+    const message = repo.addMessage({
+      conversationId: conv.id,
+      role: 'event',
+      status: 'complete',
+      content: [{
+        type: 'handoff', strategy: input.strategy, toProfileId: to.id, fromLabel: input.fromHost, toLabel: to.displayName, newSession: true, contextChars: text.length,
+        note: `${input.strategy === 'checkpoint' ? 'A checkpoint summary' : 'The conversation text'} (${text.length.toLocaleString()} characters) from ${input.fromHost} will be sent with the next message. No files came along, and the original conversation stays there.`,
+      }],
+      profileId: to.id,
+      providerId: to.providerId,
+    });
+    const out = repo.getConversation(conv.id)!;
+    this.bus.publish('message.created', { conversationId: conv.id, message });
+    this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: out });
     return out;
   }
 

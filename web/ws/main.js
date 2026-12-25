@@ -1,6 +1,10 @@
-// The AI workspace: conversations with Codex, Claude Code and API providers, in chat or agent mode.
+// The AI workspace: conversations with Codex, Claude Code, Antigravity and API providers, in chat or agent mode.
 // Plain modules, no framework. Everything shown comes from the PC; nothing here talks to a provider directly.
-import { api, ApiError, blobUrl, download, LiveStream, token, upload } from './api.js';
+//
+// One computer is viewed at a time (W.hostId, empty for the PC that serves this page). hapi() and at() address it; what
+// belongs to another computer reaches this page through the PC, never directly.
+import { api, ApiError, blobUrl, download, hostPath, LiveStream, settle, token, upload } from './api.js';
+import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
 import { esc, renderMarkdown } from './markdown.js';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -26,7 +30,28 @@ const store = {
 
 const W = {
   ready: false,
+  /** May the viewed computer be administered from here? Only the PC itself, never a remote one. */
   admin: false,
+  localAdmin: false,
+  /** The PC that serves this page, and every computer it knows (undefined list: this device may not use others). */
+  local: null,
+  hosts: [],
+  hostId: '',
+  /** Show the conversations of all computers in the sidebar. */
+  all: store.get('ws.all') === '1',
+  /** Conversations and running replies of the computers not being viewed. In memory only. */
+  others: new Map(),
+  /** Why the viewed computer can't be shown at all. */
+  down: null,
+  load: 0,
+  /** Messages whose arrival is not certain: { key, requestId, conv, text } */
+  unsure: [],
+  sending: false,
+  info: null,
+  devices: null,
+  pairing: null,
+  audit: null,
+  external: null,
   boot: null,
   view: store.get('ws.view', 'chat'),
   list: [],
@@ -63,13 +88,15 @@ const ICON = {
   close: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   down: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>',
 };
-const LOGO = { codex: 'X', 'claude-code': 'C', 'openai-api': 'O', 'anthropic-api': 'A' };
-const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
+const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'openai-api': 'O', 'anthropic-api': 'A' };
+const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
+const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 const OFFICIAL_APPS = [
   { name: 'ChatGPT', url: 'https://chatgpt.com/', note: 'OpenAI’s web app, with your ChatGPT history and memory.' },
   { name: 'Claude', url: 'https://claude.ai/', note: 'Anthropic’s web app, with your claude.ai projects and history.' },
   { name: 'Codex (cloud)', url: 'https://chatgpt.com/codex', note: 'Codex tasks that run in OpenAI’s cloud.' },
-  { name: 'Gemini', url: 'https://gemini.google.com/', note: 'Google’s web app (no workspace integration yet).' },
+  { name: 'Antigravity', url: 'https://antigravity.google/', note: 'Google’s own app and Remote Control. Conversations started there stay there.' },
+  { name: 'Gemini', url: 'https://gemini.google.com/', note: 'Google’s chat app, separate from Antigravity.' },
 ];
 
 // ------------------------------------------------------------------ helpers
@@ -88,9 +115,11 @@ function clock(t) {
   return today ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function num(n) {
+  if (n != null) n = Number(n);
   return n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : String(n);
 }
 function usd(n) {
+  if (n != null) n = Number(n);
   return n == null ? '—' : n < 0.01 && n > 0 ? '<$0.01' : `$${n.toFixed(2)}`;
 }
 function logo(pid) {
@@ -101,6 +130,38 @@ function profileById(id) {
 }
 function runOf(cid) {
   return W.runs.find((r) => r.conversationId === cid);
+}
+/** A path on the computer being viewed. */
+function at(path, key = W.hostId) {
+  return hostPath(key, path);
+}
+function hapi(path, opts) {
+  return api(at(path), opts);
+}
+/** Is an answer that was asked for before still wanted, or is another computer being viewed by now? */
+function sameHost() {
+  const n = W.load;
+  return () => n === W.load;
+}
+const multi = () => W.hosts.length > 1;
+const keyOf = (h) => (h.type === 'local' ? '' : h.id);
+function hostOf(key = W.hostId) {
+  return W.hosts.find((h) => keyOf(h) === key);
+}
+function hostName(key = W.hostId) {
+  return hostOf(key)?.displayName ?? (key ? 'the other computer' : (W.local?.name ?? 'This PC'));
+}
+/** "this PC", or the name of the computer being viewed. */
+const place = () => (W.hostId ? hostName() : 'this PC');
+function hostTag(key = W.hostId) {
+  return multi() ? `<span class="ws-tag host" title="Runs on ${esc(hostName(key))}">${esc(hostName(key))}</span>` : '';
+}
+function providerOf(pid) {
+  return W.boot?.providers?.find((p) => p.id === pid);
+}
+/** Profiles worth offering: not those whose program is missing on that computer. */
+function offered(profiles, keep) {
+  return profiles.filter((p) => p.enabled && (p.id === keep || W.statuses.get(p.id)?.installed !== false));
 }
 function isMobile() {
   return matchMedia('(max-width: 899px)').matches;
@@ -114,6 +175,13 @@ function toast(text, kind = 'ok') {
   toastTimer = setTimeout(() => (el.innerHTML = ''), kind === 'error' ? 6000 : 3000);
 }
 function fail(e) {
+  if (e?.code === 'no_hosts' && W.hosts.length) {
+    // The PC no longer lets this device use the others.
+    W.hosts = [];
+    W.others.clear();
+    if (W.hostId) void viewHost('');
+    else render();
+  }
   toast(e instanceof ApiError || e instanceof Error ? e.message : String(e), 'error');
 }
 function announce(text) {
@@ -133,36 +201,213 @@ async function boot() {
     setTimeout(boot, 5000);
     return;
   }
-  W.admin = W.boot.admin;
+  W.admin = W.localAdmin = W.boot.admin;
+  W.local = W.boot.host ?? null;
+  W.hosts = W.boot.hosts ?? [];
+  W.hostId = '';
   W.runs = W.boot.runs;
   W.ready = true;
-  document.body.classList.toggle('ws-phone', !W.admin);
-  applyTheme();
+  document.body.classList.toggle('ws-phone', !W.localAdmin);
   live.start(W.boot.epoch, W.boot.seq);
-  await loadList();
-  const hashConv = takeHash();
-  if (!hashConv && W.view === 'chat') {
-    const last = store.get('ws.current');
-    if (last && W.list.some((c) => c.id === last)) await openConv(last, false);
+  if (!multi()) W.all = false;
+  if (takeHash()) return void loadOthers();
+  const last = store.get('ws.host', '');
+  if (last && W.hosts.some((h) => h.id === last)) await viewHost(last);
+  else {
+    await loadList();
+    await openLast();
+    render();
+    void loadStatuses();
+    void loadFolders();
   }
+  void loadOthers();
+}
+
+async function openLast() {
+  if (W.view !== 'chat') return;
+  const last = store.get(currentKey());
+  if (last && W.list.some((c) => c.id === last)) await openConv(last, false);
+}
+
+const currentKey = (key = W.hostId) => (key ? `ws.current@${key}` : 'ws.current');
+
+/** Events that change lists. Applying one twice does no harm. */
+const LIST_EVENTS = new Set(['conversation.updated', 'conversation.deleted', 'runs.updated']);
+
+async function loadList() {
+  const same = sameHost();
+  const q = new URLSearchParams();
+  if (W.query) q.set('q', W.query);
+  if (W.project && !W.all) q.set('projectId', W.project);
+  if (W.archived) q.set('archived', '1');
+  const r = await hapi(`/api/ws/conversations?${q}`);
+  if (!same()) return;
+  W.list = r.conversations;
+  W.runs = r.runs;
+  // What happened while the list was on its way.
+  for (const e of W.log.filter((x) => x.seq > r.seq && LIST_EVENTS.has(x.type))) onEvent(e, true);
+}
+
+// ------------------------------------------------------------------ computers
+
+/** Shows another computer: everything on the page is loaded from it. `then` opens something there. */
+async function viewHost(key, then = {}) {
+  W.load++;
+  const same = sameHost();
+  store.set('ws.host', key || null);
+  if (then.conv) store.set(currentKey(key), then.conv); // also when it can only be opened later
+  Object.assign(W, {
+    hostId: key, down: null, admin: key ? false : W.localAdmin, list: [], runs: [], current: null, conv: null, folders: [], project: '', archived: false,
+    diff: null, liveDiff: null, usage: null, log: [], attachments: [], modal: null, drawer: false, stick: true,
+  });
+  W.statuses.clear();
+  W.models.clear();
+  W.newForm = { profileId: '', mode: 'chat', folder: '', model: '' };
+  if (key && ['import', 'hosts', 'active'].includes(W.view)) W.view = 'chat';
+  if (then.view) W.view = then.view;
+  W.boot = { profiles: [], providers: W.boot?.providers ?? [], projects: [], programs: [], runs: [] };
+  const h = hostOf(key);
+  if (key && h?.status !== 'online') {
+    W.down = h?.problem ?? STATUS[h?.status]?.label ?? 'It is not connected.';
+    return render();
+  }
+  W.down = '…';
+  render();
+  try {
+    const b = await hapi('/api/ws/bootstrap');
+    if (!same()) return;
+    W.boot = b;
+    W.admin = key ? false : b.admin;
+    W.runs = b.runs;
+    await loadList();
+  } catch (e) {
+    if (!same()) return;
+    W.down = e.message;
+    return render();
+  }
+  if (!same()) return;
+  W.down = null;
+  if (then.conv) await openConv(then.conv);
+  else if (!then.fresh) await openLast();
+  if (!same()) return;
   render();
   void loadStatuses();
   void loadFolders();
+  scheduleOthers();
 }
 
-async function loadList() {
-  const q = new URLSearchParams();
-  if (W.query) q.set('q', W.query);
-  if (W.project) q.set('projectId', W.project);
-  if (W.archived) q.set('archived', '1');
-  const r = await api(`/api/ws/conversations?${q}`);
-  W.list = r.conversations;
-  W.runs = r.runs;
+/** The other computers' conversations: for "All computers", and to say when one needs an answer. */
+async function loadOthers() {
+  clearTimeout(othersTimer);
+  if (!multi()) return;
+  const q = W.all && W.query ? `?q=${encodeURIComponent(W.query)}` : '';
+  await Promise.all(
+    W.hosts.map(async (h) => {
+      const key = keyOf(h);
+      if (key === W.hostId || h.status !== 'online') return;
+      try {
+        const r = await api(at(`/api/ws/conversations${q}`, key));
+        W.others.set(key, { list: r.conversations, runs: r.runs });
+      } catch {
+        /* the next event asks again */
+      }
+    }),
+  );
+  if (!W.ready) return;
+  renderSide();
+  if (W.view === 'active') renderMain();
+}
+let othersTimer;
+function scheduleOthers() {
+  clearTimeout(othersTimer);
+  othersTimer = setTimeout(() => void loadOthers(), 700);
+}
+
+/** What the computers that are not being viewed are doing. */
+function noteOther(key, e) {
+  if (key === W.hostId || !LIST_EVENTS.has(e.type)) return;
+  if (e.type === 'runs.updated') {
+    const o = W.others.get(key) ?? { list: [], runs: [] };
+    const say = async (id, what, kind) => {
+      const title = () => W.others.get(key)?.list.find((c) => c.id === id)?.title;
+      if (!title()) await loadOthers(); // it was just started
+      if (key !== W.hostId) toast(`${hostName(key)}: “${title() ?? 'A conversation'}” ${what}`, kind);
+    };
+    for (const r of e.runs) if (r.waiting && !o.runs.find((x) => x.conversationId === r.conversationId)?.waiting) void say(r.conversationId, 'needs your approval', 'warn');
+    for (const r of o.runs) if (!e.runs.some((x) => x.conversationId === r.conversationId)) void say(r.conversationId, 'has finished');
+    W.others.set(key, { ...o, runs: e.runs });
+    renderSide();
+    if (W.view === 'active') renderMain();
+  }
+  scheduleOthers();
+}
+
+function hostsUpdated(hosts) {
+  const before = new Map(W.hosts.map((h) => [keyOf(h), h.status]));
+  W.hosts = hosts;
+  for (const k of W.others.keys()) if (!hosts.some((h) => keyOf(h) === k)) W.others.delete(k); // a removed computer leaves nothing behind
+  if (!multi()) W.all = false;
+  const mine = hostOf();
+  if (!mine && !W.hostId) return renderSide(); // this device may not use other computers
+  if (!mine) {
+    toast('That computer was removed here.', 'warn');
+    void viewHost('');
+    return;
+  }
+  const back = mine.status === 'online' && before.get(W.hostId) !== 'online';
+  if (back) void recheck();
+  if (back && W.down) void viewHost(W.hostId);
+  else if (W.down && mine.status !== 'online') {
+    W.down = mine.problem ?? STATUS[mine.status]?.label;
+    render();
+  } else {
+    renderSide();
+    renderHostNote();
+    if (!isTyping() && (W.view === 'hosts' || W.view === 'active')) renderMain();
+  }
+  if (hosts.some((h) => h.status === 'online' && before.get(keyOf(h)) !== 'online')) scheduleOthers();
+}
+
+/** Asks what became of messages whose answer got lost. */
+async function recheck() {
+  for (const u of [...W.unsure]) {
+    const s = await settle(u.key ? `/api/hosts/${u.key}` : '', u.requestId);
+    if (!s || s.state === 'running') continue;
+    W.unsure = W.unsure.filter((x) => x !== u);
+    if (s.state === 'done') {
+      if (store.get(`ws.draft.${u.conv}`) === u.text) store.set(`ws.draft.${u.conv}`, null);
+      const input = $('#ws-input');
+      if (W.current === u.conv && input?.value.trim() === u.text) {
+        input.value = '';
+        autosize(input);
+      }
+      toast('Your message did arrive.');
+    } else toast(s.state === 'failed' ? s.error : s.state === 'not_received' ? 'Your message did not arrive. It is still in the box: send it again.' : 'That computer restarted meanwhile. Check the conversation before you send your message again.', 'warn');
+  }
+}
+
+function isTyping() {
+  return !!document.activeElement && ['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement.tagName);
+}
+
+/** Says when what is on the page may be old, because the computer it belongs to can't be reached. */
+function hostNoteHtml() {
+  const h = hostOf();
+  if (!W.hostId || W.down || !h || h.status === 'online') return '';
+  return `<strong>${esc(h.displayName)} can’t be reached.</strong> What you see may be old. Replies there go on, and this page catches up by itself. <button class="ws-link" data-w="host-reconnect" data-id="${esc(h.id)}">Try now</button>`;
+}
+function renderHostNote() {
+  const el = $('#ws-host-note');
+  if (!el) return;
+  el.innerHTML = hostNoteHtml();
+  el.hidden = !el.innerHTML;
 }
 
 async function loadStatuses(force = false) {
+  const same = sameHost();
   try {
-    const r = await api(`/api/ws/profiles${force ? '?refresh=1' : ''}`);
+    const r = await hapi(`/api/ws/profiles${force ? '?refresh=1' : ''}`);
+    if (!same()) return;
     for (const p of r.profiles) W.statuses.set(p.id, p.status);
     W.boot.profiles = r.profiles.map(({ status, ...p }) => p);
     renderMainSoft();
@@ -173,8 +418,10 @@ async function loadStatuses(force = false) {
 }
 
 async function loadFolders() {
+  const same = sameHost();
   try {
-    const r = await api('/api/ws/projects');
+    const r = await hapi('/api/ws/projects');
+    if (!same()) return;
     W.boot.projects = r.projects;
     W.folders = r.folders;
   } catch {
@@ -184,9 +431,11 @@ async function loadFolders() {
 
 async function loadModels(profileId) {
   if (!profileId || W.models.has(profileId)) return W.models.get(profileId) ?? [];
+  const same = sameHost();
   W.models.set(profileId, []);
   try {
-    const r = await api(`/api/ws/profiles/${profileId}/models`);
+    const r = await hapi(`/api/ws/profiles/${profileId}/models`);
+    if (!same()) return [];
     W.models.set(profileId, r.models ?? []);
   } catch {
     W.models.delete(profileId);
@@ -202,14 +451,18 @@ async function openConv(id, push = true) {
   W.diff = null;
   W.attachments = [];
   W.stick = true;
-  store.set('ws.current', id);
+  store.set(currentKey(), id);
   W.drawer = false;
+  const wanted = sameHost();
   try {
-    W.conv = await api(`/api/ws/conversations/${id}`);
+    const v = await hapi(`/api/ws/conversations/${id}`);
+    if (!wanted() || W.current !== id) return;
+    showConv(v);
   } catch (e) {
+    if (!wanted() || W.current !== id) return;
     W.conv = null;
     W.current = null;
-    store.set('ws.current', null);
+    if (e.status === 404) store.set(currentKey(), null);
     if (push) fail(e);
   }
   if (W.conv) void loadModels(W.conv.conversation.activeProfileId);
@@ -219,12 +472,18 @@ async function openConv(id, push = true) {
   if (!isMobile()) $('#ws-input')?.focus();
 }
 
+/** Takes a conversation as the PC sent it, plus what has happened since: the live events may have been faster. */
+function showConv(v) {
+  W.conv = v;
+  for (const e of W.log.filter((x) => x.conversationId === v.conversation.id && x.seq > v.seq)) onEvent(e, true);
+}
+
 function newConversation() {
   W.view = 'chat';
   W.current = null;
   W.conv = null;
   W.attachments = [];
-  store.set('ws.current', null);
+  store.set(currentKey(), null);
   W.drawer = false;
   const def = defaultProfile();
   if (!W.newForm.profileId || !profileById(W.newForm.profileId)) W.newForm.profileId = def?.id ?? '';
@@ -241,8 +500,8 @@ function defaultProfile() {
 // ------------------------------------------------------------------ live events
 
 const live = new LiveStream({
-  onEvent: (e) => onEvent(e),
-  onReset: () => void resync(),
+  onEvent: (e) => onLive(e),
+  onReset: () => void resync(true),
   onState: (s) => {
     W.conn = s;
     const el = $('#ws-conn');
@@ -251,15 +510,47 @@ const live = new LiveStream({
       el.title = s === 'live' ? 'Live' : s === 'connecting' ? 'Connecting…' : 'Offline: retrying';
     }
     if (s === 'unauthorized') showMonitor();
+    if (s === 'live' && W.unsure.length) void recheck();
   },
 });
 
-async function resync() {
+/** Events of this PC and, wrapped, of the computers it is connected to. */
+function onLive(e) {
+  if (e.type === 'hosts.updated') return hostsUpdated(e.hosts);
+  if (e.type === 'remote.reset') {
+    if (e.hostId === W.hostId) void resync();
+    return scheduleOthers();
+  }
+  if (e.type === 'remote') {
+    noteOther(e.hostId, e.event);
+    if (e.hostId === W.hostId) onEvent(e.event);
+    return;
+  }
+  noteOther('', e);
+  if (!W.hostId) onEvent(e);
+}
+
+/** Loads again what is shown. `everything`: the connection to this PC itself missed events. */
+async function resync(everything = false) {
   if (!W.ready) return;
+  const same = sameHost();
+  W.log = [];
   try {
-    W.boot = { ...W.boot, ...(await api('/api/ws/bootstrap')) };
+    if (everything) {
+      const local = await api('/api/ws/bootstrap');
+      hostsUpdated(local.hosts ?? []);
+    }
+    if (!same()) return;
+    const b = await hapi('/api/ws/bootstrap');
+    if (!same()) return;
+    W.boot = { ...W.boot, ...b };
     await loadList();
-    if (W.current) W.conv = await api(`/api/ws/conversations/${W.current}`);
+    const id = W.current;
+    if (id) {
+      const v = await hapi(`/api/ws/conversations/${id}`);
+      if (!same() || W.current !== id) return;
+      showConv(v);
+    }
   } catch {
     /* the stream retries */
   }
@@ -278,11 +569,15 @@ function scheduleBlocks() {
   });
 }
 
-function onEvent(e) {
-  W.log.push(e);
-  if (W.log.length > 400) W.log.splice(0, W.log.length - 400);
-  if (W.logOpen) renderLog();
-  const mine = W.conv && e.conversationId === W.conv.conversation.id;
+/** `again`: an event from the log, applied to something that was loaded after it. */
+function onEvent(e, again = false) {
+  if (!again) {
+    W.log.push(e);
+    if (W.log.length > 600) W.log.splice(0, W.log.length - 600);
+    if (W.logOpen) renderLog();
+  }
+  // An event that the loaded conversation already contains is not applied to it a second time.
+  const mine = W.conv && e.conversationId === W.conv.conversation.id && !(e.seq <= W.conv.seq);
   switch (e.type) {
     case 'conversation.updated': {
       const i = W.list.findIndex((c) => c.id === e.conversationId);
@@ -367,7 +662,7 @@ function onEvent(e) {
       break;
     case 'checkpoint.updated':
       if (mine) {
-        void api(`/api/ws/conversations/${W.current}`).then((r) => {
+        void hapi(`/api/ws/conversations/${W.current}`).then((r) => {
           if (W.conv?.conversation.id !== r.conversation.id) return;
           W.conv.task = r.task;
           W.conv.checkpoint = r.checkpoint;
@@ -377,6 +672,12 @@ function onEvent(e) {
             renderPanel();
           }
         });
+      }
+      break;
+    case 'pins.updated':
+      if (mine) {
+        W.conv.pins = e.pins;
+        if (W.panelOpen && W.panel === 'task') renderPanel();
       }
       break;
     case 'diff.updated':
@@ -410,7 +711,7 @@ function onEvent(e) {
     case 'projects.updated':
       void loadFolders().then(() => {
         renderSide();
-        if (W.view === 'accounts') renderMain();
+        renderMainSoft(); // also the folder list of a new conversation
       });
       break;
     case 'usage.updated':
@@ -430,8 +731,12 @@ let refreshing = false;
 async function refreshConv() {
   if (refreshing || !W.current) return;
   refreshing = true;
+  const same = sameHost();
+  const id = W.current;
   try {
-    W.conv = await api(`/api/ws/conversations/${W.current}`);
+    const v = await hapi(`/api/ws/conversations/${id}`);
+    if (!same() || W.current !== id) return;
+    showConv(v);
     renderMessages();
   } finally {
     refreshing = false;
@@ -454,7 +759,7 @@ function render() {
 /** Re-renders the main area only where it can't disturb typing. */
 function renderMainSoft() {
   if (!W.ready) return;
-  const typing = document.activeElement && ['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement.tagName);
+  const typing = isTyping();
   if (W.view === 'accounts' && !typing) renderMain();
   else if (W.view === 'chat') {
     if (W.conv) {
@@ -467,20 +772,25 @@ function renderMainSoft() {
 function renderSide() {
   const el = $('#ws-side');
   if (!el || !W.ready) return;
-  const runs = new Map(W.runs.map((r) => [r.conversationId, r]));
+  const all = W.all && multi();
+  const list = sideList();
+  const runs = new Map([...W.runs, ...(all ? [...W.others.values()].flatMap((o) => o.runs) : [])].map((r) => [r.conversationId, r]));
   const item = (c) => {
     const r = runs.get(c.id);
     const p = profileById(c.activeProfileId);
-    const sub = [p ? p.displayName : 'No profile', c.mode === 'agent' ? 'Agent' : null, c.source.startsWith('import:') ? 'Imported' : null].filter(Boolean).join(' · ');
-    return `<li><button class="ws-conv ${c.id === W.current && W.view === 'chat' ? 'on' : ''}" data-w="open" data-id="${c.id}" ${c.id === W.current ? 'aria-current="true"' : ''}>
+    const key = c.key ?? W.hostId;
+    const sub = [all ? null : p ? p.displayName : 'No profile', c.mode === 'agent' ? 'Agent' : all ? 'Chat' : null, c.source.startsWith('import:') ? 'Imported' : null, c.source.startsWith('handoff:') ? 'Moved here' : null, all && hostOf(key)?.status !== 'online' ? 'offline' : null].filter(Boolean).join(' · ');
+    return `<li><button class="ws-conv ${c.id === W.current && W.view === 'chat' ? 'on' : ''}" data-w="open" data-id="${esc(c.id)}" data-host="${esc(key)}" ${c.id === W.current ? 'aria-current="true"' : ''}>
       <span class="ws-conv-title">${c.pinned ? '<span class="ws-pin" aria-label="Pinned">•</span>' : ''}${esc(c.title)}</span>
-      <span class="ws-conv-sub">${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? 'Needs approval' : 'Working…'}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
+      <span class="ws-conv-sub">${all ? hostTag(key) : ''}${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? 'Needs approval' : 'Working…'}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
     </button></li>`;
   };
-  const active = W.list.filter((c) => runs.has(c.id));
-  const pinned = W.list.filter((c) => c.pinned && !runs.has(c.id));
-  const rest = W.list.filter((c) => !c.pinned && !runs.has(c.id));
-  const projects = W.boot.projects ?? [];
+  const active = list.filter((c) => runs.has(c.id));
+  const pinned = list.filter((c) => c.pinned && !runs.has(c.id));
+  const rest = list.filter((c) => !c.pinned && !runs.has(c.id));
+  const projects = all ? [] : (W.boot.projects ?? []);
+  const waiting = all ? [] : [...W.others].filter(([, o]) => o.runs.some((r) => r.waiting));
+  const running = W.runs.length + [...W.others.values()].reduce((n, o) => n + o.runs.length, 0);
   const section = (title, list) => (list.length ? `<h3 class="ws-side-h">${title}</h3><ul class="ws-list">${list.map(item).join('')}</ul>` : '');
   el.innerHTML = `
     <div class="ws-side-top">
@@ -488,25 +798,39 @@ function renderSide() {
       <button class="ws-btn primary sm" data-w="new" title="New conversation (Alt+N)">${ICON.plus}<span>New</span></button>
       <button class="ws-icon-btn ws-mobile-only" data-w="drawer-close" aria-label="Close menu">${ICON.close}</button>
     </div>
+    ${multi() ? `<div class="ws-host-pick"><label class="ws-sr" for="ws-host">Computer</label><select id="ws-host" class="ws-select" data-w-change="host">
+      <option value="all" ${all ? 'selected' : ''}>All computers</option>
+      ${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${!all && keyOf(h) === W.hostId ? 'selected' : ''}>${esc(h.displayName)}${h.type === 'local' ? ' (this PC)' : h.status === 'online' ? '' : ` (${STATUS[h.status]?.label.toLowerCase() ?? 'offline'})`}</option>`).join('')}
+    </select></div>` : ''}
+    ${waiting.map(([k]) => `<button class="ws-attn" data-w="host-open" data-id="${esc(k)}"><span class="ws-dot wait"></span>${esc(hostName(k))} needs your approval</button>`).join('')}
     <div class="ws-search"><input id="ws-search" type="search" placeholder="Search (Ctrl+K)" value="${esc(W.query)}" aria-label="Search conversations" autocomplete="off"></div>
     ${projects.length ? `<div class="ws-chips" role="group" aria-label="Project filter">
       <button class="ws-chip ${!W.project ? 'on' : ''}" data-w="project" data-id="">All</button>
-      ${projects.map((p) => `<button class="ws-chip ${W.project === p.id ? 'on' : ''}" data-w="project" data-id="${p.id}" title="${esc(p.path)}">${esc(p.name)}</button>`).join('')}
+      ${projects.map((p) => `<button class="ws-chip ${W.project === p.id ? 'on' : ''}" data-w="project" data-id="${esc(p.id)}" title="${esc(p.path)}">${esc(p.name)}</button>`).join('')}
     </div>` : ''}
     <div class="ws-side-scroll">
       ${section('Active', active)}
       ${section('Pinned', pinned)}
       ${section(W.archived ? 'Archived' : W.query ? 'Results' : 'Recent', rest)}
-      ${!W.list.length ? `<p class="ws-muted ws-pad">${W.query ? 'Nothing matches.' : W.archived ? 'No archived conversations.' : 'No conversations yet.'}</p>` : ''}
-      <button class="ws-link ws-pad" data-w="archived">${W.archived ? '← Back to conversations' : 'Archived conversations'}</button>
+      ${!list.length ? `<p class="ws-muted ws-pad">${W.down ? 'Its conversations show here when it is back.' : W.query ? 'Nothing matches.' : W.archived ? 'No archived conversations.' : 'No conversations yet.'}</p>` : ''}
+      ${all || W.down ? '' : `<button class="ws-link ws-pad" data-w="archived">${W.archived ? '← Back to conversations' : 'Archived conversations'}</button>`}
     </div>
     <nav class="ws-side-nav" aria-label="Workspace">
+      ${multi() ? navBtn('active', 'Running now', running ? `<span class="ws-tag">${running}</span>` : '') : ''}
       ${navBtn('accounts', 'Agents & accounts', (W.boot.programs ?? []).filter((p) => p.update?.available).length ? '<span class="ws-tag">Update</span>' : '')}
       ${navBtn('usage', 'Usage')}
       ${W.admin ? navBtn('import', 'Import') : ''}
+      ${W.localAdmin || multi() ? navBtn('hosts', 'Computers') : ''}
       ${navBtn('settings', 'Settings')}
       <button class="ws-nav" data-w="monitor">Monitor <span class="ws-muted">sessions on this PC</span></button>
     </nav>`;
+}
+
+/** The conversations in the sidebar, newest first; with `key` set for those of other computers. */
+function sideList() {
+  if (!W.all || !multi()) return W.list;
+  const others = [...W.others].filter(([k]) => k !== W.hostId).flatMap(([key, o]) => o.list.map((c) => ({ ...c, key })));
+  return [...W.list, ...others].sort((a, b) => b.pinned - a.pinned || b.updatedAt - a.updatedAt);
 }
 
 function navBtn(view, label, extra = '') {
@@ -516,7 +840,19 @@ function navBtn(view, label, extra = '') {
 function renderMain() {
   const el = $('#ws-main');
   if (!el) return;
-  if (W.view === 'accounts') el.innerHTML = topBar('Agents & accounts') + `<div class="ws-scroll"><div class="ws-page">${accountsHtml()}</div></div>`;
+  if (W.view === 'hosts') {
+    el.innerHTML = topBar('Computers', false) + `<div class="ws-scroll"><div class="ws-page">${hostsHtml({ hosts: W.hosts.length ? W.hosts : [{ ...W.local, displayName: W.local?.name, type: 'local', status: 'online' }], admin: W.localAdmin, info: W.info, devices: W.devices, pairing: W.pairing, audit: W.audit })}</div></div>`;
+    if (!W.info) void loadHosts();
+  } else if (W.view === 'active') {
+    el.innerHTML = topBar('Running now', false) + `<div class="ws-scroll"><div class="ws-page">${activeHtml(activeRows())}</div></div>`;
+    if (!W.external) void loadExternal();
+  } else if (W.down) {
+    const h = hostOf();
+    el.innerHTML = topBar(hostName(), false) + (W.down === '…'
+      ? `<div class="ws-empty"><p>Loading from ${esc(hostName())}…</p></div>`
+      : `<div class="ws-empty"><h2>${esc(hostName())} can’t be shown</h2><p>${esc(W.down)}</p><p>What runs there goes on. This page opens it by itself as soon as it can be reached.</p>
+        <div class="ws-row ws-center"><button class="ws-btn primary" data-w="host-retry" data-id="${esc(h?.id ?? '')}">Try now</button><button class="ws-btn" data-w="host-open" data-id="">Back to this PC</button></div></div>`);
+  } else if (W.view === 'accounts') el.innerHTML = topBar('Agents & accounts') + `<div class="ws-scroll"><div class="ws-page">${accountsHtml()}</div></div>`;
   else if (W.view === 'usage') {
     el.innerHTML = topBar('Usage') + `<div class="ws-scroll"><div class="ws-page">${usageHtml()}</div></div>`;
     if (!W.usage) void loadUsage();
@@ -526,7 +862,8 @@ function renderMain() {
     const prev = $('#ws-msgs');
     const keep = prev && W.current === prev.dataset.conv ? prev.scrollTop : null;
     el.innerHTML = `<header class="ws-chat-hdr" id="ws-chat-hdr">${chatHeaderHtml()}</header>
-      <div class="ws-msgs" id="ws-msgs" tabindex="-1" data-conv="${W.conv.conversation.id}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map(messageHtml).join('') || emptyConvHtml()}</div>
+      <div class="ws-host-note" id="ws-host-note" role="status" ${hostNoteHtml() ? '' : 'hidden'}>${hostNoteHtml()}</div>
+      <div class="ws-msgs" id="ws-msgs" tabindex="-1" data-conv="${esc(W.conv.conversation.id)}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map(messageHtml).join('') || emptyConvHtml()}</div>
         <button class="ws-jump" id="ws-jump" data-w="jump" hidden>${ICON.down} Latest</button></div>
       ${composerHtml()}`;
     hydrate();
@@ -547,8 +884,9 @@ function renderMain() {
   }
 }
 
-function topBar(title) {
-  return `<header class="ws-chat-hdr"><button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button><h1 class="ws-h1">${esc(title)}</h1></header>`;
+/** `own`: the page is about the computer being viewed, so it says which. */
+function topBar(title, own = true) {
+  return `<header class="ws-chat-hdr"><button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button><h1 class="ws-h1">${esc(title)}</h1>${own ? hostTag() : ''}</header>`;
 }
 
 // ------------------------------------------------------------------ chat view
@@ -567,7 +905,8 @@ function chatHeaderHtml() {
     <button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button>
     <input class="ws-title" id="ws-title" value="${esc(c.title)}" aria-label="Conversation title" maxlength="200">
     ${imported ? `<span class="ws-tag" title="A local copy from your export file. It is not synced with ${c.source.includes('chatgpt') ? 'ChatGPT' : 'Claude'}.">Imported copy</span>` : ''}
-    <button class="ws-mode ${c.mode}" data-w="mode" title="${c.mode === 'agent' ? `Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : 'Chat mode: no commands, no file changes. Click to switch to agent mode.'}">
+    ${hostTag()}
+    <button class="ws-mode ${c.mode === 'agent' ? 'agent' : 'chat'}" data-w="mode" title="${c.mode === 'agent' ? `Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : 'Chat mode: no commands, no file changes. Click to switch to agent mode.'}">
       ${c.mode === 'agent' ? `Agent · ${esc(shortPath(c.workingDir))}` : 'Chat'}</button>
     <button class="ws-prof" data-w="switch" title="Switch to another profile or model">${profileLabel(p, c.model)}</button>
     <button class="ws-icon-btn" data-w="menu" aria-label="More actions" aria-haspopup="menu">${ICON.dots}</button>
@@ -576,8 +915,9 @@ function chatHeaderHtml() {
 
 function shortPath(p) {
   if (!p) return '';
+  const sep = p.includes('\\') ? '\\' : '/'; // as the computer it is on writes it
   const parts = p.split(/[\\/]/).filter(Boolean);
-  return parts.length > 2 ? `…\\${parts.slice(-2).join('\\')}` : p;
+  return parts.length > 2 ? `…${sep}${parts.slice(-2).join(sep)}` : p;
 }
 
 function renderHeaderOnly() {
@@ -608,10 +948,11 @@ function messageHtml(m) {
     m.role === 'event'
       ? ''
       : `<div class="ws-msg-actions">
-          <button class="ws-mini" data-w="copy-msg" data-id="${m.id}">Copy</button>
+          <button class="ws-mini" data-w="copy-msg" data-id="${esc(m.id)}">Copy</button>
+          ${m.role === 'user' ? `<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
           ${canRetry ? `<button class="ws-mini" data-w="retry">Retry</button>` : ''}
         </div>`;
-  return `<article class="ws-msg r-${m.role}" data-mid="${m.id}" aria-label="${m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Reply' : 'Event'}">
+  return `<article class="ws-msg r-${esc(m.role)}" data-mid="${esc(m.id)}" aria-label="${m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Reply' : 'Event'}">
     ${meta ? `<div class="ws-msg-meta">${meta}<span class="ws-time" title="${new Date(m.createdAt).toLocaleString()}">${clock(m.createdAt)}</span>${status}</div>` : ''}
     <div class="ws-msg-body">${body || (m.status === 'streaming' ? '' : '')}</div>
     ${actions}
@@ -622,18 +963,18 @@ function blockHtml(m, b, i) {
   const attrs = `data-bi="${i}"`;
   switch (b.type) {
     case 'text':
-      return m.role === 'user' ? `<div class="ws-user-text" ${attrs}>${esc(b.text)}</div>` : `<div class="md" ${attrs}>${renderMarkdown(b.text, { idPrefix: `m${m.seq}b${i}c` })}</div>`;
+      return m.role === 'user' ? `<div class="ws-user-text" ${attrs}>${esc(b.text)}</div>` : `<div class="md" ${attrs}>${renderMarkdown(b.text, { idPrefix: `m${Number(m.seq)}b${i}c` })}</div>`;
     case 'code':
-      return `<div class="md" ${attrs}>${renderMarkdown('```' + (b.language ?? '') + '\n' + b.code + '\n```', { idPrefix: `m${m.seq}b${i}c` })}</div>`;
+      return `<div class="md" ${attrs}>${renderMarkdown('```' + (b.language ?? '') + '\n' + b.code + '\n```', { idPrefix: `m${Number(m.seq)}b${i}c` })}</div>`;
     case 'image':
       return `<figure class="ws-img" ${attrs}><img data-att="${esc(b.attachmentId)}" alt="${esc(b.name ?? 'Attached image')}"></figure>`;
     case 'attachment':
       return `<div class="ws-notice" ${attrs}>Attachment: ${esc(b.name)}</div>`;
     case 'tool_call': {
-      const st = { running: 'Running', completed: 'Done', failed: 'Failed', declined: 'Declined' }[b.status] ?? b.status;
+      const st = { running: 'Running', completed: 'Done', failed: 'Failed', declined: 'Declined' }[b.status] ?? esc(b.status);
       const open = b.status === 'running' ? 'open' : '';
-      return `<details class="ws-tool s-${b.status}" ${attrs} ${open}>
-        <summary><span class="ws-tool-kind">${esc(b.tool)}</span><span class="ws-tool-title">${esc(b.title)}</span><span class="ws-tool-st">${st}${b.exitCode != null ? ` · exit ${b.exitCode}` : ''}</span></summary>
+      return `<details class="ws-tool s-${esc(b.status)}" ${attrs} ${open}>
+        <summary><span class="ws-tool-kind">${esc(b.tool)}</span><span class="ws-tool-title">${esc(b.title)}</span><span class="ws-tool-st">${st}${b.exitCode != null ? ` · exit ${Number(b.exitCode)}` : ''}</span></summary>
         ${b.input ? `<pre class="ws-tool-in">${esc(b.input)}</pre>` : ''}
         <pre class="ws-tool-out" ${b.output ? '' : 'hidden'}>${esc((b.output ?? '').slice(-20000))}</pre>
         ${b.files?.length ? `<div class="ws-tool-files">${b.files.map((f) => `<code>${esc(f)}</code>`).join(' ')}</div>` : ''}
@@ -644,12 +985,12 @@ function blockHtml(m, b, i) {
     case 'permission': {
       const label = { allow: 'Allow once', 'allow-session': 'Allow for this session', deny: 'Deny' };
       const state = { pending: 'Waiting for you', allowed: b.decision === 'allow-session' ? 'Allowed for this session' : 'Allowed', denied: 'Denied', expired: 'No longer needed' }[b.state];
-      return `<div class="ws-perm st-${b.state}" ${attrs} role="group" aria-label="Permission request">
-        <div class="ws-perm-head"><strong>${b.kind === 'command' ? 'Run a command?' : b.kind === 'file_change' ? 'Change files?' : b.kind === 'permissions' ? 'More access?' : 'Use a tool?'}</strong><span class="ws-tag ${b.state === 'pending' ? 'warn' : ''}">${state}</span></div>
+      return `<div class="ws-perm st-${esc(b.state)}" ${attrs} role="group" aria-label="Permission request">
+        <div class="ws-perm-head"><strong>${b.kind === 'command' ? 'Run a command?' : b.kind === 'file_change' ? 'Change files?' : b.kind === 'permissions' ? 'More access?' : 'Use a tool?'}</strong><span class="ws-tag ${b.state === 'pending' ? 'warn' : ''}">${state}${b.by && b.state !== 'pending' && b.state !== 'expired' ? ` by ${esc(b.by)}` : ''}</span></div>
         <div class="ws-perm-title">${esc(b.title)}</div>
         ${b.cwd ? `<div class="ws-muted ws-small">in ${esc(b.cwd)}</div>` : ''}
         ${b.detail ? `<details><summary>Details</summary><pre>${esc(b.detail)}</pre></details>` : ''}
-        ${b.state === 'pending' ? `<div class="ws-perm-actions">${b.options.map((o) => `<button class="ws-btn ${o === 'deny' ? '' : o === 'allow' ? 'primary' : ''}" data-w="perm" data-pid="${esc(b.id)}" data-d="${o}">${label[o]}</button>`).join('')}</div>` : ''}
+        ${b.state === 'pending' ? `<div class="ws-perm-actions">${b.options.map((o) => `<button class="ws-btn ${o === 'deny' ? '' : o === 'allow' ? 'primary' : ''}" data-w="perm" data-pid="${esc(b.id)}" data-d="${esc(o)}">${label[o] ?? esc(o)}</button>`).join('')}</div>` : ''}
       </div>`;
     }
     case 'error':
@@ -667,7 +1008,7 @@ function hydrate(root = document) {
   for (const img of $$('img[data-att]', root)) {
     if (img.src) continue;
     img.addEventListener('load', () => W.stick && scrollToEnd(), { once: true });
-    blobUrl(`/api/ws/attachments/${img.dataset.att}`).then((u) => (img.src = u)).catch(() => (img.alt = 'Image unavailable'));
+    blobUrl(at(`/api/ws/attachments/${img.dataset.att}`)).then((u) => (img.src = u)).catch(() => (img.alt = 'Image unavailable'));
   }
 }
 
@@ -712,7 +1053,7 @@ function renderBlockInPlace(key) {
   const el = $(`[data-mid="${mid}"] [data-bi="${idx}"]`);
   if (!el) return renderMessageInPlace(m);
   const b = m.content[idx];
-  el.innerHTML = renderMarkdown(b.text, { idPrefix: `m${m.seq}b${idx}c` });
+  el.innerHTML = renderMarkdown(b.text, { idPrefix: `m${Number(m.seq)}b${idx}c` });
 }
 
 function bindScroll() {
@@ -744,7 +1085,7 @@ function scrollToEnd(force = false) {
 // ------------------------------------------------------------------ composer
 
 function draftKey() {
-  return `ws.draft.${W.conv?.conversation.id ?? 'new'}`;
+  return `ws.draft.${W.conv?.conversation.id ?? 'new'}`; // a new message keeps its text when another computer is chosen
 }
 
 function composerHtml(isNew = false) {
@@ -817,22 +1158,42 @@ async function send() {
   const text = input.value.trim();
   if (!text) return;
   if (W.attachments.some((a) => a.uploading)) return toast('Wait for the image to finish uploading.', 'warn');
+  if (W.sending) return;
+  if (W.unsure.some((u) => u.conv === W.current && u.text === text)) {
+    await recheck();
+    if (W.unsure.some((u) => u.conv === W.current && u.text === text)) return toast('It is still being checked whether this message arrived.', 'warn');
+    if (!$('#ws-input')?.value.trim()) return;
+  }
+  W.sending = true;
+  // The message belongs to the computer viewed now, also if another one is chosen before it is sent.
+  const key = W.hostId;
+  const same = sameHost();
   const btn = $('#ws-composer button[type=submit]');
   btn?.classList.add('busy');
   try {
+    const attachmentIds = W.attachments.map((a) => a.id);
     let id = W.conv?.conversation.id;
     if (!id) {
       const f = W.newForm;
       if (f.mode === 'agent' && !f.folder) throw new Error('Choose the folder the agent works in.');
-      const conv = await api('/api/ws/conversations', { method: 'POST', body: { profileId: f.profileId || undefined, mode: f.mode, workingDir: f.mode === 'agent' ? f.folder : undefined, model: f.model || undefined } });
+      const conv = await api(at('/api/ws/conversations', key), { method: 'POST', body: { profileId: f.profileId || undefined, mode: f.mode, workingDir: f.mode === 'agent' ? f.folder : undefined, model: f.model || undefined } });
       store.set('ws.draft.new', null);
       id = conv.id;
-      W.current = id;
-      W.conv = { conversation: conv, messages: [], sessions: [], running: false };
-      store.set('ws.current', id);
-      render();
+      store.set(currentKey(key), id);
+      store.set(`ws.draft.${id}`, text);
+      if (same()) {
+        W.current = id;
+        W.conv = { conversation: conv, messages: [], sessions: [], pins: [], running: false };
+        render();
+      }
     }
-    await api(`/api/ws/conversations/${id}/messages`, { method: 'POST', body: { text, attachmentIds: W.attachments.map((a) => a.id) } });
+    try {
+      await api(at(`/api/ws/conversations/${id}/messages`, key), { method: 'POST', body: { text, attachmentIds } });
+    } catch (e) {
+      if (e.code === 'uncertain' && e.requestId) W.unsure.push({ key, requestId: e.requestId, conv: id, text });
+      throw e;
+    }
+    if (!same()) return store.set(`ws.draft.${id}`, null);
     W.attachments = [];
     const fresh = $('#ws-input');
     if (fresh) {
@@ -844,9 +1205,9 @@ async function send() {
     scrollToEnd(true);
     if (!isMobile()) $('#ws-input')?.focus();
   } catch (e) {
-    if (e.code === 'needs_confirm' && W.newForm.mode === 'agent') return fail(e);
     fail(e);
   } finally {
+    W.sending = false;
     btn?.classList.remove('busy');
   }
 }
@@ -866,7 +1227,7 @@ async function attachFiles(files) {
     $('#ws-attach-list').innerHTML = attachHtml();
     try {
       const cid = W.conv?.conversation.id;
-      const r = await upload(`/api/ws/attachments?name=${encodeURIComponent(file.name)}${cid ? `&conversationId=${cid}` : ''}`, file);
+      const r = await upload(at(`/api/ws/attachments?name=${encodeURIComponent(file.name)}${cid ? `&conversationId=${cid}` : ''}`), file);
       entry.id = r.id;
       entry.uploading = false;
     } catch (e) {
@@ -880,8 +1241,8 @@ async function attachFiles(files) {
 // ------------------------------------------------------------------ new conversation
 
 function newConvHtml() {
-  const profiles = (W.boot.profiles ?? []).filter((p) => p.enabled);
   const f = W.newForm;
+  const profiles = offered(W.boot.profiles ?? [], f.profileId);
   const p = profileById(f.profileId);
   const canAgent = p?.capabilities?.agent;
   const folders = folderOptions();
@@ -891,6 +1252,9 @@ function newConvHtml() {
   const claudeOff = p?.providerId === 'claude-code' && !p.settings.allowHeadless;
   return `
     <h2 class="ws-h2">Start a conversation</h2>
+    ${multi() ? `<div class="ws-field"><label class="ws-label" for="ws-new-host">Runs on</label>
+      <select id="ws-new-host" class="ws-select" data-w-change="new-host">${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${keyOf(h) === W.hostId ? 'selected' : ''} ${h.status === 'online' ? '' : 'disabled'}>${esc(h.displayName)}${h.type === 'local' ? ' (this PC)' : h.status === 'online' ? '' : ' (offline)'}</option>`).join('')}</select>
+      ${W.hostId ? `<p class="ws-muted ws-small">The agent runs on ${esc(hostName())}, with its login and its files. The conversation is kept there.</p>` : ''}</div>` : ''}
     <div class="ws-field">
       <span class="ws-label">Who answers</span>
       <div class="ws-radio-list" role="radiogroup" aria-label="Profile">
@@ -899,7 +1263,7 @@ function newConvHtml() {
             const st = W.statuses.get(x.id);
             const off = x.metered && !x.settings.apiEnabled;
             return `<label class="ws-radio ${f.profileId === x.id ? 'on' : ''}">
-              <input type="radio" name="ws-new-profile" value="${x.id}" aria-label="${esc(x.displayName)}" ${f.profileId === x.id ? 'checked' : ''} data-w-change="new-profile">
+              <input type="radio" name="ws-new-profile" value="${esc(x.id)}" aria-label="${esc(x.displayName)}" ${f.profileId === x.id ? 'checked' : ''} data-w-change="new-profile">
               ${logo(x.providerId)}<span><strong>${esc(x.displayName)}</strong><span class="ws-muted ws-small"> ${esc(PROVIDER_NAME[x.providerId])} · ${esc(x.billingLabel)}${off ? ' · API usage off' : ''}${st?.plan ? ` · ${esc(st.plan)}` : ''}${st?.problem ? ` · ${esc(st.problem)}` : st?.signedIn === false ? ' · not signed in' : ''}</span></span>
             </label>`;
           })
@@ -917,12 +1281,12 @@ function newConvHtml() {
       <p class="ws-muted ws-small">${f.mode === 'agent' ? 'The agent can read and change files and run commands in the folder below. It asks before running commands or changing files.' : 'Chat mode: no project needed, no commands and no file changes.'}${canAgent ? '' : ' This profile can only chat.'}</p>
     </div>
     ${f.mode === 'agent' ? `<div class="ws-field">
-      <label class="ws-label" for="ws-new-folder">Folder</label>
+      <label class="ws-label" for="ws-new-folder">Folder${W.hostId ? ` on ${esc(hostName())}` : ''}</label>
       <select id="ws-new-folder" class="ws-select" data-w-change="new-folder">
         <option value="">Choose a folder…</option>
         ${folders.map((d) => `<option value="${esc(d.path)}" ${f.folder === d.path ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}
       </select>
-      ${W.admin ? `<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(folders.some((d) => d.path === f.folder) ? '' : f.folder)}"><button class="ws-btn" data-w="add-folder">Use</button></div>` : '<p class="ws-muted ws-small">From a phone you can pick folders this PC already knows.</p>'}
+      ${W.admin ? `<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(folders.some((d) => d.path === f.folder) ? '' : f.folder)}"><button class="ws-btn" data-w="add-folder">Use</button></div>` : `<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? 'that computer' : 'the PC'} itself.</p>`}
     </div>` : ''}
     ${p && p.metered ? `<div class="ws-callout warn">${esc(p.displayName)} is billed per token by the API account${p.settings.apiEnabled ? '' : ', and API usage is off for it. Switch it on in Agents & accounts to use it'}.</div>` : ''}`;
 }
@@ -965,6 +1329,7 @@ function panelBody() {
     const caps = p?.capabilities ?? {};
     const capList = ['chat', 'agent', 'streaming', 'interrupt', 'steer', 'resume', 'images', 'permissions', 'diff'].map((k) => `<span class="ws-cap ${caps[k] ? 'yes' : 'no'}">${k}</span>`).join('');
     return `<dl class="ws-dl">
+      ${multi() ? `<dt>Runs on</dt><dd>${esc(hostName())}</dd>` : ''}
       <dt>Profile</dt><dd>${p ? `${logo(p.providerId)} ${esc(p.displayName)}` : '—'}</dd>
       <dt>Provider</dt><dd>${esc(PROVIDER_NAME[p?.providerId] ?? '—')}</dd>
       <dt>Billing</dt><dd>${esc(p?.billingLabel ?? '—')}${st?.billing && st.billing !== 'unknown' && p && st.billing !== p.billingType ? ` <span class="ws-tag bad">login bills ${esc(st.billing)}</span>` : ''}</dd>
@@ -972,7 +1337,7 @@ function panelBody() {
       <dt>Model</dt><dd>${esc(c.model || 'Default')}</dd>
       <dt>Mode</dt><dd>${c.mode === 'agent' ? `Agent in <code>${esc(c.workingDir)}</code>` : 'Chat'}</dd>
       <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : '<span class="ws-muted">Not started yet</span>'}</dd>
-      <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${s.status}${s.seedChars ? ` · ${s.seedChars.toLocaleString()} chars carried over` : ''}</div>`).join('') : '<span class="ws-muted">None</span>'}</dd>
+      <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(s.status)}${s.seedChars ? ` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : '<span class="ws-muted">None</span>'}</dd>
       <dt>Can</dt><dd class="ws-caps">${capList}</dd>
     </dl>
     ${p?.providerId === 'claude-code' && c.workingDir ? `<button class="ws-btn sm" data-w="claude-terminal" data-folder="${esc(c.workingDir)}">Open this folder in Claude Code (terminal)</button>` : ''}`;
@@ -992,9 +1357,10 @@ function panelBody() {
   if (W.panel === 'task') {
     const t = W.conv.task;
     const cp = W.conv.checkpoint?.data;
-    if (!t && !cp) return '<p class="ws-muted">In agent mode, the task and a checkpoint (what was done, what failed, what’s next) are kept here and updated after each reply.</p>';
+    const pins = pinsHtml();
+    if (!t && !cp) return pins + '<p class="ws-muted">In agent mode, the task and a checkpoint (what was done, what failed, what’s next) are kept here and updated after each reply.</p>';
     const list = (title, items) => (items?.length ? `<h4>${title}</h4><ul>${items.map((i) => `<li>${esc(i)}</li>`).join('')}</ul>` : '');
-    return `<div class="ws-task">${t ? `<h4>Objective</h4><p>${esc(t.objective)}</p>` : ''}
+    return pins + `<div class="ws-task">${t ? `<h4>Objective</h4><p>${esc(t.objective)}</p>` : ''}
       ${cp ? `${list('Requirements', cp.requirements)}${list('Constraints', cp.constraints)}${list('Decisions', cp.decisions)}${list('Completed', cp.completedWork)}${list('Failed attempts', cp.failedAttempts)}${list('Relevant files', cp.relevantFiles)}${cp.gitState ? `<h4>Git</h4><p class="ws-small">${esc(cp.gitState)}</p>` : ''}${list('Tests', cp.testResults)}<h4>Next</h4><p>${esc(cp.nextAction)}</p>
       <p class="ws-muted ws-small">Checkpoint from ${clock(W.conv.checkpoint.createdAt)}. Built from the conversation and git, not by a model.</p>` : ''}</div>`;
   }
@@ -1009,6 +1375,13 @@ function panelBody() {
   return '';
 }
 
+function pinsHtml() {
+  const pins = W.conv.pins ?? [];
+  return `<div class="ws-task"><h4>Always keep in mind</h4>
+    ${pins.length ? `<ul class="ws-pins">${pins.map((x) => `<li><span>${esc(x.text)}</span><button class="ws-mini" data-w="pin-remove" data-id="${esc(x.id)}" aria-label="Remove: ${esc(x.text.slice(0, 60))}">Remove</button></li>`).join('')}</ul>` : '<p class="ws-muted ws-small">Requirements you add here go along, word for word, whenever this conversation is handed to another model or computer.</p>'}
+    <button class="ws-btn sm" data-w="pin-text">Add a requirement…</button></div>`;
+}
+
 function diffHtml(diff) {
   const lines = diff.split('\n').slice(0, 4000);
   return `<pre class="ws-diff">${lines
@@ -1021,20 +1394,29 @@ function diffHtml(diff) {
 
 async function loadDiff() {
   if (!W.conv) return;
+  const same = sameHost();
+  const id = W.conv.conversation.id;
+  let d;
   try {
-    W.diff = await api(`/api/ws/conversations/${W.conv.conversation.id}/diff`);
+    d = await hapi(`/api/ws/conversations/${id}/diff`);
   } catch (e) {
-    W.diff = { repo: false, changes: [], diff: '', error: e.message };
+    d = { repo: false, changes: [], diff: '', error: e.message };
   }
+  if (!same() || W.current !== id) return;
+  W.diff = d;
   if (W.panel === 'changes') renderPanel();
 }
 
 async function loadUsage() {
+  const same = sameHost();
+  let u;
   try {
-    W.usage = await api('/api/ws/usage');
+    u = await hapi('/api/ws/usage');
   } catch (e) {
-    W.usage = { profiles: [], policy: {}, error: e.message };
+    u = { profiles: [], policy: {}, error: e.message };
   }
+  if (!same()) return;
+  W.usage = u;
   if (W.view === 'usage') renderMain();
   if (W.panelOpen && W.panel === 'usage') renderPanel();
 }
@@ -1054,7 +1436,7 @@ function accountsHtml() {
   });
   return `
     <p class="ws-muted">A profile is one way to use a provider: an account, its login, and who pays. Keep personal and work accounts in separate profiles. Nothing is ever switched or billed without you choosing it.</p>
-    <div class="ws-row"><button class="ws-btn" data-w="statuses">Check sign-in again</button>${W.admin ? '<button class="ws-btn primary" data-w="add-profile">Add profile</button>' : '<span class="ws-muted ws-small">Profiles, keys and budgets can be changed on the PC.</span>'}</div>
+    <div class="ws-row"><button class="ws-btn" data-w="statuses">Check sign-in again</button>${W.admin ? '<button class="ws-btn primary" data-w="add-profile">Add profile</button>' : '<span class="ws-muted ws-small">Profiles, logins, keys and budgets can only be changed on that computer itself.</span>'}</div>
     ${programsHtml()}
     ${byProvider.join('')}
     ${projectsHtml()}
@@ -1089,7 +1471,7 @@ function programsHtml() {
       : p.canUpdate && W.admin
         ? `<button class="ws-btn sm ${u.available ? 'primary' : ''}" data-w="update-program" data-id="${esc(p.id)}" aria-label="${label}: ${esc(p.name)}">${label}</button>`
         : u.available
-          ? '<span class="ws-muted ws-small">Update it on the PC</span>'
+          ? '<span class="ws-muted ws-small">Update it on that computer</span>'
           : '<span class="ws-muted ws-small">Up to date</span>';
     return `<tr>
       <td><strong>${esc(p.name)}</strong>${recent ? `<div class="ws-small ${u.state === 'failed' ? 'ws-bad' : 'ws-muted'}" role="status">${esc(u.message)}</div>` : ''}</td>
@@ -1098,7 +1480,7 @@ function programsHtml() {
       <td>${W.admin || u.available || running ? action : '<span class="ws-muted ws-small">—</span>'}</td>
     </tr>`;
   });
-  return `<section class="ws-section" id="ws-programs"><div class="ws-section-h"><h2>Programs on this PC</h2></div>
+  return `<section class="ws-section" id="ws-programs"><div class="ws-section-h"><h2>Programs on ${esc(place())}</h2></div>
     <p class="ws-small">Updating runs the vendor’s own updater. New versions often bring new models, which appear here without a restart. Nothing is updated until you say so.</p>
     <table class="ws-table"><thead><tr><th>Program</th><th>Installed</th><th>Newest</th><th></th></tr></thead><tbody>${rows.join('')}</tbody></table></section>`;
 }
@@ -1123,12 +1505,12 @@ function projectsHtml() {
   const rows = projects.map((pr) => `<tr>
       <td><strong>${esc(pr.name)}</strong><div class="ws-small ws-muted"><code>${esc(pr.path)}</code></div></td>
       <td>${W.admin
-        ? `<select class="ws-select sm" data-w-change="project-profile" data-id="${pr.id}" aria-label="Profile for ${esc(pr.name)}">
+        ? `<select class="ws-select sm" data-w-change="project-profile" data-id="${esc(pr.id)}" aria-label="Profile for ${esc(pr.name)}">
             <option value="">Default profile</option>
-            ${profiles.map((p) => `<option value="${p.id}" ${pr.defaultProfileId === p.id ? 'selected' : ''}>${esc(p.displayName)}</option>`).join('')}
+            ${profiles.map((p) => `<option value="${esc(p.id)}" ${pr.defaultProfileId === p.id ? 'selected' : ''}>${esc(p.displayName)}</option>`).join('')}
           </select>`
         : esc(pr.defaultProfileId ? name(pr.defaultProfileId) : 'Default profile')}</td>
-      ${W.admin ? `<td><button class="ws-btn sm" data-w="remove-project" data-id="${pr.id}" aria-label="Remove ${esc(pr.name)}">Remove</button></td>` : ''}
+      ${W.admin ? `<td><button class="ws-btn sm" data-w="remove-project" data-id="${esc(pr.id)}" aria-label="Remove ${esc(pr.name)}">Remove</button></td>` : ''}
     </tr>`);
   return `<section class="ws-section"><div class="ws-section-h"><h2>Projects</h2></div>
     <p class="ws-small">A project is a folder agents may work in. Give one its own profile (a work account for a work repository, say) and new conversations there start with it. You can still pick another each time.</p>
@@ -1142,26 +1524,27 @@ function profileCard(p) {
   const mismatch = st && st.billing !== 'unknown' && st.billing !== p.billingType;
   const rl = st?.rateLimits;
   const s = p.settings;
-  const cli = p.providerId === 'codex' || p.providerId === 'claude-code';
-  return `<article class="ws-card" data-pid="${p.id}">
+  const prov = providerOf(p.providerId);
+  const cli = !!prov?.cli;
+  return `<article class="ws-card" data-pid="${esc(p.id)}">
     <header class="ws-card-h"><strong>${esc(p.displayName)}</strong>${p.isDefault ? '<span class="ws-tag">Default</span>' : ''}${p.enabled ? '' : '<span class="ws-tag bad">Off</span>'}<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(p.billingLabel)}</span></header>
     <dl class="ws-dl">
       <dt>Login</dt><dd>${login}${st?.problem ? `<div class="ws-small ws-bad">${esc(st.problem)}</div>` : ''}${st?.detail ? `<div class="ws-small ws-muted">${esc(st.detail)}</div>` : ''}</dd>
       ${mismatch ? `<dt>Billing</dt><dd class="ws-bad">This login bills ${esc(st.billing)}, but the profile is set to ${esc(p.billingLabel)}. Turns are refused until that matches or you allow API usage.</dd>` : ''}
-      ${cli ? `<dt>Config</dt><dd>${p.isolated ? 'Its own config folder and login (separate from your other profiles)' : `Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}</dd>` : `<dt>Key</dt><dd>${p.hasKey ? 'Saved (encrypted for your Windows account)' : 'None'}</dd>`}
+      ${cli ? `<dt>Config</dt><dd>${p.isolated ? 'Its own config folder and login (separate from your other profiles)' : `Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(prov.isolationNote)}</div>` : ''}</dd>` : `<dt>Key</dt><dd>${p.hasKey ? 'Saved (encrypted for your Windows account)' : 'None'}</dd>`}
       ${!cli ? `<dt>API usage</dt><dd>${s.apiEnabled ? 'On' : 'Off: nothing is sent'}</dd>` : ''}
       ${s.baseUrl ? `<dt>Endpoint</dt><dd><code>${esc(s.baseUrl)}</code></dd>` : ''}
       ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? `<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? `${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? `${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
-      ${cli ? `<dt>Approvals</dt><dd>${s.agentApprovals === 'auto' ? 'Auto inside the chosen folder' : 'Asks before each command or change that is not read-only'}</dd>` : ''}
+      ${cli ? `<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? prov.approvals?.auto : prov.approvals?.ask) ?? 'Asks first')}</dd>` : ''}
       ${p.providerId === 'claude-code' ? `<dt>Headless</dt><dd>${s.allowHeadless ? 'On: the workspace runs your Claude Code with claude -p' : 'Off: use the terminal instead'}</dd>` : ''}
       ${rl?.windows?.length ? `<dt>Limits</dt><dd>${rl.windows.map((w) => bar(w.label, w.usedPercent, w.resetsAt)).join('')}</dd>` : ''}
     </dl>
     ${W.admin ? `<div class="ws-card-actions">
-      ${cli ? `<button class="ws-btn sm" data-w="login" data-id="${p.id}">Sign in…</button>` : ''}
-      <button class="ws-btn sm" data-w="edit-profile" data-id="${p.id}">Edit</button>
-      ${p.isDefault ? '' : `<button class="ws-btn sm" data-w="default-profile" data-id="${p.id}">Make default</button>`}
-      <button class="ws-btn sm" data-w="toggle-profile" data-id="${p.id}">${p.enabled ? 'Turn off' : 'Turn on'}</button>
-      <button class="ws-btn sm danger" data-w="remove-profile" data-id="${p.id}">Remove</button>
+      ${cli ? `<button class="ws-btn sm" data-w="login" data-id="${esc(p.id)}">Sign in…</button>` : ''}
+      <button class="ws-btn sm" data-w="edit-profile" data-id="${esc(p.id)}">Edit</button>
+      ${p.isDefault ? '' : `<button class="ws-btn sm" data-w="default-profile" data-id="${esc(p.id)}">Make default</button>`}
+      <button class="ws-btn sm" data-w="toggle-profile" data-id="${esc(p.id)}">${p.enabled ? 'Turn off' : 'Turn on'}</button>
+      <button class="ws-btn sm danger" data-w="remove-profile" data-id="${esc(p.id)}">Remove</button>
     </div>` : ''}
   </article>`;
 }
@@ -1179,7 +1562,7 @@ function usageCard(u) {
   const kind = u.usageKind;
   const costNote = u.metered
     ? u.month.unknownCost
-      ? `${u.month.unknownCost} turn(s) this month have no price, so they are not counted`
+      ? `${Number(u.month.unknownCost)} turn(s) this month have no price, so they are not counted`
       : 'estimated from your prices or reported by the provider'
     : u.providerId === 'claude-code'
       ? 'not billed per token on a plan; Claude Code reports what the same use would cost on the API'
@@ -1188,13 +1571,13 @@ function usageCard(u) {
   return `<article class="ws-card">
     <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag ${u.metered ? 'warn' : ''}">${u.metered ? (u.apiEnabled ? 'API on' : 'API off') : 'Subscription'}</span></header>
     <table class="ws-table"><thead><tr><th></th><th>Input</th><th>Output</th><th>Cost</th><th>Turns</th></tr></thead><tbody>
-      <tr><td>Today</td><td>${num(u.today.inputTokens)}</td><td>${num(u.today.outputTokens)}</td><td>${cost(u.today)}</td><td>${u.today.events}</td></tr>
-      <tr><td>This month</td><td>${num(u.month.inputTokens)}</td><td>${num(u.month.outputTokens)}</td><td>${cost(u.month)}</td><td>${u.month.events}</td></tr>
+      <tr><td>Today</td><td>${num(u.today.inputTokens)}</td><td>${num(u.today.outputTokens)}</td><td>${cost(u.today)}</td><td>${Number(u.today.events)}</td></tr>
+      <tr><td>This month</td><td>${num(u.month.inputTokens)}</td><td>${num(u.month.outputTokens)}</td><td>${cost(u.month)}</td><td>${Number(u.month.events)}</td></tr>
     </tbody></table>
     <p class="ws-muted ws-small">Cost: ${esc(costNote)}.</p>
     ${budget(u.today.costUsd, u.dailyBudgetUsd, 'Daily')}${budget(u.month.costUsd, u.monthlyBudgetUsd, 'Monthly')}
     ${u.rateLimits?.windows?.length ? u.rateLimits.windows.map((w) => bar(w.label, w.usedPercent, w.resetsAt)).join('') : kind === 'quota' ? '<p class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</p>' : '<p class="ws-muted ws-small">This provider does not report plan limits: unavailable.</p>'}
-    ${u.rateLimits?.reached ? `<div class="ws-row"><span class="ws-bad ws-small">Limit reached: new turns on this profile are paused.</span><button class="ws-btn sm" data-w="resume-profile" data-id="${u.profileId}">It has reset: resume</button></div>` : ''}
+    ${u.rateLimits?.reached ? `<div class="ws-row"><span class="ws-bad ws-small">Limit reached: new turns on this profile are paused.</span><button class="ws-btn sm" data-w="resume-profile" data-id="${esc(u.profileId)}">It has reset: resume</button></div>` : ''}
   </article>`;
 }
 
@@ -1209,7 +1592,7 @@ function usageHtml() {
         <label class="ws-check"><input type="checkbox" name="pauseOnExhausted" ${pol.pauseOnExhausted ? 'checked' : ''} ${W.admin ? '' : 'disabled'}> Pause a profile when its plan limit is reached</label>
         <label class="ws-check"><input type="checkbox" name="resumeAfterReset" ${pol.resumeAfterReset ? 'checked' : ''} ${W.admin ? '' : 'disabled'}> Allow it again by itself once the limit resets (otherwise: after you check again)</label>
         <label class="ws-check"><input type="checkbox" name="notifyOnExhausted" ${pol.notifyOnExhausted ? 'checked' : ''} ${W.admin ? '' : 'disabled'}> Notify when a limit is reached</label>
-        <label class="ws-field-inline">Warn at <input type="number" name="notifyAtPercent" min="1" max="100" value="${pol.notifyAtPercent}" class="ws-input sm" ${W.admin ? '' : 'disabled'}> % of a limit or budget</label>
+        <label class="ws-field-inline">Warn at <input type="number" name="notifyAtPercent" min="1" max="100" value="${Number(pol.notifyAtPercent)}" class="ws-input sm" ${W.admin ? '' : 'disabled'}> % of a limit or budget</label>
         <p class="ws-muted ws-small">The workspace never moves a conversation to another profile, account or paid API by itself when a limit is reached. Switching is always your choice.</p>
         ${W.admin ? '<button class="ws-btn primary" type="submit">Save policy</button>' : ''}
       </form>
@@ -1247,7 +1630,7 @@ function settingsHtml() {
     </section>
     <section class="ws-section"><div class="ws-section-h"><h2>Keyboard</h2></div>${shortcutsHtml()}</section>
     <section class="ws-section"><div class="ws-section-h"><h2>About</h2></div>
-      <p class="ws-small">Everything runs on this PC: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? ' <strong>This copy runs in dry-run mode.</strong>' : ''}</p>
+      <p class="ws-small">${W.hostId ? `You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? ' <strong>This copy runs in dry-run mode.</strong>' : ''}</p>
     </section>`;
 }
 
@@ -1270,7 +1653,11 @@ function applyTheme() {
   const t = store.get('ws.theme', 'auto');
   if (t === 'auto') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
+  // In the app's own window, its title bar follows.
+  const dark = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  window.chrome?.webview?.postMessage(`theme:${dark ? 'dark' : 'light'}`);
 }
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
 // ------------------------------------------------------------------ log panel
 
@@ -1323,19 +1710,28 @@ function renderModal() {
       <button role="menuitem" data-w="act-archive">${c.archived ? 'Move out of archive' : 'Archive'}</button>
       <button role="menuitem" data-w="act-export">Export as Markdown</button>
       <button role="menuitem" data-w="switch">Switch profile or model…</button>
+      ${multi() ? '<button role="menuitem" data-w="move">Move to another computer…</button>' : ''}
+      <button role="menuitem" data-w="pin-text">Keep something in mind…</button>
       <button role="menuitem" data-w="mode">${c.mode === 'agent' ? 'Back to chat mode' : 'Agent mode…'}</button>
       <button role="menuitem" data-w="log">Event log</button>
       <button role="menuitem" class="danger" data-w="act-delete">Delete…</button>
     </div>`;
   } else if (m.type === 'switch') body = switchModalHtml(m);
   else if (m.type === 'agent') body = agentModalHtml(m);
+  else if (m.type === 'host-add') body = addHostModal(m);
+  else if (m.type === 'move') body = moveModal(m, hostName());
+  else if (m.type === 'text') {
+    body = `<h2 id="ws-modal-title">${esc(m.title)}</h2>${m.text ? `<p class="ws-small">${esc(m.text)}</p>` : ''}
+      <form class="ws-form" data-w-form="text">${m.long ? `<textarea name="value" class="ws-textarea" rows="4" maxlength="2000" required autofocus aria-labelledby="ws-modal-title">${esc(m.value ?? '')}</textarea>` : `<input name="value" class="ws-input" maxlength="60" required autofocus aria-labelledby="ws-modal-title" value="${esc(m.value ?? '')}">`}
+      <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${esc(m.ok ?? 'Save')}</button></div></form>`;
+  }
   else if (m.type === 'profile') body = profileModalHtml(m);
   else if (m.type === 'keys') body = `<h2 id="ws-modal-title">Keyboard shortcuts</h2>${shortcutsHtml()}<div class="ws-modal-actions"><button class="ws-btn primary" data-w="modal-close">Close</button></div>`;
   el.innerHTML = `<div class="ws-backdrop" data-w="modal-close"></div><div class="ws-modal ${m.type === 'menu' ? 'menu' : ''}" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">${body}</div>`;
 }
 
 function switchModalHtml(m) {
-  const profiles = (W.boot.profiles ?? []).filter((p) => p.enabled);
+  const profiles = offered(W.boot.profiles ?? [], m.toProfileId);
   const pv = m.preview;
   const to = profileById(m.toProfileId);
   const models = W.models.get(m.toProfileId) ?? [];
@@ -1343,13 +1739,13 @@ function switchModalHtml(m) {
   return `<h2 id="ws-modal-title">Switch profile or model</h2>
     <div class="ws-field"><label class="ws-label" for="ws-sw-profile">Continue with</label>
       <select id="ws-sw-profile" class="ws-select" data-w-change="sw-profile">
-        ${profiles.map((p) => `<option value="${p.id}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(p.billingLabel)}</option>`).join('')}
+        ${profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(p.billingLabel)}</option>`).join('')}
       </select></div>
     <div class="ws-field"><label class="ws-label" for="ws-sw-model">Model</label>
       <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === m.model ? 'selected' : ''}>${esc(x.label || x.id)}</option>`).join('')}</select></div>
     ${!pv ? '<p class="ws-muted">Preparing what would be sent…</p>' : pv.strategy === 'native' ? '<p>Same profile: the conversation continues in its own session. Only the model changes.</p>' : `
       <div class="ws-field"><span class="ws-label">What the new session gets</span>
-        <div class="ws-seg" role="radiogroup">${pv.strategies.filter((s) => s !== 'native').map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="ws-sw-strategy" value="${s}" ${pv.strategy === s ? 'checked' : ''} data-w-change="sw-strategy"> ${s === 'replay' ? 'Recent conversation' : 'Checkpoint summary'}</label>`).join('')}</div>
+        <div class="ws-seg" role="radiogroup">${pv.strategies.filter((s) => s !== 'native').map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="ws-sw-strategy" value="${esc(s)}" ${pv.strategy === s ? 'checked' : ''} data-w-change="sw-strategy"> ${s === 'replay' ? 'Recent conversation' : 'Checkpoint summary'}</label>`).join('')}</div>
       </div>
       <ul class="ws-warnings">${pv.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
       <label class="ws-label" for="ws-sw-text">Exactly this text is sent with your next message (you can edit it)</label>
@@ -1365,7 +1761,7 @@ function agentModalHtml(m) {
     <p>In agent mode, ${esc(profileById(W.conv.conversation.activeProfileId)?.displayName ?? 'the agent')} can read files, change files and run commands in one folder. It asks you before running commands or changing files; you can allow once, allow for the session, or deny. The conversation so far stays.</p>
     <div class="ws-field"><label class="ws-label" for="ws-ag-folder">Folder</label>
       <select id="ws-ag-folder" class="ws-select"><option value="">Choose a folder…</option>${folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select>
-      ${W.admin ? '<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">' : '<p class="ws-muted ws-small">From a phone you can pick folders this PC already knows.</p>'}
+      ${W.admin ? '<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">' : `<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
     </div>
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="agent-go">Allow agent mode</button></div>`;
 }
@@ -1373,15 +1769,17 @@ function agentModalHtml(m) {
 function profileModalHtml(m) {
   const p = m.id ? profileById(m.id) : null;
   const providerId = p?.providerId ?? m.providerId ?? 'codex';
-  const cli = providerId === 'codex' || providerId === 'claude-code';
+  const prov = providerOf(providerId);
+  const cli = !!prov?.cli;
   const s = p?.settings ?? {};
   const prices = Object.entries(s.pricing ?? {}).map(([k, v]) => `${k} ${v.input} ${v.output}`).join('\n');
   return `<h2 id="ws-modal-title">${p ? `Edit ${esc(p.displayName)}` : 'Add profile'}</h2>
     <form class="ws-form" data-w-form="profile">
-      ${p ? '' : `<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${x.id}" ${x.id === providerId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
+      ${p ? '' : `<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${esc(x.id)}" ${x.id === providerId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
       <label class="ws-label" for="pf-name">Name</label>
       <input id="pf-name" name="displayName" class="ws-input" required maxlength="80" value="${esc(p?.displayName ?? '')}" placeholder="e.g. ${esc(PROVIDER_NAME[providerId] ?? 'Profile')} — ${cli ? 'work account' : 'personal key'}">
-      ${!p && cli ? `<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
+      ${!p && cli && !prov.isolatedLogin ? `<div class="ws-callout">${esc(prov.isolationNote ?? '')}</div>` : ''}
+      ${!p && cli && prov.isolatedLogin ? `<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
       ${!cli ? `
         <label class="ws-label" for="pf-key">API key ${p?.hasKey ? '(saved — leave empty to keep it)' : ''}</label>
         <input id="pf-key" name="key" type="password" class="ws-input" autocomplete="off" spellcheck="false" placeholder="${providerId === 'anthropic-api' ? 'sk-ant-…' : 'sk-…'}">
@@ -1400,8 +1798,8 @@ function profileModalHtml(m) {
       ${providerId === 'codex' && p ? `<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also allow Codex when it is signed in with an API key (billed per token)</label>` : ''}
       ${cli ? `<span class="ws-label">Agent mode approvals</span>
         <div class="ws-radio-list" role="radiogroup" aria-label="Agent mode approvals">
-          <label class="ws-radio"><input type="radio" name="agentApprovals" value="ask" ${s.agentApprovals !== 'auto' ? 'checked' : ''}> <span>Ask before each command or change that is not read-only <span class="ws-muted ws-small">(recommended)</span></span></label>
-          <label class="ws-radio"><input type="radio" name="agentApprovals" value="auto" ${s.agentApprovals === 'auto' ? 'checked' : ''}> <span>${providerId === 'codex' ? 'Let Codex work inside the chosen folder on its own (no network); ask only to go beyond it' : 'Let Claude Code edit files in the chosen folder on its own; still ask before commands'}</span></label>
+          <label class="ws-radio"><input type="radio" name="agentApprovals" value="ask" ${s.agentApprovals !== 'auto' ? 'checked' : ''}> <span>${esc(prov.approvals?.ask ?? 'Ask first')} <span class="ws-muted ws-small">(recommended)</span></span></label>
+          <label class="ws-radio"><input type="radio" name="agentApprovals" value="auto" ${s.agentApprovals === 'auto' ? 'checked' : ''}> <span>${esc(prov.approvals?.auto ?? '')}</span></label>
         </div>` : ''}
       <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${p ? 'Save' : 'Add'}</button></div>
     </form>`;
@@ -1433,7 +1831,7 @@ async function refreshPreview(m, strategy) {
   m.text = null;
   renderModal();
   try {
-    m.preview = await api(`/api/ws/conversations/${W.conv.conversation.id}/handoff/preview`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy } });
+    m.preview = await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff/preview`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy } });
   } catch (e) {
     fail(e);
     closeModal();
@@ -1448,7 +1846,7 @@ async function switchGo(el) {
   const text = $('#ws-sw-text')?.value;
   if (pv.strategy !== 'native' && (pv.crossProvider || pv.crossAccount) && !$('#ws-sw-consent')?.checked) return toast('Tick the box to confirm sending this content.', 'warn');
   await act(async () => {
-    await api(`/api/ws/conversations/${W.conv.conversation.id}/handoff`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy: pv.strategy, text, model: m.model || undefined, confirm: true } });
+    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy: pv.strategy, text, model: m.model || undefined, confirm: true } });
     closeModal();
     toast(pv.strategy === 'native' ? 'Model changed.' : 'Switched. The context goes with your next message.');
   }, el);
@@ -1457,11 +1855,11 @@ async function switchGo(el) {
 async function modeToggle() {
   const c = W.conv.conversation;
   if (c.mode === 'agent') {
-    await act(() => api(`/api/ws/conversations/${c.id}/mode`, { method: 'POST', body: { mode: 'chat' } }));
+    await act(() => hapi(`/api/ws/conversations/${c.id}/mode`, { method: 'POST', body: { mode: 'chat' } }));
     return;
   }
   const p = profileById(c.activeProfileId);
-  if (p && !p.capabilities.agent) return toast(`${p.displayName} can only chat. Switch to Codex or Claude Code first.`, 'warn');
+  if (p && !p.capabilities.agent) return toast(`${p.displayName} can only chat. Switch to a coding agent first.`, 'warn');
   openModal({ type: 'agent', folder: c.workingDir ?? '' });
 }
 
@@ -1469,7 +1867,7 @@ async function agentGo(el) {
   const folder = ($('#ws-ag-path')?.value ?? '').trim() || $('#ws-ag-folder').value;
   if (!folder) return toast('Choose a folder.', 'warn');
   await act(async () => {
-    await api(`/api/ws/conversations/${W.conv.conversation.id}/mode`, { method: 'POST', body: { mode: 'agent', workingDir: folder, confirm: true } });
+    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/mode`, { method: 'POST', body: { mode: 'agent', workingDir: folder, confirm: true } });
     closeModal();
   }, el);
 }
@@ -1492,7 +1890,7 @@ async function saveProfile(form) {
   const fd = new FormData(form);
   const p = m.id ? profileById(m.id) : null;
   const providerId = p?.providerId ?? fd.get('providerId');
-  const cli = providerId === 'codex' || providerId === 'claude-code';
+  const cli = !!providerOf(providerId)?.cli;
   const settings = {};
   if (!cli) {
     settings.baseUrl = fd.get('baseUrl') || null;
@@ -1517,17 +1915,161 @@ async function saveProfile(form) {
   if (confirmText && !confirm(confirmText)) return;
   let id = p?.id;
   if (!p) {
-    const created = await api('/api/ws/profiles', { method: 'POST', body: { providerId, displayName: fd.get('displayName'), isolated: fd.get('isolated') === 'on', settings: { ...settings, apiEnabled: false, allowHeadless: false, agentApprovals: 'ask' } } });
+    const created = await hapi('/api/ws/profiles', { method: 'POST', body: { providerId, displayName: fd.get('displayName'), isolated: fd.get('isolated') === 'on', settings: { ...settings, apiEnabled: false, allowHeadless: false, agentApprovals: 'ask' } } });
     id = created.id;
   }
   const key = String(fd.get('key') ?? '').trim();
-  if (key) await api(`/api/ws/profiles/${id}/key`, { method: 'PUT', body: { key } });
-  await api(`/api/ws/profiles/${id}`, { method: 'PATCH', body: { displayName: fd.get('displayName'), settings, confirm: !!confirmText } });
+  if (key) await hapi(`/api/ws/profiles/${id}/key`, { method: 'PUT', body: { key } });
+  await hapi(`/api/ws/profiles/${id}`, { method: 'PATCH', body: { displayName: fd.get('displayName'), settings, confirm: !!confirmText } });
   closeModal();
   await loadStatuses(true);
   W.models.delete(id);
   render();
   toast(p ? 'Saved.' : 'Profile added.');
+}
+
+// ------------------------------------------------------------------ other computers: pairing, overview, moving
+
+async function loadHosts() {
+  const get = (p) => api(p).catch(() => undefined);
+  const [info, devices, audit] = await Promise.all([get('/api/hosts'), W.localAdmin ? get('/api/admin/devices') : undefined, W.localAdmin ? get('/api/ws/audit?limit=100') : undefined]);
+  W.info = info ?? { hosts: [] };
+  if (info?.hosts) W.hosts = info.hosts;
+  W.devices = devices ?? [];
+  W.audit = audit?.entries ?? [];
+  renderSide();
+  if (W.view === 'hosts') renderMain();
+}
+
+/** Sessions of this PC outside the workspace (the other computers send theirs along). */
+async function loadExternal() {
+  const s = await api('/api/state').catch(() => undefined);
+  W.external = s?.sessions ?? [];
+  if (W.view === 'active') renderMain();
+}
+setInterval(() => {
+  if (W.view === 'active' && document.visibilityState === 'visible' && !document.body.classList.contains('v-monitor')) void loadExternal();
+}, 10_000);
+
+function activeRows() {
+  const rows = [];
+  for (const h of W.hosts.length ? W.hosts : [{ type: 'local', displayName: hostName(''), status: 'online' }]) {
+    const key = keyOf(h);
+    const o = key === W.hostId ? { list: W.list, runs: W.runs } : (W.others.get(key) ?? { list: [], runs: [] });
+    const stale = h.status !== 'online';
+    for (const r of o.runs) {
+      const c = o.list.find((x) => x.id === r.conversationId);
+      rows.push({ managed: true, key, host: h.displayName, id: r.conversationId, title: c?.title ?? 'Conversation', folder: shortPath(c?.workingDir), waiting: r.waiting > 0, state: r.waiting ? 'Needs approval' : 'Working…', stale });
+    }
+    for (const x of (key ? h.overview?.sessions : W.external) ?? []) {
+      rows.push({ managed: false, key, host: h.displayName, title: x.title || x.folder || 'Session', agent: AGENT_NAME[x.agent] ?? x.agent, folder: shortPath(x.cwd ?? x.folder), state: x.detail || x.health, stale });
+    }
+  }
+  return rows.sort((a, b) => b.waiting - a.waiting || b.managed - a.managed);
+}
+
+async function probeHost(form) {
+  const m = W.modal;
+  const fd = new FormData(form);
+  m.endpoint = String(fd.get('endpoint'));
+  m.code = String(fd.get('code'));
+  m.error = null;
+  const btn = form.querySelector('[type=submit]');
+  btn.classList.add('busy');
+  try {
+    m.probe = await api('/api/hosts/probe', { method: 'POST', body: { endpoint: m.endpoint } });
+  } catch (e) {
+    m.error = e.message;
+  }
+  if (W.modal === m) renderModal();
+}
+
+async function pairHost(form) {
+  const m = W.modal;
+  const fd = new FormData(form);
+  const btn = form.querySelector('[type=submit]');
+  btn.classList.add('busy');
+  try {
+    const h = await api('/api/hosts', { method: 'POST', body: { endpoint: m.probe.endpoint, hostId: m.probe.hostId, fingerprint: m.probe.fingerprint, code: m.code, name: fd.get('name') } });
+    closeModal();
+    toast(`${h.displayName} is connected.`);
+    await loadHosts();
+  } catch (e) {
+    m.error = e.message;
+    if (e.code === 'bad_code') m.probe = null;
+    if (W.modal === m) renderModal();
+  }
+}
+
+async function openMove() {
+  const hosts = W.hosts.filter((h) => keyOf(h) !== W.hostId && h.status === 'online').map((h) => ({ key: keyOf(h), name: h.displayName }));
+  if (!hosts.length) {
+    closeModal();
+    return toast('No other computer can be reached right now.', 'warn');
+  }
+  const c = W.conv.conversation;
+  const m = { type: 'move', id: c.id, hosts, to: hosts[0].key, dest: null, mode: c.mode, profileId: '', folder: '', preview: null, text: null };
+  openModal(m);
+  await Promise.all([loadDest(m), movePreview(m)]);
+}
+
+const keepMoveText = () => {
+  const t = $('#mv-text');
+  if (t && W.modal) W.modal.text = t.value;
+};
+
+async function loadDest(m) {
+  keepMoveText();
+  const to = m.to;
+  m.dest = null;
+  m.error = null;
+  renderModal();
+  try {
+    const [b, pr] = await Promise.all([api(at('/api/ws/bootstrap', to)), api(at('/api/ws/projects', to))]);
+    if (W.modal !== m || m.to !== to) return;
+    const seen = new Set();
+    const folders = [...b.projects, ...pr.folders].filter((f) => !seen.has(f.path.toLowerCase()) && seen.add(f.path.toLowerCase()));
+    m.dest = { profiles: b.profiles.filter((p) => p.enabled && (!p.metered || p.settings.apiEnabled)), folders };
+    const same = profileById(W.conv?.conversation.activeProfileId)?.providerId;
+    const pick = m.dest.profiles.find((p) => p.providerId === same) ?? m.dest.profiles[0];
+    m.profileId = pick?.id ?? '';
+    m.folder = '';
+    if (!pick?.capabilities?.agent) m.mode = 'chat';
+  } catch (e) {
+    if (W.modal !== m) return;
+    m.error = e.message;
+  }
+  keepMoveText();
+  renderModal();
+}
+
+async function movePreview(m, strategy) {
+  m.preview = null;
+  m.text = null;
+  if (W.modal === m) renderModal();
+  try {
+    m.preview = await hapi(`/api/ws/conversations/${m.id}/transfer/preview`, { method: 'POST', body: { strategy } });
+  } catch (e) {
+    fail(e);
+    if (W.modal === m) closeModal();
+    return;
+  }
+  if (W.modal === m) renderModal();
+}
+
+async function moveGo(el) {
+  const m = W.modal;
+  keepMoveText();
+  if (!m.profileId) return toast('That computer has no profile to continue with.', 'warn');
+  if (m.mode === 'agent' && !m.folder) return toast('Choose the folder the agent works in there.', 'warn');
+  if (!$('#mv-consent')?.checked) return toast('Tick the box to confirm sending this text.', 'warn');
+  await act(async () => {
+    const pv = m.preview;
+    const c = await api(at('/api/ws/conversations/transfer', m.to), { method: 'POST', body: { title: pv.title, text: m.text, pins: pv.pins, strategy: pv.strategy, fromHost: hostName(), profileId: m.profileId, mode: m.mode, workingDir: m.mode === 'agent' ? m.folder : undefined, confirm: true } });
+    closeModal();
+    toast(`Moved to ${hostName(m.to)}. The text goes to the model with your next message.`);
+    await viewHost(m.to, { conv: c.id, view: 'chat' });
+  }, el);
 }
 
 // ------------------------------------------------------------------ events
@@ -1545,7 +2087,8 @@ document.addEventListener('click', async (e) => {
       newConversation();
       break;
     case 'open':
-      await openConv(d.id);
+      if (d.host !== undefined && d.host !== W.hostId) await viewHost(d.host, { conv: d.id, view: 'chat' });
+      else await openConv(d.id);
       break;
     case 'drawer':
       W.drawer = true;
@@ -1570,6 +2113,8 @@ document.addEventListener('click', async (e) => {
       store.set('ws.view', d.view);
       W.drawer = false;
       if (d.view === 'usage') W.usage = null;
+      if (d.view === 'hosts') W.info = W.audit = W.pairing = null;
+      if (d.view === 'active') W.external = null;
       render();
       if (d.view === 'accounts') void loadStatuses();
       break;
@@ -1612,17 +2157,17 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'retry':
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}/retry`, { method: 'POST', body: {} }), el);
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/retry`, { method: 'POST', body: {} }), el);
       break;
     case 'stop':
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }), el);
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }), el);
       break;
     case 'steer': {
       const input = $('#ws-input');
       const text = input.value.trim();
       if (!text) return toast('Type what to add first.', 'warn');
       await act(async () => {
-        await api(`/api/ws/conversations/${W.conv.conversation.id}/steer`, { method: 'POST', body: { text } });
+        await hapi(`/api/ws/conversations/${W.conv.conversation.id}/steer`, { method: 'POST', body: { text } });
         input.value = '';
         store.set(draftKey(), null);
       }, el);
@@ -1630,7 +2175,7 @@ document.addEventListener('click', async (e) => {
     }
     case 'perm': {
       if (d.d === 'allow-session' && !confirm('Allow this kind of action for the rest of this session, without asking again?')) return;
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}/permissions/${encodeURIComponent(d.pid)}`, { method: 'POST', body: { decision: d.d } }), el);
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/permissions/${encodeURIComponent(d.pid)}`, { method: 'POST', body: { decision: d.d } }), el);
       break;
     }
     case 'attach':
@@ -1657,24 +2202,104 @@ document.addEventListener('click', async (e) => {
       break;
     case 'act-pin':
       closeModal();
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { pinned: !W.conv.conversation.pinned } }));
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { pinned: !W.conv.conversation.pinned } }));
       break;
     case 'act-archive':
       closeModal();
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { archived: !W.conv.conversation.archived } }));
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { archived: !W.conv.conversation.archived } }));
       await loadList();
       renderSide();
       break;
     case 'act-export': {
       closeModal();
       const c = W.conv.conversation;
-      await act(() => download(`/api/ws/conversations/${c.id}/export`, `${c.title.replace(/[^\w .-]/g, '_').slice(0, 60) || 'conversation'}.md`));
+      await act(() => download(at(`/api/ws/conversations/${c.id}/export`), `${c.title.replace(/[^\w .-]/g, '_').slice(0, 60) || 'conversation'}.md`));
       break;
     }
     case 'act-delete':
-      openModal({ type: 'confirm', title: 'Delete this conversation?', text: 'It is removed from this PC, with its messages. This can’t be undone. (Native Codex or Claude Code sessions are not deleted.)', ok: 'Delete', danger: true, onOk: async () => {
-        await api(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'DELETE' });
+      openModal({ type: 'confirm', title: 'Delete this conversation?', text: 'It is removed from ' + place() + ', with its messages. This can’t be undone. (The agents’ own session files are not deleted.)', ok: 'Delete', danger: true, onOk: async () => {
+        await hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'DELETE' });
         newConversation();
+      } });
+      break;
+    case 'pin-text': {
+      const m = W.conv?.messages.find((x) => x.id === d.id);
+      const text = m ? m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').slice(0, 2000) : '';
+      const id = W.conv.conversation.id;
+      openModal({ type: 'text', long: true, title: 'Always keep in mind', text: 'It goes along word for word whenever this conversation is handed to another model or computer. Shorten it to what matters.', value: text, ok: 'Keep', onOk: async (value) => {
+        await hapi(`/api/ws/conversations/${id}/pins`, { method: 'POST', body: { text: value, messageId: d.id } });
+        toast('Kept. See the Task tab in the side panel.');
+      } });
+      break;
+    }
+    case 'pin-remove':
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/pins/${d.id}`, { method: 'DELETE' }), el);
+      break;
+    case 'move':
+      await openMove();
+      break;
+    case 'move-go':
+      await moveGo(el);
+      break;
+    case 'host-open':
+      W.all = false;
+      store.set('ws.all', null);
+      if (d.id === W.hostId && !W.down) {
+        W.view = 'chat';
+        render();
+      } else await viewHost(d.id, { view: 'chat' });
+      break;
+    case 'host-retry':
+      await act(() => api(`/api/hosts/${d.id}/reconnect`, { method: 'POST', body: {} }), el);
+      if (hostOf()?.status === 'online') await viewHost(W.hostId);
+      break;
+    case 'host-reconnect':
+      await act(() => api(`/api/hosts/${d.id}/reconnect`, { method: 'POST', body: {} }), el);
+      break;
+    case 'host-test':
+      await act(async () => {
+        const r = await api(`/api/hosts/${d.id}/test`, { method: 'POST', body: {} });
+        toast(r.message + (r.ms ? ` (${r.ms} ms)` : ''), r.ok ? 'ok' : 'warn');
+      }, el);
+      break;
+    case 'host-rename': {
+      const h = W.hosts.find((x) => x.id === d.id) ?? { displayName: W.local?.name };
+      openModal({ type: 'text', title: 'Rename computer', text: d.id === W.local?.id ? 'Other computers see this name when they connect.' : 'Only the name shown here changes.', value: h.displayName, onOk: async (value) => {
+        await api(`/api/hosts/${d.id}`, { method: 'PATCH', body: { displayName: value } });
+        if (d.id === W.local?.id) W.local.name = value;
+        await loadHosts();
+      } });
+      break;
+    }
+    case 'host-remove': {
+      const h = W.hosts.find((x) => x.id === d.id);
+      openModal({ type: 'confirm', title: `Remove ${h.displayName}?`, text: 'This PC forgets it and gives its access back. Its conversations stay there, and whatever runs there goes on.', ok: 'Remove', danger: true, onOk: async () => {
+        const r = await api(`/api/hosts/${d.id}`, { method: 'DELETE' });
+        toast(r.revokedThere ? 'Removed.' : `Removed here. ${h.displayName} could not be told: also remove this PC there, under Computers.`, r.revokedThere ? 'ok' : 'warn');
+      } });
+      break;
+    }
+    case 'host-add':
+      openModal({ type: 'host-add', endpoint: d.endpoint });
+      break;
+    case 'host-back':
+      W.modal.probe = null;
+      W.modal.error = null;
+      renderModal();
+      break;
+    case 'host-code':
+      await act(async () => {
+        // The code is never shown without the fingerprint: making the key takes a moment the first time.
+        if (!W.info?.fingerprint) await loadHosts();
+        if (!W.info?.fingerprint) throw new Error('This computer’s key could not be read, so it can’t prove who it is. Try again in a moment.');
+        W.pairing = await api('/api/admin/pairing', { method: 'POST', body: {} });
+        renderMain();
+      }, el);
+      break;
+    case 'device-remove':
+      openModal({ type: 'confirm', title: `Remove the access of ${d.name}?`, text: 'It is disconnected at once and can’t work on this computer any more until it is paired again. Replies that are running go on.', ok: 'Remove access', danger: true, onOk: async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+        await loadHosts();
       } });
       break;
     case 'modal-close':
@@ -1698,7 +2323,7 @@ document.addEventListener('click', async (e) => {
       const v = $('#ws-new-path').value.trim();
       if (!v) return;
       await act(async () => {
-        const proj = await api('/api/ws/projects', { method: 'POST', body: { path: v } });
+        const proj = await hapi('/api/ws/projects', { method: 'POST', body: { path: v } });
         await loadFolders();
         W.newForm.folder = proj.path;
         useProjectProfile(proj.path);
@@ -1710,14 +2335,14 @@ document.addEventListener('click', async (e) => {
       const folder = d.folder || $('#ws-term-folder')?.value;
       if (!folder) return toast('Choose a folder.', 'warn');
       await act(async () => {
-        const r = await api('/api/launch', { method: 'POST', body: { agent: 'claude', cwd: folder, remote: true } });
+        const r = await hapi('/api/launch', { method: 'POST', body: { agent: 'claude', cwd: folder, remote: true } });
         toast(r.message || (r.ok ? 'Started.' : 'Could not start.'), r.ok ? 'ok' : 'error');
       }, el);
       break;
     }
     case 'resume-profile':
       await act(async () => {
-        await api(`/api/ws/profiles/${d.id}/resume`, { method: 'POST', body: {} });
+        await hapi(`/api/ws/profiles/${d.id}/resume`, { method: 'POST', body: {} });
         W.usage = null;
         await loadUsage();
         toast('Resumed. If the limit has not reset yet, the next message is refused and it pauses again.');
@@ -1738,30 +2363,30 @@ document.addEventListener('click', async (e) => {
       break;
     case 'login':
       await act(async () => {
-        const r = await api(`/api/ws/profiles/${d.id}/login`, { method: 'POST', body: {} });
+        const r = await hapi(`/api/ws/profiles/${d.id}/login`, { method: 'POST', body: {} });
         toast(r.message);
       }, el);
       break;
     case 'default-profile':
-      await act(() => api(`/api/ws/profiles/${d.id}`, { method: 'PATCH', body: { isDefault: true } }), el);
+      await act(() => hapi(`/api/ws/profiles/${d.id}`, { method: 'PATCH', body: { isDefault: true } }), el);
       break;
     case 'toggle-profile': {
       const p = profileById(d.id);
-      await act(() => api(`/api/ws/profiles/${d.id}`, { method: 'PATCH', body: { enabled: !p.enabled } }), el);
+      await act(() => hapi(`/api/ws/profiles/${d.id}`, { method: 'PATCH', body: { enabled: !p.enabled } }), el);
       break;
     }
     case 'remove-project': {
       const pr = (W.boot.projects ?? []).find((x) => x.id === d.id);
       if (!pr) return;
       openModal({ type: 'confirm', title: `Remove ${pr.name}?`, text: 'It leaves the project list. The folder and its conversations are not touched.', ok: 'Remove', onOk: async () => {
-        await api(`/api/ws/projects/${d.id}`, { method: 'DELETE' });
+        await hapi(`/api/ws/projects/${d.id}`, { method: 'DELETE' });
       } });
       break;
     }
     case 'remove-profile': {
       const p = profileById(d.id);
       openModal({ type: 'confirm', title: `Remove ${p.displayName}?`, text: p.isolated ? 'Its own config folder, with its login, is deleted from this PC. Conversations stay.' : 'The profile is removed from the workspace. Your normal CLI login is not touched. Conversations stay.', ok: 'Remove', danger: true, onOk: async () => {
-        await api(`/api/ws/profiles/${d.id}`, { method: 'DELETE' });
+        await hapi(`/api/ws/profiles/${d.id}`, { method: 'DELETE' });
       } });
       break;
     }
@@ -1779,8 +2404,53 @@ document.addEventListener('change', async (e) => {
   }
   if (!k) return;
   switch (k) {
+    case 'host':
+      W.all = el.value === 'all';
+      store.set('ws.all', W.all ? '1' : null);
+      if (W.all) {
+        W.project = '';
+        W.archived = false;
+        await act(loadList);
+        await loadOthers();
+      } else if (el.value !== W.hostId || W.down) await viewHost(el.value);
+      else {
+        await act(loadList);
+        renderSide();
+      }
+      break;
+    case 'new-host':
+      await viewHost(el.value, { view: 'chat', fresh: true });
+      break;
+    case 'device-hosts':
+      await act(async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(el.dataset.id)}`, { method: 'PATCH', body: { hosts: el.checked } });
+        toast(el.checked ? 'It may use the other computers now.' : 'It may no longer use the other computers.');
+      });
+      await loadHosts();
+      break;
+    case 'mv-host':
+      W.modal.to = el.value;
+      await loadDest(W.modal);
+      break;
+    case 'mv-profile':
+      keepMoveText();
+      W.modal.profileId = el.value;
+      if (!W.modal.dest.profiles.find((p) => p.id === el.value)?.capabilities?.agent) W.modal.mode = 'chat';
+      renderModal();
+      break;
+    case 'mv-mode':
+      keepMoveText();
+      W.modal.mode = el.value;
+      renderModal();
+      break;
+    case 'mv-folder':
+      W.modal.folder = el.value;
+      break;
+    case 'mv-strategy':
+      await movePreview(W.modal, el.value);
+      break;
     case 'model':
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { model: el.value || null } }));
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { model: el.value || null } }));
       break;
     case 'new-model':
       W.newForm.model = el.value;
@@ -1813,7 +2483,7 @@ document.addEventListener('change', async (e) => {
       await refreshPreview(W.modal, el.value);
       break;
     case 'project-profile':
-      await act(() => api(`/api/ws/projects/${el.dataset.id}`, { method: 'PATCH', body: { defaultProfileId: el.value || null } }));
+      await act(() => hapi(`/api/ws/projects/${el.dataset.id}`, { method: 'PATCH', body: { defaultProfileId: el.value || null } }));
       break;
     case 'theme':
       store.set('ws.theme', el.value === 'auto' ? null : el.value);
@@ -1836,7 +2506,7 @@ document.addEventListener('input', (e) => {
     W.query = el.value;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(async () => {
-      await loadList();
+      await Promise.all([act(loadList), W.all ? loadOthers() : undefined]);
       renderSide();
       const s = $('#ws-search');
       s?.focus();
@@ -1853,7 +2523,7 @@ let searchTimer;
 document.addEventListener('focusout', async (e) => {
   if (e.target.id === 'ws-title' && W.conv) {
     const v = e.target.value.trim();
-    if (v && v !== W.conv.conversation.title) await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { title: v } }));
+    if (v && v !== W.conv.conversation.title) await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}`, { method: 'PATCH', body: { title: v } }));
   }
 });
 
@@ -1863,11 +2533,19 @@ document.addEventListener('submit', async (e) => {
   if (!k) return;
   e.preventDefault();
   if (k === 'send') await send();
+  else if (k === 'text') {
+    const m = W.modal;
+    await act(async () => {
+      await m.onOk(String(new FormData(form).get('value')).trim());
+      if (W.modal === m) closeModal();
+    }, form.querySelector('[type=submit]'));
+  } else if (k === 'host-probe') await probeHost(form);
+  else if (k === 'host-pair') await pairHost(form);
   else if (k === 'profile') await act(() => saveProfile(form), form.querySelector('[type=submit]'));
   else if (k === 'policy') {
     const fd = new FormData(form);
     await act(async () => {
-      W.usage.policy = await api('/api/ws/policy', {
+      W.usage.policy = await hapi('/api/ws/policy', {
         method: 'PATCH',
         body: {
           preferSubscription: fd.get('preferSubscription') === 'on',
@@ -1903,7 +2581,7 @@ document.addEventListener('keydown', async (e) => {
     }
     if ((document.activeElement?.id === 'ws-input' || !typing) && W.view === 'chat' && W.conv && runOf(W.conv.conversation.id)) {
       e.preventDefault();
-      await act(() => api(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }));
+      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }));
     }
     return;
   }
@@ -1931,9 +2609,11 @@ document.addEventListener('keydown', async (e) => {
     renderLog();
   } else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
     e.preventDefault();
-    const i = W.list.findIndex((c) => c.id === W.current);
-    const next = W.list[Math.max(0, Math.min(W.list.length - 1, i + (e.key === 'ArrowUp' ? -1 : 1)))];
-    if (next) await openConv(next.id);
+    const list = sideList();
+    const i = list.findIndex((c) => c.id === W.current);
+    const next = list[Math.max(0, Math.min(list.length - 1, i + (e.key === 'ArrowUp' ? -1 : 1)))];
+    if (next && next.key !== undefined && next.key !== W.hostId) await viewHost(next.key, { conv: next.id });
+    else if (next) await openConv(next.id);
   } else if (e.key === '?' && !typing) {
     openModal({ type: 'keys' });
   } else if (e.key === 'Tab' && W.modal) {
@@ -1992,7 +2672,7 @@ function showWorkspace() {
   else render();
 }
 
-/** Workspace links: #c=<conversation>, #usage, #accounts, #new. Returns true if it opened a conversation. */
+/** Workspace links: #c=<conversation>, #h=<computer>&c=<conversation>, #usage, #accounts, #hosts, #new. True if it loads the page itself. */
 function takeHash() {
   const h = location.hash.slice(1);
   if (!h) return false;
@@ -2000,9 +2680,10 @@ function takeHash() {
   let opened = false;
   if (params.get('c')) {
     showWorkspace();
-    void openConv(params.get('c'));
+    const host = params.get('h');
+    void viewHost(host && host !== W.local?.id ? host : '', { conv: params.get('c'), view: 'chat' });
     opened = true;
-  } else if (h === 'usage' || h === 'accounts' || h === 'import' || h === 'settings') {
+  } else if (h === 'usage' || h === 'accounts' || h === 'import' || h === 'settings' || h === 'hosts') {
     showWorkspace();
     W.view = h;
     render();
@@ -2015,8 +2696,10 @@ function takeHash() {
   return opened;
 }
 
-addEventListener('hashchange', () => {
-  if (W.ready) takeHash();
+addEventListener('hashchange', (e) => {
+  // The monitor's links: app.js has read this one already, and taken it out of the address.
+  if (/#(pc|agents|pair=|s=)/.test(e.newURL)) showMonitor();
+  else if (W.ready) takeHash();
 });
 addEventListener('agentmonitor:paired', () => {
   showWorkspace();
@@ -2035,7 +2718,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e) => {
     if (e.data?.type !== 'open' || !e.data.url) return;
     const u = new URL(e.data.url, location.origin);
-    if (u.hash && /^#(c=|usage|accounts|new)/.test(u.hash)) {
+    if (u.hash && /^#(c=|h=|usage|accounts|hosts|new)/.test(u.hash)) {
       history.replaceState(null, '', u.pathname + u.hash);
       takeHash();
     }
@@ -2049,7 +2732,8 @@ addEventListener('resize', () => {
 });
 
 // Start: the workspace unless the user last chose the monitor (or the page was opened for it).
-const wantsMonitor = /^#(pc|agents|pair=|s=|monitor)/.test(location.hash) || (store.get('ws.surface') === 'monitor' && !/^#(c=|usage|accounts|new)/.test(location.hash));
+const wantsMonitor = /^#(pc|agents|pair=|s=|monitor)/.test(location.hash) || (store.get('ws.surface') === 'monitor' && !/^#(c=|h=|usage|accounts|hosts|new)/.test(location.hash));
+applyTheme();
 if (wantsMonitor) showMonitor();
 else document.body.classList.remove('v-monitor');
 void boot();

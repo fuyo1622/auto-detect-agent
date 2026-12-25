@@ -1,15 +1,18 @@
 # Architecture overview
 
-Agent Monitor is one Node.js program for Windows (run from source, or packaged as `AgentMonitor.exe`). Since 0.5.0 it
-has two parts that share the same background service, ports, pairing and push notifications:
+Agent Monitor is one Node.js program for Windows (run from source, or packaged as `AgentMonitor.exe`). It has three
+parts that share the same background service, ports, pairing and push notifications:
 
 - **The session monitor** (0.1–0.4): watches Claude Code, Codex, Antigravity and opencode sessions on the PC,
   reconnects Remote Control, starts sessions in Windows Terminal. Unchanged by the workspace.
 - **The AI workspace** (0.5): a chat and coding-agent UI. Conversations live in a local SQLite database. Replies come
-  from the user's own subscription programs (Codex, Claude Code) or, if the user opts in, from their own API keys.
+  from the user's own subscription programs (Codex, Claude Code, Antigravity) or, if the user opts in, from their own
+  API keys.
+- **Hosts** (0.7): one Agent Monitor can work on another computer's Agent Monitor, directly and without a server in
+  between. See [multi-host.md](multi-host.md) and [remote-security.md](remote-security.md).
 
 ```
- Browser (PC dashboard, 127.0.0.1:7421)        iPhone PWA (Tailscale HTTPS → 127.0.0.1:7420, device token)
+ App window (PC only, 127.0.0.1:7421)          iPhone PWA (Tailscale HTTPS → 127.0.0.1:7420, device token)
         │  /ws/main.js  (workspace UI)                │  same files; account administration hidden
         │  /app.js      (monitor UI)                  │
         └──────────── HTTP JSON + SSE (/api/ws/events) ──────────────┘
@@ -25,24 +28,43 @@ has two parts that share the same background service, ports, pairing and push no
       migrations)       API keys)        plan limits)
                                  │
                         adapters/  (one per provider, normalized events)
+     antigravity.ts ─ agy acp (Agent Client Protocol; the user's Antigravity and its login), through ../acp/
      codex.ts ─── codex app-server (JSON-RPC over stdio, the user's Codex and its login)
      claude-code.ts ─ claude -p --output-format stream-json (the user's Claude Code) + permission MCP server
      openai-compat.ts ─ HTTPS /chat/completions (user's key; OpenAI or a compatible endpoint)
      anthropic.ts ─── official @anthropic-ai/sdk, Messages API (user's key)
 ```
 
+With a second computer, `src/hosts/` stands between the page and the other installation:
+
+```
+ page ── /api/hosts/<id>/api/ws/… ──► routes.ts ─► allowlist.ts ─► manager.ts ── HTTPS + device token ──► other host's
+                                                                      │                                  phone port,
+ page ◄── event `remote {hostId, event}` ◄── event bus ◄── client.ts ─┘  one event stream per host       same allowlist
+```
+
+| File | Job |
+|---|---|
+| `hosts/identity.ts` | this installation's id and key; answers "who are you?" with a signature |
+| `hosts/endpoint.ts` | which addresses are accepted |
+| `hosts/allowlist.ts` | the operations one computer may ask of another, used on both sides |
+| `hosts/client.ts` | one connection: identity check, event stream, reconnecting |
+| `hosts/manager.ts` | pairing, the list of hosts, forwarding, finding out what became of a lost request |
+| `workspace/requests.ts` | the same request id never runs twice |
+
 ## Concepts kept separate
 
 | Concept | What it is | Where |
 |---|---|---|
-| Provider | Who makes the model or agent (Codex, Claude Code, OpenAI API, Anthropic API) | `providers.ts` |
+| Host | One installation of Agent Monitor, with everything below | `hosts` table, `data/host.json` |
+| Provider | Who makes the model or agent (Codex, Claude Code, Antigravity, OpenAI API, Anthropic API) | `providers.ts` |
 | Account | The person's account at a provider (personal, work); optional label on a profile | `accounts` table |
 | Service | The interface used (codex app-server, claude-code CLI, chat completions, messages) | `Profile.serviceId` |
 | Profile | One way to use a provider: account + login or key + billing + settings | `profiles` table |
 | Auth method | `external_cli` (the CLI's own login), `api_key` (encrypted key), `none` | `Profile.authType` |
 | Billing | `subscription`, `pay_as_you_go`, `api_credit`, `local` | `Profile.billingType` |
-| Runtime | The running program for a profile (one codex app-server per profile; one claude process per turn) | adapters |
-| Session | A provider-side session or thread inside a conversation (Codex thread id, Claude session id) | `agent_sessions` table |
+| Runtime | The running program for a profile (one codex app-server per profile; one `agy acp` per profile and mode; one claude process per turn) | adapters |
+| Session | A provider-side session or thread inside a conversation (Codex thread id, Claude or Antigravity session id) | `agent_sessions` table |
 | Conversation | What the user sees: messages made of content blocks, possibly across several sessions and profiles | `conversations`, `messages` |
 | Task | The objective of an agent conversation, with checkpoints | `tasks`, `checkpoints` |
 
@@ -62,7 +84,7 @@ It publishes each change on the event bus. Adding a provider means writing one a
 
 ## Live updates and reconnect
 
-`EventBus` gives every event a sequence number and keeps the last 5000 in memory. It also has a random epoch per
+`EventBus` gives every event a sequence number and keeps the last 5000 in memory (events of other hosts up to 32 MB). It also has a random epoch per
 process start. The browser reads `/api/ws/events?epoch=…&since=…` as Server-Sent Events, through `fetch`, so it can
 send the phone's Bearer token. Reconnects back off from 1 s to 15 s and resend the last epoch and sequence:
 
@@ -79,13 +101,31 @@ At a normal shutdown, running replies are stopped and have up to 3 seconds to re
 - `data/workspace.db`: SQLite (`node:sqlite`, WAL mode), schema version in `pragma user_version`.
   Migrations are applied one by one inside a transaction. Before upgrading an existing file, a consistent copy is
   written next to it (`workspace.db.bak-v<old>`). A database from a newer version is refused and left untouched.
-- `data/secrets/`: API keys, each encrypted with Windows DPAPI for the current user. The database holds only an
+  0.7.0 brings version 3, which only adds tables: `hosts`, `request_log`, `audit_log` and `pins`.
+- `data/host.json`: this installation's id, name and public key. The private key is in `data/secrets/`.
+- `data/secrets/`: API keys, access to other hosts and this installation's private key, each encrypted with Windows DPAPI for the current user. The database holds only an
   opaque reference.
 - `data/profiles/<id>/`: config folders of isolated profiles (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`).
 - `data/workspace/`: attachments, per-turn MCP config files, and an empty scratch folder per chat-mode conversation
   (the working directory the CLI gets when it must not touch a project).
-- `data/state.json`: the monitor's settings and paired phones. The workspace never writes to it, so upgrading from
+- `data/state.json`: the monitor's settings and paired devices. The workspace never writes to it, so upgrading from
   0.4.0 keeps settings, paired devices and session history.
+
+## The window
+
+On the PC the app is `AgentMonitorApp.exe` (`helper/AppWindow.cs`), a small Windows program around WebView2, the web view
+that is part of Windows 11. It shows the same page a browser would; the service, the ports and the phone app don't change.
+
+- The Start menu, the tray icon and the installer open it (`src/window.ts`). The agent writes `window.json` for it: the
+  address, the data folder, and the program to start when nothing answers. One window per data folder; a second start
+  hands its page (`#pc`) over a named pipe that other Windows users can't write to, and ends. The pipe takes "show" and "close", nothing else.
+- It shows only `http://127.0.0.1:<adminPort>`. Other `http(s)` and `mailto` links open in the default browser, and only
+  after a click. Any other scheme is dropped. Camera, microphone, location and notifications are refused, developer tools
+  and password saving are off, and its cookies and storage are separate from the user's browser.
+- Closing it leaves the service running. Stopping, updating or uninstalling the service closes it first, because an open
+  window holds its files. Without the WebView2 runtime, or with a damaged file, the page opens in the default browser.
+- `scripts/window.ts` compiles it with the C# compiler that ships with Windows, and fetches Microsoft's WebView2 library
+  from nuget.org in a pinned version with a pinned hash. Its license is packed next to it.
 
 ## Program updates
 
@@ -104,18 +144,21 @@ closed when that turn ends. The page gets `models.updated` and `programs.updated
   `X-Agent-Client` header. The phone port (7420) needs a device token from pairing and is reached only through
   `tailscale serve` (tailnet only, never `funnel`).
 - Routes have a scope. `any`: PC or a paired phone. `admin`: PC only (profiles, keys, policy, import, project
-  settings, the permission bridge). A phone may pick only folders the PC already knows.
+  settings, the permission bridge, pairing, other hosts). A phone may pick only folders the PC already knows.
+  Another computer gets only the operations in `hosts/allowlist.ts`.
 - Inputs are validated on the server (lengths, ids, model names, URLs, settings keys; unknown setting values are
   refused). Folders for agent mode must exist and be absolute. Drive roots, the user folder itself, Windows and
   program folders, and Agent Monitor's data are refused.
 - No shell is ever built from user text. The CLIs are started with argument arrays, and the user's message goes to
   the agent's stdin or protocol, not to a command line.
 - Provider sandboxes are kept: Codex runs read-only in chat mode and `workspace-write` (the chosen folder only, no
-  network) in agent mode. Claude Code chat mode has no tools and no MCP servers.
+  network) in agent mode. Claude Code chat mode has no tools and no MCP servers. Antigravity chat mode has no tools
+  either, and in agent mode it asks for everything; the workspace answers only reads inside the folder by itself.
 - Secrets never reach the browser or the log. Keys stay in DPAPI files. Provider output is redacted (key patterns,
   bearer tokens, JWTs, secret-named fields) before it is stored or logged.
 - Markdown from models is rendered by `web/ws/markdown.js`. It escapes everything first, writes only its own tags,
   and allows only `http(s)`/`mailto` links. CSP `script-src 'self'` blocks inline script anyway.
 
-Details: [provider-capabilities.md](provider-capabilities.md), [session-and-handoff.md](session-and-handoff.md),
-[authentication-and-billing.md](authentication-and-billing.md).
+Details: [provider-capabilities.md](provider-capabilities.md), [antigravity-acp.md](antigravity-acp.md),
+[session-and-handoff.md](session-and-handoff.md), [authentication-and-billing.md](authentication-and-billing.md),
+[multi-host.md](multi-host.md), [remote-security.md](remote-security.md).

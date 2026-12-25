@@ -1,5 +1,6 @@
 // The providers the workspace can talk to, what each one can do, and how its billing works.
 // These are static facts about each integration; a profile's live status comes from its adapter.
+import type { AgentId } from '../types.ts';
 import type { AuthType, BillingType, Capabilities, ProviderId } from './types.ts';
 
 export interface ProviderDef {
@@ -16,7 +17,14 @@ export interface ProviderDef {
   /** Honest limits, shown next to the provider. */
   limits: string[];
   /** Agent Monitor agent whose program this provider runs, if any. */
-  agentId?: 'claude' | 'codex';
+  agentId?: AgentId;
+  /** Arguments that open the program's own sign-in. */
+  loginArgs?: string[];
+  /** Whether a profile can have a login of its own, apart from the program's normal one, and why not. */
+  isolatedLogin?: boolean;
+  isolationNote?: string;
+  /** What a profile's agent approvals setting means here ("auto" is the looser choice). */
+  approvals?: { ask: string; auto: string };
   /** Where the user continues in the vendor's own app. */
   officialApp?: { name: string; url: string };
 }
@@ -30,6 +38,12 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     authType: 'external_cli',
     billingType: 'subscription',
     agentId: 'codex',
+    loginArgs: ['login'],
+    isolatedLogin: true,
+    approvals: {
+      ask: 'Ask before each command or change that is not read-only',
+      auto: 'Let Codex work inside the chosen folder on its own (no network); ask only to go beyond it',
+    },
     officialApp: { name: 'ChatGPT', url: 'https://chatgpt.com/codex' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: true,
@@ -50,6 +64,12 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     authType: 'external_cli',
     billingType: 'subscription',
     agentId: 'claude',
+    loginArgs: ['auth', 'login'],
+    isolatedLogin: true,
+    approvals: {
+      ask: 'Ask before each command or change that is not read-only',
+      auto: 'Let Claude Code edit files in the chosen folder on its own; still ask before commands',
+    },
     officialApp: { name: 'Claude', url: 'https://claude.ai/code' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: false, resume: true, fork: true,
@@ -61,6 +81,36 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
       'Off until you allow it on the profile: Anthropic does not let third-party apps offer claude.ai login or route requests through plan credentials. This runs your own Claude Code on your own PC; with a claude.ai login, Anthropic says claude -p usage draws from your plan’s limits.',
       'Each reply starts Claude Code again (resuming the same session), so the first output takes a few seconds. Stop ends the process; the session is resumed on the next message.',
       'Claude Code is a coding agent, not Claude.ai: no claude.ai projects, memory or chat history.',
+    ],
+  },
+  antigravity: {
+    id: 'antigravity',
+    name: 'Antigravity',
+    vendor: 'Google',
+    serviceId: 'antigravity-acp',
+    authType: 'external_cli',
+    billingType: 'subscription',
+    agentId: 'antigravity',
+    loginArgs: ['login'],
+    isolatedLogin: false,
+    isolationNote: 'Antigravity keeps one login per Windows user, so all its profiles use the same Google account.',
+    approvals: {
+      ask: 'Ask before each command, file change, web request or MCP tool',
+      auto: 'Let Antigravity change files in the chosen folder on its own; still ask before everything else',
+    },
+    officialApp: { name: 'Antigravity', url: 'https://antigravity.google/' },
+    capabilities: {
+      chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: false,
+      images: true, permissions: true, diff: true, usage: 'quota', models: 'live',
+    },
+    about:
+      'Runs your own Antigravity CLI through its official ACP server (agy acp) with the Google login it already has. Turns count against your plan’s Antigravity limits; AI credits are never spent from here.',
+    limits: [
+      'Conversations started here are kept apart from the ones in the Antigravity CLI, App and IDE, and those can’t be taken over here. Antigravity’s own Remote Control (in Monitor) reaches them.',
+      'It runs with the workspace’s own rules instead of your Antigravity settings, so your MCP servers, plugins and allow rules don’t apply here. Your settings are never changed.',
+      'Approvals are per action: Antigravity offers “allow once” and “deny”, not “allow for this session”.',
+      'Chat mode runs an agent without any tools. Changing between chat and agent mode starts a new Antigravity session with the conversation’s text.',
+      'One login per Windows user: separate accounts are not possible.',
     ],
   },
   'openai-api': {
@@ -92,6 +142,11 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],
   },
 };
+
+/** Runs one of the vendors' own programs, with that program's login. */
+export function isCli(id: ProviderId): boolean {
+  return PROVIDERS[id].authType === 'external_cli';
+}
 
 /** Billing as a short label for the UI. */
 export function billingLabel(b: BillingType): string {

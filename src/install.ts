@@ -1,8 +1,8 @@
 // Installing AgentMonitor.exe for the current user: no admin rights, no installer program.
 // Program:  %LOCALAPPDATA%\Programs\AgentMonitor\AgentMonitor.exe
 // Data:     %LOCALAPPDATA%\AgentMonitor (settings, paired phones, log; the files the exe carries go in app\)
-// Also: a Start menu shortcut, an entry in Settings > Apps for uninstalling, and a sign-in shortcut when that is turned
-// on in Settings.
+// Also: a Start menu shortcut to the app's window, an entry in Settings > Apps for uninstalling, and a sign-in shortcut
+// when that is turned on in Settings.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -12,6 +12,7 @@ import { getAsset, getAssetKeys } from 'node:sea';
 import { HOME, PACKAGED, type Config } from './config.ts';
 import { BUILD, VERSION } from './version.ts';
 import { normPath, sleep } from './util.ts';
+import { closeWindow, openWindow } from './window.ts';
 
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
 export const INSTALL_DIR = path.join(LOCAL_APP_DATA, 'Programs', 'AgentMonitor');
@@ -22,7 +23,7 @@ export function isInstalledCopy(): boolean {
   return normPath(process.execPath) === normPath(INSTALLED_EXE);
 }
 
-/** Packaged: writes the files the exe carries (web app, tray script, process helper), once per build. */
+/** Packaged: writes the files the exe carries (web app, window, tray script, process helper), once per build. */
 export function unpackAssets(cfg: Config, log: (...a: unknown[]) => void): void {
   if (!PACKAGED) return;
   const appDir = path.join(HOME, 'app');
@@ -33,16 +34,18 @@ export function unpackAssets(cfg: Config, log: (...a: unknown[]) => void): void 
   } catch {
     /* first run */
   }
+  let complete = true;
   for (const key of getAssetKeys()) {
     const target = path.join(appDir, key);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     try {
       fs.writeFileSync(target, Buffer.from(getAsset(key)));
     } catch (e) {
-      log(`could not unpack ${key}:`, (e as Error).message); // e.g. still in use; the old copy keeps working
+      log(`could not unpack ${key}:`, (e as Error).message); // e.g. still in use; the old copy keeps working until the next start
+      complete = false;
     }
   }
-  fs.writeFileSync(stamp, id);
+  if (complete) fs.writeFileSync(stamp, id);
 }
 
 function powershell(script: string, env: Record<string, string> = {}): Promise<string> {
@@ -121,7 +124,7 @@ export async function waitForAgent(adminPort: number, timeoutMs: number): Promis
   return false;
 }
 
-/** Opens a page in the default browser. */
+/** Opens a page in the default browser (see window.ts for the app's own window). */
 export function openUrl(url: string): void {
   spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' }).unref();
 }
@@ -141,7 +144,7 @@ $s.Arguments = ''
 $s.WorkingDirectory = $env:AM_DIR
 $s.WindowStyle = 1
 $s.IconLocation = "$env:AM_EXE,0"
-$s.Description = 'Agent Monitor: keeps Claude Code Remote Control reachable from your phone'
+$s.Description = 'Your AI coding agents in one place'
 $s.Save()
 `;
 
@@ -195,7 +198,7 @@ Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\
 Remove-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentMonitor' -Recurse -Force -ErrorAction SilentlyContinue
 `;
 
-/** Adds the Start menu shortcut. */
+/** Adds the Start menu shortcut to AM_EXE: the app's window, which starts the agent when it isn't running. */
 export function writeShortcut(env: Record<string, string>): Promise<string> {
   return powershell(SHORTCUT, env);
 }
@@ -214,6 +217,7 @@ export async function startAtSignIn(on?: boolean, env: Record<string, string> = 
 export async function install(cfg: Config, say: (s: string) => void, openPage = true): Promise<void> {
   if (!PACKAGED) throw new Error('Only AgentMonitor.exe can be installed. Build it with: npm run build');
   if (await stopRunning(cfg.adminPort)) say('Stopped the running Agent Monitor.');
+  await closeWindow(cfg); // still open when the agent had stopped by itself
   fs.mkdirSync(INSTALL_DIR, { recursive: true });
   if (!isInstalledCopy()) {
     for (let attempt = 1; ; attempt++) {
@@ -226,7 +230,6 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
       }
     }
   }
-  await writeShortcut({ AM_EXE: INSTALLED_EXE, AM_DIR: INSTALL_DIR });
   await powershell(UNINSTALL_ENTRY, {
     AM_EXE: INSTALLED_EXE,
     AM_DIR: INSTALL_DIR,
@@ -235,23 +238,28 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
   });
   say(`Installed Agent Monitor ${VERSION} in ${INSTALL_DIR}.`);
   startInstalled();
-  if (!(await waitForAgent(cfg.adminPort, 30000))) throw new Error('Agent Monitor did not start. See the log in ' + path.join(HOME, 'data', 'agent.log'));
+  const running = await waitForAgent(cfg.adminPort, 30000); // by then the window is unpacked
+  const app = fs.existsSync(cfg.paths.windowExe) ? cfg.paths.windowExe : INSTALLED_EXE;
+  await writeShortcut({ AM_EXE: app, AM_DIR: path.dirname(app) });
+  if (!running) throw new Error('Agent Monitor did not start. See the log in ' + path.join(HOME, 'data', 'agent.log'));
   // With Tailscale already signed in, turn on the phone address right away (only your own devices can open it).
   const serve = await adminPost(cfg.adminPort, '/api/admin/tailscale/serve').catch(() => undefined);
   if (serve?.ok) say(serve.message);
   say('Agent Monitor is running (tray icon, maybe under ^).');
   if (!openPage) return;
-  say('Opening the setup page...');
-  openUrl(`http://127.0.0.1:${cfg.adminPort}/#pc`);
+  say('Opening Agent Monitor...');
+  openWindow(cfg, '#pc');
 }
 
 /** Removes the program, shortcuts, Settings > Apps entry and the phone address. Keeps paired phones unless purge. */
 export async function uninstall(cfg: Config, opts: { purge: boolean }, say: (s: string) => void): Promise<void> {
   if (!PACKAGED) throw new Error('Only AgentMonitor.exe can be uninstalled this way.');
   await stopRunning(cfg.adminPort);
+  await closeWindow(cfg);
   await turnOffPhoneAddress(cfg.phonePort).catch(() => {});
   await powershell(REMOVE_SHORTCUTS_AND_ENTRY);
-  fs.rmSync(path.join(HOME, opts.purge ? '' : 'app'), { recursive: true, force: true });
+  // The web view's own processes let go of their files a moment after the window has closed.
+  fs.rmSync(path.join(HOME, opts.purge ? '' : 'app'), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   if (fs.existsSync(INSTALL_DIR)) removeFolderWhenFree(INSTALL_DIR);
   say(opts.purge ? 'Agent Monitor was removed, with its settings and paired phones.' : `Agent Monitor was removed. Paired phones and settings are kept in ${HOME} (delete that folder to remove them).`);
 }

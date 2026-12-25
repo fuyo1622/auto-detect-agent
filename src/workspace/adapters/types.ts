@@ -68,6 +68,8 @@ export interface RunResult {
 
 export interface AgentAdapter {
   readonly providerId: ProviderId;
+  /** A native session keeps the mode it was started in: changing mode needs a new session, given the text so far. */
+  readonly modeBound?: boolean;
   capabilities(profile: Profile): Capabilities;
   status(profile: Profile, apiKey?: string): Promise<AccountStatus>;
   listModels(profile: Profile, apiKey?: string): Promise<ModelInfo[]>;
@@ -78,6 +80,8 @@ export interface AgentAdapter {
   blocked?(profile: Profile): { code: string; message: string } | undefined;
   /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
   reload?(): void;
+  /** The profile was removed: close what runs for it and delete what the adapter kept for it. */
+  forgetProfile?(profile: Profile): void;
   dispose(): void;
 }
 

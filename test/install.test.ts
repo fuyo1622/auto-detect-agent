@@ -93,3 +93,31 @@ test('uninstall deletes the program folder once the process holding it has exite
   assert.notEqual(holder.exitCode, null, 'the folder went only after the holder exited');
   assert.equal(fs.existsSync(dir), false);
 });
+
+test('the tray icon opens the app’s window at the right page, or the browser when there is none', { timeout: 30000 }, async (t) => {
+  const root = tempDir(t);
+  const dir = path.join(root, 'a folder');
+  fs.mkdirSync(dir);
+  const seen = path.join(dir, 'seen.txt');
+  const exe = path.join(dir, 'window.cmd');
+  fs.writeFileSync(exe, `@echo %*>>"${seen}"\r\n`);
+  const cfg = path.join(dir, 'window.json');
+  fs.writeFileSync(cfg, '{}');
+  // Only the function from the real script, with Start-Process for the browser replaced by a note.
+  const script = `
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TRAY, [ref]$null, [ref]$null)
+$fn = $ast.Find({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Open-AgentMonitor' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+function Start-Process { param([Parameter(Position=0)]$FilePath, $ArgumentList)
+  if ($ArgumentList) { Microsoft.PowerShell.Management\\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait } else { "browser $FilePath" } }
+$AdminUrl = 'http://127.0.0.1:1'; $WindowExe = $env:EXE; $WindowConfig = $env:CFG
+Open-AgentMonitor
+Open-AgentMonitor '#pc'
+$WindowExe = "$env:EXE.missing"
+Open-AgentMonitor '#pc'
+$WindowExe = ''
+Open-AgentMonitor`;
+  const out = await ps(script, { TRAY: path.join(import.meta.dirname, '..', 'scripts', 'tray.ps1'), EXE: exe, CFG: cfg });
+  assert.deepEqual(fs.readFileSync(seen, 'utf8').trim().split(/\r?\n/).map((l) => l.trim()), [`--config "${cfg}"`, `--config "${cfg}" --page "#pc"`]);
+  assert.deepEqual(out.trim().split(/\r?\n/), ['browser http://127.0.0.1:1/#pc', 'browser http://127.0.0.1:1/']);
+});

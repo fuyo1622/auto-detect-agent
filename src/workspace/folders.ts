@@ -38,7 +38,7 @@ export function validateWorkingDir(input: unknown, opts: { dataDir: string; know
   }
   if (opts.known) {
     const ok = opts.known.some((k) => norm(k) === n);
-    if (!ok) throw new FolderError('From a phone, pick one of the folders this PC already knows. Add new folders on the PC.');
+    if (!ok) throw new FolderError('From another device, pick one of the folders this PC already knows. Add new folders on the PC itself.');
   }
   return real;
 }

@@ -1,5 +1,6 @@
 // All reads and writes of the workspace database. Rows are mapped to the types in types.ts here and nowhere else.
 import crypto from 'node:crypto';
+import type { HostRow } from '../hosts/types.ts';
 import type { Db } from './db.ts';
 import type {
   Account,
@@ -10,6 +11,7 @@ import type {
   Message,
   MessageStatus,
   Mode,
+  Pin,
   Profile,
   ProfileSettings,
   Project,
@@ -50,6 +52,24 @@ function toProfile(r: Row): Profile {
     settings: json<ProfileSettings>(r.settings, {}),
     enabled: !!r.enabled,
     isDefault: !!r.is_default,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function toHost(r: Row): HostRow {
+  return {
+    id: r.id,
+    displayName: r.display_name,
+    type: r.type,
+    endpoint: opt(r.endpoint),
+    credentialRef: opt(r.credential_ref),
+    publicKey: opt(r.public_key),
+    platform: opt(r.platform),
+    appVersion: opt(r.app_version),
+    protocolVersion: opt(r.protocol_version),
+    capabilities: json<string[]>(r.capabilities, []),
+    lastSeenAt: opt(r.last_seen_at),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -370,6 +390,8 @@ export class Repo {
   }
 
   deleteConversation(id: string): boolean {
+    // The remembered answers of its requests hold message text.
+    this.db.prepare("update request_log set result = null where state = 'done' and instr(result, ?) > 0").run(id);
     return this.db.prepare('delete from conversations where id = ?').run(id).changes > 0;
   }
 
@@ -570,6 +592,100 @@ export class Repo {
 
   decidePermission(id: string, decision: string, by: string): void {
     this.db.prepare('update permission_log set decision = ?, decided_by = ?, decided_at = ? where id = ?').run(decision, by, Date.now(), id);
+  }
+
+  getPermission(conversationId: string, id: string): { decision?: string; decidedBy?: string } | undefined {
+    const r = this.db.prepare('select decision, decided_by from permission_log where id = ? and conversation_id = ?').get(id, conversationId) as Row | undefined;
+    return r ? { decision: opt(r.decision), decidedBy: opt(r.decided_by) } : undefined;
+  }
+
+  // ------------------------------------------------------------------ hosts
+
+  listHosts(): HostRow[] {
+    return (this.db.prepare("select * from hosts order by type = 'local' desc, created_at").all() as Row[]).map(toHost);
+  }
+
+  getHost(id: string): HostRow | undefined {
+    const r = this.db.prepare('select * from hosts where id = ?').get(id) as Row | undefined;
+    return r && toHost(r);
+  }
+
+  saveHost(h: Omit<HostRow, 'createdAt' | 'updatedAt'>): HostRow {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `insert into hosts(id, display_name, type, endpoint, credential_ref, public_key, platform, app_version, protocol_version, capabilities, last_seen_at, created_at, updated_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         on conflict(id) do update set display_name = excluded.display_name, type = excluded.type, endpoint = excluded.endpoint, credential_ref = excluded.credential_ref,
+           public_key = excluded.public_key, platform = excluded.platform, app_version = excluded.app_version, protocol_version = excluded.protocol_version,
+           capabilities = excluded.capabilities, last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at`,
+      )
+      .run(h.id, h.displayName, h.type, h.endpoint ?? null, h.credentialRef ?? null, h.publicKey ?? null, h.platform ?? null, h.appVersion ?? null, h.protocolVersion ?? null, JSON.stringify(h.capabilities), h.lastSeenAt ?? null, now, now);
+    return this.getHost(h.id)!;
+  }
+
+  deleteHost(id: string): boolean {
+    return Number(this.db.prepare('delete from hosts where id = ?').run(id).changes) > 0;
+  }
+
+  // ------------------------------------------------------------------ repeated requests (see requests.ts)
+
+  getRequest(actor: string, id: string): { op: string; state: string; httpStatus?: number; result?: string } | undefined {
+    const r = this.db.prepare('select * from request_log where actor = ? and id = ?').get(actor, id) as Row | undefined;
+    return r && { op: r.op, state: r.state, httpStatus: opt(r.http_status), result: opt(r.result) };
+  }
+
+  startRequest(actor: string, id: string, op: string): void {
+    this.db.prepare("insert into request_log(actor, id, op, state, created_at) values (?, ?, ?, 'started', ?)").run(actor, id, op, Date.now());
+  }
+
+  finishRequest(actor: string, id: string, state: 'done' | 'failed' | 'void', httpStatus?: number, result?: string): void {
+    this.db.prepare('update request_log set state = ?, http_status = ?, result = ?, finished_at = ? where actor = ? and id = ?').run(state, httpStatus ?? null, result ?? null, Date.now(), actor, id);
+  }
+
+  /** What was running when the app stopped will never finish. */
+  interruptedRequests(): void {
+    this.db.prepare("update request_log set state = 'interrupted', finished_at = ? where state = 'started'").run(Date.now());
+  }
+
+  purgeRequests(before: number): void {
+    this.db.prepare('delete from request_log where created_at < ?').run(before);
+  }
+
+  // ------------------------------------------------------------------ audit log
+
+  audit(a: { actorId?: string; actorName: string; actorKind: string; action: string; target?: string; outcome: string }): void {
+    const r = this.db
+      .prepare('insert into audit_log(at, actor_id, actor_name, actor_kind, action, target, outcome) values (?, ?, ?, ?, ?, ?, ?)')
+      .run(Date.now(), a.actorId ?? null, a.actorName.slice(0, 120), a.actorKind, a.action.slice(0, 80), a.target?.slice(0, 200) ?? null, a.outcome.slice(0, 200));
+    const id = Number(r.lastInsertRowid);
+    if (id % 100 === 0) this.db.prepare('delete from audit_log where id <= ?').run(id - 5000);
+  }
+
+  listAudit(limit = 100): { at: number; actorName: string; actorKind: string; action: string; target?: string; outcome: string }[] {
+    return (this.db.prepare('select * from audit_log order by id desc limit ?').all(Math.min(500, limit)) as Row[]).map((r) => ({
+      at: r.at, actorName: r.actor_name, actorKind: r.actor_kind, action: r.action, target: opt(r.target), outcome: r.outcome,
+    }));
+  }
+
+  setConversationSource(id: string, source: string): void {
+    this.db.prepare('update conversations set source = ? where id = ?').run(source, id);
+  }
+
+  // ------------------------------------------------------------------ pinned requirements
+
+  listPins(conversationId: string): Pin[] {
+    return (this.db.prepare('select * from pins where conversation_id = ? order by created_at, rowid').all(conversationId) as Row[]).map((r) => ({ id: r.id, text: r.text, messageId: opt(r.message_id), createdAt: r.created_at }));
+  }
+
+  addPin(conversationId: string, text: string, messageId?: string): Pin {
+    const p: Pin = { id: newId(), text, messageId, createdAt: Date.now() };
+    this.db.prepare('insert into pins(id, conversation_id, text, message_id, created_at) values (?, ?, ?, ?, ?)').run(p.id, conversationId, text, messageId ?? null, p.createdAt);
+    return p;
+  }
+
+  deletePin(conversationId: string, id: string): boolean {
+    return Number(this.db.prepare('delete from pins where id = ? and conversation_id = ?').run(id, conversationId).changes) > 0;
   }
 
   addAttachment(a: { conversationId?: string; name: string; mime: string; size: number; path: string }): string {

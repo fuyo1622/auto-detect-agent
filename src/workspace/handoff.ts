@@ -1,7 +1,9 @@
 // Moving a conversation to another profile, provider or account. The receiving model gets text only: a transcript
 // (replay) or a structured checkpoint. Nothing internal to a model (its hidden reasoning, a provider-side cache,
 // a tool sandbox) moves with it, and the preview says so. The user sees and can edit the exact text before it is sent.
+import { collectConstraints } from './constraints.ts';
 import { gitState, gitSummary } from './git.ts';
+import { redactText } from './redact.ts';
 import type { Repo } from './repo.ts';
 import type { Checkpoint, ContentBlock, Conversation, HandoffStrategy, Message, Profile } from './types.ts';
 
@@ -27,10 +29,25 @@ function uniq(list: string[], max: number): string[] {
   return out.slice(-max);
 }
 
-/** The most recent turns as plain text, newest kept when it doesn't all fit. */
-export function buildReplay(messages: Message[], limit = REPLAY_LIMIT): string {
+/**
+ * The most recent turns as plain text, newest kept when it doesn't all fit. What the user pinned always comes first,
+ * and so do the limits they set in turns that didn't fit.
+ */
+export function buildReplay(messages: Message[], pins: string[] = [], limit = REPLAY_LIMIT): string {
+  const { text, cut } = recentTurns(messages, limit);
+  const early = cut ? collectConstraints(messages.slice(0, cut).filter((m) => m.role === 'user').map(textOf)) : [];
+  const head = [
+    pins.length ? `Pinned by the user (always applies):\n${pins.map((p) => `- ${p}`).join('\n')}` : '',
+    early.length ? `Limits the user set earlier (those turns are not included here):\n${early.map((c) => `- ${c}`).join('\n')}` : '',
+  ].filter(Boolean);
+  return [...head, text].filter(Boolean).join('\n\n');
+}
+
+/** `cut`: how many messages at the start didn't fit. */
+function recentTurns(messages: Message[], limit: number): { text: string; cut: number } {
   const parts: string[] = [];
   let size = 0;
+  let cut = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role !== 'user' && m.role !== 'assistant') continue;
@@ -39,25 +56,22 @@ export function buildReplay(messages: Message[], limit = REPLAY_LIMIT): string {
     const entry = `${m.role === 'user' ? 'User' : 'Assistant'}:\n${t}`;
     if (size + entry.length > limit) {
       if (!parts.length) parts.unshift(entry.slice(entry.length - limit));
+      cut = i + 1; // this message is at most partly included
       break;
     }
     parts.unshift(entry);
     size += entry.length + 2;
   }
-  return parts.join('\n\n');
+  return { text: parts.join('\n\n'), cut };
 }
 
 const TEST_RE = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\bpytest\b|\bgo test\b|\bcargo test\b|\bdotnet test\b|\bjest\b|\bvitest\b|\bnode --test\b|\bmvn\b.*\btest\b|\bgradle\b.*\btest\b/i;
-const CONSTRAINT_RE = /\b(must|must not|don'?t|do not|never|only|without|avoid|keep)\b/i;
 
 export async function buildCheckpoint(repo: Repo, conv: Conversation, messages: Message[]): Promise<Checkpoint> {
   const users = messages.filter((m) => m.role === 'user').map(textOf).filter(Boolean);
   const blocks: ContentBlock[] = messages.flatMap((m) => m.content);
   const tools = blocks.filter((b): b is Extract<ContentBlock, { type: 'tool_call' }> => b.type === 'tool_call');
   const task = repo.getTask(conv.id);
-
-  const constraints: string[] = [];
-  for (const u of users) for (const s of u.split(/(?<=[.!?])\s+|\n+/)) if (CONSTRAINT_RE.test(s) && s.length < 400) constraints.push(clip(s));
 
   const decisions: string[] = [];
   for (const b of blocks) {
@@ -76,10 +90,13 @@ export async function buildCheckpoint(repo: Repo, conv: Conversation, messages: 
 
   const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant' && textOf(m));
   const lastUser = users[users.length - 1];
+  const wishes = users.map((u) => clip(u));
   return {
+    pinned: repo.listPins(conv.id).map((p) => p.text),
     objective: clip(task?.objective || users[0] || conv.title, 1000),
-    requirements: uniq(users.map((u) => clip(u)), 8),
-    constraints: uniq(constraints, 10),
+    // The first message usually says what this is about; the latest ones say where it is going.
+    requirements: wishes.length > 8 ? uniq([wishes[0], ...wishes.slice(-7)], 8) : uniq(wishes, 8),
+    constraints: collectConstraints(users),
     decisions: uniq(decisions, 15),
     completedWork: uniq(tools.filter((t) => t.status === 'completed').map((t) => clip(t.title, 200)), 25),
     failedAttempts: uniq([
@@ -102,6 +119,7 @@ export function renderCheckpoint(c: Checkpoint): string {
   const list = (title: string, items: string[]) => (items.length ? `## ${title}\n${items.map((i) => `- ${i}`).join('\n')}\n` : '');
   return [
     '# Checkpoint',
+    list('Pinned by the user (always applies)', c.pinned ?? []),
     `## Objective\n${c.objective}\n`,
     list('Requirements (from the user)', c.requirements),
     list('Constraints', c.constraints),
@@ -138,7 +156,7 @@ export async function previewHandoff(repo: Repo, conv: Conversation, from: Profi
   const pick: HandoffStrategy = strategy && strategies.includes(strategy) ? strategy : same ? 'native' : messages.length > 20 ? 'checkpoint' : 'replay';
   let text = '';
   let checkpoint: Checkpoint | undefined;
-  if (pick === 'replay') text = buildReplay(messages);
+  if (pick === 'replay') text = buildReplay(messages, repo.listPins(conv.id).map((p) => p.text));
   else if (pick === 'checkpoint') text = renderCheckpoint((checkpoint = await buildCheckpoint(repo, conv, messages)));
 
   const crossProvider = !!from && from.providerId !== to.providerId;
@@ -151,4 +169,30 @@ export async function previewHandoff(repo: Repo, conv: Conversation, from: Profi
     if (to.billingType !== 'subscription') warnings.push(`${to.displayName} is billed per token: the context below counts as input on the next turn.`);
   }
   return { strategy: pick, strategies, text, chars: text.length, crossProvider, crossAccount, needsConsent: pick !== 'native', warnings, checkpoint };
+}
+
+export interface TransferPreview {
+  title: string;
+  strategy: HandoffStrategy;
+  strategies: HandoffStrategy[];
+  text: string;
+  pins: string[];
+  warnings: string[];
+}
+
+/**
+ * What a conversation would hand over to a new one on another computer: this text and the pins, nothing else. The user
+ * sees and can edit it before anything leaves this computer. Things that look like keys are blanked out.
+ */
+export async function previewTransfer(repo: Repo, conv: Conversation, strategy: HandoffStrategy | undefined): Promise<TransferPreview> {
+  const messages = repo.listMessages(conv.id);
+  const pins = repo.listPins(conv.id).map((p) => redactText(p.text));
+  const pick = strategy === 'replay' || strategy === 'checkpoint' ? strategy : messages.length > 20 ? 'checkpoint' : 'replay';
+  const text = redactText(pick === 'checkpoint' ? renderCheckpoint(await buildCheckpoint(repo, conv, messages)) : buildReplay(messages, pins));
+  const warnings = [
+    'Only the text below goes to the other computer. Files, uncommitted changes, logins, keys, environment variables and running programs stay here.',
+    ...(conv.mode === 'agent' ? ['The project has to exist on the other computer already: get your changes there yourself, for example with git.'] : []),
+    ...(messages.some((m) => m.content.some((b) => b.type === 'image')) ? ['Pictures in this conversation are not included.'] : []),
+  ];
+  return { title: conv.title, strategy: pick, strategies: ['replay', 'checkpoint'], text, pins, warnings };
 }

@@ -1,10 +1,15 @@
 # Roadmap
 
-What is left after the workspace MVP (0.5.0) and program updates (0.6.0). Nothing here is promised or dated. The
-state of each finished item is in [mvp-checklist.md](mvp-checklist.md).
+What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0), and
+the app's own window (0.8.0).
+Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
+[v0.7.0-checklist.md](v0.7.0-checklist.md).
 
 ## Next: verify with real accounts
 
+- **Two physical computers** over Tailscale: pairing, a conversation, an approval, a cut connection.
+- The iPhone on a remote host, through the PC it is paired with.
+- Antigravity's official Remote Control switched on while the workspace uses Antigravity.
 - Claude Code: one chat turn and one agent turn with a renewed login.
 - OpenAI and Anthropic APIs: one short message each (needs a key and paid usage).
 - Two real logins of the same program in separate profiles.
@@ -15,6 +20,10 @@ state of each finished item is in [mvp-checklist.md](mvp-checklist.md).
 
 - **Updating Agent Monitor itself.** Needs a place to publish releases and a signed program, so an update can be
   checked before it replaces the running copy.
+- **Push for approvals on another computer**, sent by the PC the phone is paired with.
+- **opencode in the workspace** through its ACP server, with the same client as Antigravity.
+- **Pictures** when a conversation moves to another computer.
+- **Adding a folder on a paired computer** from there, after a yes on that computer.
 - **More providers:** Gemini, Ollama and other OpenAI-compatible servers. The adapter interface and the
   OpenAI-compatible adapter are the starting point.
 - **Codex questions with options** (`requestUserInput`) and MCP forms: shown as a notice today.
@@ -26,4 +35,6 @@ state of each finished item is in [mvp-checklist.md](mvp-checklist.md).
 - Private web APIs, browser cookies or session tokens of ChatGPT or Claude.
 - Switching accounts or providers automatically to get around a limit.
 - Falling back from a subscription to a paid API without asking.
+- A server in the middle, or passing one computer's access on to another.
+- A free command line on another computer.
 - Updating programs without asking.

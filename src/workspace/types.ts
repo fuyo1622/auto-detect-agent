@@ -8,8 +8,8 @@ export type AuthType = 'oauth' | 'api_key' | 'external_cli' | 'local';
 /** Who pays. `subscription`: a plan's included usage. `api_credit` / `pay_as_you_go`: metered API billing. */
 export type BillingType = 'subscription' | 'api_credit' | 'pay_as_you_go' | 'local';
 
-export type ProviderId = 'codex' | 'claude-code' | 'openai-api' | 'anthropic-api';
-export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'openai-api', 'anthropic-api'];
+export type ProviderId = 'codex' | 'claude-code' | 'antigravity' | 'openai-api' | 'anthropic-api';
+export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'antigravity', 'openai-api', 'anthropic-api'];
 
 export type Mode = 'chat' | 'agent';
 
@@ -39,9 +39,10 @@ export interface ProfileSettings {
   /** Anthropic API: retry declined requests on another model server-side (beta). On unless set to false. */
   serverFallback?: boolean;
   /**
-   * Agent mode, Codex and Claude Code: 'ask' (the default) asks before every command that is not known to be read-only
-   * (Codex "untrusted", Claude Code "default"); 'auto' lets the agent work inside the chosen folder on its own and
-   * asks only to go beyond it (Codex "on-request", Claude Code "acceptEdits" — commands are still asked there).
+   * Agent mode of the CLI providers: 'ask' (the default) asks before every command that is not known to be read-only
+   * (Codex "untrusted", Claude Code "default", Antigravity "ask" rules); 'auto' lets the agent work inside the chosen
+   * folder on its own and asks only to go beyond it (Codex "on-request"; Claude Code "acceptEdits" and Antigravity
+   * change files there without asking, but still ask before commands).
    */
   agentApprovals?: 'ask' | 'auto';
 }
@@ -90,6 +91,15 @@ export interface Conversation {
   updatedAt: number;
 }
 
+/** Something the user marked as important: it goes into every checkpoint and handoff, word for word. */
+export interface Pin {
+  id: string;
+  text: string;
+  /** The message it was taken from, if any. */
+  messageId?: string;
+  createdAt: number;
+}
+
 export type Role = 'user' | 'assistant' | 'system' | 'event';
 export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error' | 'interrupted';
 
@@ -113,6 +123,8 @@ export type ContentBlock =
       cwd?: string;
       state: 'pending' | 'allowed' | 'denied' | 'expired';
       decision?: PermissionDecision;
+      /** The device that answered. */
+      by?: string;
       options: PermissionDecision[];
     }
   | { type: 'error'; message: string; code?: string; retryable?: boolean }
@@ -181,6 +193,8 @@ export interface AgentSession {
 export type TaskStatus = 'active' | 'completed' | 'failed' | 'paused';
 
 export interface Checkpoint {
+  /** What the user pinned, word for word. Missing in checkpoints from before 0.7.0. */
+  pinned?: string[];
   objective: string;
   requirements: string[];
   constraints: string[];

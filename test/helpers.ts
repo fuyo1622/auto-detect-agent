@@ -54,7 +54,7 @@ export function request(
       headers['Content-Type'] ??= 'application/json';
       headers['Content-Length'] = Buffer.byteLength(payload);
     }
-    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers, setHost: false }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers, setHost: false, agent: false }, (res) => {
       let text = '';
       res.setEncoding('utf8');
       res.on('data', (c) => (text += c));

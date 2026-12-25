@@ -7,3 +7,4 @@ data-dev/
 build/
 dist/
 data-fake/
+vendor/

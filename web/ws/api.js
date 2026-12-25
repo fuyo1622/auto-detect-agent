@@ -18,27 +18,70 @@ function headers(extra = {}) {
 }
 
 export class ApiError extends Error {
-  constructor(message, status, code) {
+  constructor(message, status, code, requestId) {
     super(message);
     this.status = status;
     this.code = code;
+    /** Set with code "uncertain": what to ask about later (see settle). */
+    this.requestId = requestId;
   }
 }
 
+/** The same operation on another computer: this PC passes it on. `hostId` is empty for this PC itself. */
+export function hostPath(hostId, path) {
+  return hostId ? `/api/hosts/${hostId}${path}` : path;
+}
+
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = [...crypto.getRandomValues(new Uint8Array(16))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${b.slice(0, 8)}-${b.slice(8, 12)}-4${b.slice(13, 16)}-a${b.slice(17, 20)}-${b.slice(20)}`;
+}
+
+/** Changes that the PC remembers by their id, so a lost answer can be asked for instead of sending again. */
+const REMEMBERED = /^(\/api\/hosts\/[^/]+)?\/api\/(?:ws\/(?:conversations|projects)(?:\/|$)|launch$)/;
+
+/** What became of a change: done | failed | not_received | interrupted | running, or undefined if nobody answers. */
+export async function settle(prefix, requestId) {
+  try {
+    const r = await fetch(`${prefix}/api/ws/requests/${requestId}/settle`, { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: '{}', cache: 'no-store' });
+    return r.ok ? await r.json() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The connection broke before the answer to a change came. It is never sent twice; the PC is asked about it. */
+async function lost(path, requestId) {
+  const m = REMEMBERED.exec(path);
+  if (!m) throw new ApiError('Can’t reach the PC.', 0, 'offline');
+  for (const wait of [400, 1500, 4000]) {
+    await new Promise((r) => setTimeout(r, wait));
+    const s = await settle(m[1] ?? '', requestId);
+    if (s?.state === 'done') return s.result ?? {};
+    if (s?.state === 'failed') throw new ApiError(s.error, s.status, s.code);
+    if (s?.state === 'not_received') throw new ApiError('The connection broke and it did not arrive. You can send it again.', 0, 'not_received');
+    if (s?.state === 'interrupted') throw new ApiError('The PC restarted while this was running. Check the conversation before you send it again.', 0, 'uncertain');
+  }
+  throw new ApiError('Can’t reach the PC, so it is not certain that this arrived. It is checked as soon as the connection is back.', 0, 'uncertain', requestId);
+}
+
 export async function api(path, { method = 'GET', body } = {}) {
+  const requestId = method === 'GET' ? undefined : newId();
   let res;
   try {
     res = await fetch(path, {
       method,
-      headers: headers(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      headers: headers({ ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(requestId ? { 'X-Request-Id': requestId } : {}) }),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: 'no-store',
     });
   } catch {
+    if (requestId) return lost(path, requestId);
     throw new ApiError('Can’t reach the PC.', 0, 'offline');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error || `The PC answered ${res.status}.`, res.status, data.code);
+  if (!res.ok) throw new ApiError(data.error || `The PC answered ${res.status}.`, res.status, data.code, data.requestId);
   return data;
 }
 

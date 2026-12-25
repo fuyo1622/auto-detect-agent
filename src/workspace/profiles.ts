@@ -3,22 +3,33 @@
 // isolated config folder of its own (a separate CODEX_HOME / CLAUDE_CONFIG_DIR with its own login).
 import fs from 'node:fs';
 import path from 'node:path';
-import { PROVIDERS } from './providers.ts';
+import { isCli, PROVIDERS } from './providers.ts';
 import { newId, type Repo } from './repo.ts';
 import type { BillingType, Profile, ProfileSettings, ProviderId } from './types.ts';
 import { PROVIDER_IDS } from './types.ts';
 
 /** Environment variables that switch a CLI to metered API billing. Removed for subscription profiles. */
-const API_KEY_ENV: Record<'codex' | 'claude-code', string[]> = {
+const API_KEY_ENV: Partial<Record<ProviderId, string[]>> = {
   codex: ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'],
   'claude-code': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'],
+  // Antigravity takes a Gemini API key or a Google Cloud project from its environment.
+  antigravity: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION'],
 };
 
-/** First run: one profile per CLI provider, using the login that CLI already has. API profiles are added by the user. */
+/** The variable that gives a CLI another config folder, for the providers whose login can be isolated. */
+const CONFIG_DIR_ENV: Partial<Record<ProviderId, string>> = { codex: 'CODEX_HOME', 'claude-code': 'CLAUDE_CONFIG_DIR' };
+
+/**
+ * One profile per CLI provider, using the login that CLI already has. API profiles are added by the user.
+ * A provider that a newer version added gets its profile once, at the first start of that version; a profile the user
+ * removed doesn't come back.
+ */
 export function seedProfiles(repo: Repo): void {
-  if (repo.getSetting('profilesSeeded', false)) return;
+  const seeded = repo.getSetting<ProviderId[]>('seededProviders', repo.getSetting('profilesSeeded', false) ? ['codex', 'claude-code'] : []);
+  const missing = PROVIDER_IDS.filter((id) => isCli(id) && !seeded.includes(id));
+  if (!missing.length) return;
   repo.tx(() => {
-    for (const id of ['codex', 'claude-code'] as const) {
+    for (const id of missing) {
       const def = PROVIDERS[id];
       repo.createProfile({
         providerId: id,
@@ -28,10 +39,11 @@ export function seedProfiles(repo: Repo): void {
         billingType: def.billingType,
         settings: {},
         enabled: true,
-        isDefault: true,
+        isDefault: !repo.listProfiles().some((p) => p.providerId === id && p.isDefault),
       });
     }
     repo.setSetting('profilesSeeded', true);
+    repo.setSetting('seededProviders', [...seeded, ...missing]);
   });
 }
 
@@ -53,10 +65,11 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
   if (!name) throw new Error('Give the profile a name.');
   const id = newId();
   let configDir: string | undefined;
-  const cli = input.providerId === 'codex' || input.providerId === 'claude-code';
+  const cli = isCli(input.providerId);
   if (cli && input.isolated) {
+    if (!def.isolatedLogin) throw new Error(def.isolationNote ?? `${def.name} profiles can’t have a login of their own.`);
     configDir = path.join(profilesDir, id);
-    prepareConfigDir(input.providerId as 'codex' | 'claude-code', configDir);
+    prepareConfigDir(input.providerId, configDir);
   }
   const account = input.accountName?.trim()
     ? repo.createAccount({ providerId: input.providerId, displayName: input.accountName.trim().slice(0, 80), subscription: input.subscription?.trim().slice(0, 60) || undefined })
@@ -84,7 +97,7 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
  * A new, empty config folder for an isolated profile. For Codex, credentials are forced into a file inside it
  * (cli_auth_credentials_store = "file"), so they can't land in the shared OS keyring next to another account's.
  */
-export function prepareConfigDir(provider: 'codex' | 'claude-code', dir: string): void {
+export function prepareConfigDir(provider: ProviderId, dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
   if (provider === 'codex') {
     const toml = path.join(dir, 'config.toml');
@@ -95,11 +108,10 @@ export function prepareConfigDir(provider: 'codex' | 'claude-code', dir: string)
 /** The environment a profile's CLI runs with: its own config folder, and no API keys unless it is a metered profile. */
 export function profileEnv(profile: Profile, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
-  if (profile.providerId === 'codex' || profile.providerId === 'claude-code') {
-    if (profile.billingType === 'subscription') for (const k of API_KEY_ENV[profile.providerId]) delete env[k];
-    // Without an isolated folder the CLI's own setting (or default) is used untouched.
-    if (profile.configDir) env[profile.providerId === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR'] = profile.configDir;
-  }
+  if (profile.billingType === 'subscription') for (const k of API_KEY_ENV[profile.providerId] ?? []) delete env[k];
+  // Without an isolated folder the CLI's own setting (or default) is used untouched.
+  const dirVar = CONFIG_DIR_ENV[profile.providerId];
+  if (dirVar && profile.configDir) env[dirVar] = profile.configDir;
   return env;
 }
 

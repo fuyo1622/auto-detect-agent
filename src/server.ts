@@ -14,6 +14,10 @@ import type { Notifier } from './notify.ts';
 import type { Pairing } from './pairing.ts';
 import type { Device, Store } from './store.ts';
 import type { Tailscale } from './tailscale.ts';
+import type { Workspace } from './workspace/service.ts';
+import { remoteOp } from './hosts/allowlist.ts';
+import { cleanName } from './hosts/identity.ts';
+import { HOST_CAPABILITIES } from './hosts/manager.ts';
 import { HttpError, readJson, readRaw, type Ctx, type Handler, type Route } from './http-util.ts';
 import {
   AGENT_IDS,
@@ -45,7 +49,7 @@ export interface ServerDeps {
   /** Checks, or turns on or off, starting at sign-in. Missing when this is not the installed copy. */
   startAtSignIn?: (on?: boolean) => Promise<boolean>;
   /** The AI workspace's routes (chat, agents, profiles); missing when it could not start. */
-  workspace?: { routes(): Route[]; close(): Promise<void> | void };
+  workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note'>;
 }
 
 const SESSION_ACTIONS = new Set<SessionAction>(['reconnect', 'resume', 'restart-app', 'start-app', 'dismiss']);
@@ -74,7 +78,8 @@ export class Servers {
   private readonly d: ServerDeps;
   private readonly phone: http.Server;
   private readonly admin: http.Server;
-  private readonly clients = new Set<http.ServerResponse>();
+  /** Open event streams, and the paired device each belongs to. */
+  private readonly clients = new Map<http.ServerResponse, string | undefined>();
   private readonly heartbeat: NodeJS.Timeout;
   private broadcastTimer: NodeJS.Timeout | undefined;
   private lastBroadcast = 0;
@@ -86,7 +91,7 @@ export class Servers {
     this.phone = http.createServer((req, res) => void this.handle(req, res, false));
     this.admin = http.createServer((req, res) => void this.handle(req, res, true));
     this.heartbeat = setInterval(() => {
-      for (const res of this.clients) res.write(`: ping ${Date.now()}\n\n`);
+      for (const res of this.clients.keys()) res.write(`: ping ${Date.now()}\n\n`);
     }, 15000);
   }
 
@@ -99,7 +104,7 @@ export class Servers {
   /** Stops listening at once; the promise settles once the workspace has saved what was running. */
   close(): Promise<void> {
     clearInterval(this.heartbeat);
-    for (const res of this.clients) res.end();
+    for (const res of this.clients.keys()) res.end();
     const ws = this.d.workspace?.close();
     this.phone.close();
     this.admin.close();
@@ -115,7 +120,7 @@ export class Servers {
       this.lastBroadcast = Date.now();
       if (!this.clients.size) return;
       const data = `event: state\ndata: ${JSON.stringify(this.state())}\n\n`;
-      for (const res of this.clients) res.write(data);
+      for (const res of this.clients.keys()) res.write(data);
     }, wait);
   }
 
@@ -192,13 +197,16 @@ export class Servers {
       const auth = String(req.headers.authorization ?? '');
       device = this.d.pairing.authenticate(auth.startsWith('Bearer ') ? auth.slice(7).trim() : undefined);
       if (!device) throw new HttpError(401, 'This phone is not paired. Pair it again from the PC.');
+      // Another computer gets the operations in the allowlist and nothing else, whatever a route's own scope says.
+      if (device.kind === 'desktop' && !remoteOp(method, url.pathname)) throw new HttpError(403, 'That can only be done on the computer itself.', 'not_remote');
     }
     if (route.scope === 'admin' && !admin) throw new HttpError(404, 'Not found');
     if (route.scope === 'device' && !device) throw new HttpError(400, 'Only a paired phone can do this.');
 
     const body = method === 'GET' || method === 'HEAD' ? undefined : route.raw ? await readRaw(req, route.raw) : await readJson(req, route.json);
-    const ctx: Ctx = { req, res, url, admin, device, params, body, who: device?.name ?? 'PC' };
-    const out = await route.handler(ctx);
+    const ctx: Ctx = { req, res, url, admin, device, params, body, who: whoIs(req, device) };
+    const handle = async () => route.handler(ctx);
+    const out = this.d.workspace && route.scope !== 'public' ? await this.d.workspace.once(ctx, handle) : await handle();
     if (out !== undefined && !res.headersSent) sendJson(res, 200, out);
   }
 
@@ -208,8 +216,24 @@ export class Servers {
     return [
       r('POST', /^\/api\/pair$/, 'public', (c) => {
         if (c.admin) throw new HttpError(400, 'Pair from the phone.');
-        const result = d.pairing.redeem(String(c.body?.code ?? ''), String(c.body?.name ?? ''), c.req.headers['user-agent']);
-        if ('error' in result) throw new HttpError(403, result.error);
+        let desktop: { installationId: string } | undefined;
+        if (c.body?.kind === 'desktop') {
+          const id = String(c.body.installationId ?? '');
+          if (!/^[0-9a-f-]{36}$/.test(id)) throw new HttpError(400, 'That computer did not say who it is.');
+          if (!d.workspace) throw new HttpError(503, 'The workspace is not running on this computer.');
+          // Checked before the code is used up.
+          if (id === d.workspace.identity.id) throw new HttpError(409, 'A computer can’t be paired with itself.', 'self');
+          desktop = { installationId: id };
+        }
+        const result = d.pairing.redeem(String(c.body?.code ?? ''), desktop ? cleanName(c.body?.name) : String(c.body?.name ?? ''), c.req.headers['user-agent'], desktop);
+        const kind = desktop ? 'desktop' : 'phone';
+        if ('error' in result) {
+          if (!result.locked) d.workspace?.note({ name: cleanName(c.body?.name) || 'Unknown device', kind }, 'device.pair', 'refused (wrong or old code)');
+          throw new HttpError(403, result.error, 'bad_code');
+        }
+        d.workspace?.note({ id: result.device.id, name: result.device.name, kind }, 'device.pair', 'ok');
+        // Pairing the same computer again replaces its earlier access.
+        if (desktop) for (const old of d.store.data.devices.filter((x) => x.installationId === desktop.installationId && x.id !== result.device.id)) this.revoke(old.id);
         d.log.info('paired a new device:', result.device.name);
         return { token: result.token, device: publicDevice(result.device) };
       }),
@@ -218,7 +242,16 @@ export class Servers {
         device: c.device ? publicDevice(c.device) : undefined,
         host: os.hostname(),
         version: d.version,
+        platform: `${os.platform()} ${os.release()}`,
+        capabilities: d.workspace ? HOST_CAPABILITIES : [],
       })),
+      // Who is this? Asked by another computer before pairing and before every connection. Says nothing about accounts.
+      r('GET', /^\/api\/host\/identity$/, 'public', (c) => {
+        const nonce = c.url.searchParams.get('nonce') ?? '';
+        if (!/^[\w-]{16,64}$/.test(nonce)) throw new HttpError(400, 'Bad nonce');
+        if (!d.workspace) throw new HttpError(503, 'The workspace is not running on this computer.');
+        return d.workspace.identity.answer(nonce);
+      }),
       r('GET', /^\/api\/state$/, 'any', () => this.state()),
       r('GET', /^\/api\/events$/, 'any', (c) => this.openStream(c)),
       r('POST', /^\/api\/sessions\/([^/]+)\/([a-z-]+)$/, 'any', async (c) => {
@@ -305,7 +338,7 @@ export class Servers {
         return result;
       }),
       r('POST', /^\/api\/device\/unpair$/, 'device', (c) => {
-        d.pairing.revoke(c.device!.id);
+        this.revoke(c.device!.id);
         return { ok: true };
       }),
       r('GET', /^\/api\/summary$/, 'admin', () => this.summary()),
@@ -313,8 +346,20 @@ export class Servers {
       r('POST', /^\/api\/admin\/pairing$/, 'admin', () => this.pairingInfo(true)),
       r('GET', /^\/api\/admin\/devices$/, 'admin', () => d.store.data.devices.map(publicDevice)),
       r('DELETE', /^\/api\/admin\/devices\/([^/]+)$/, 'admin', (c) => {
-        if (!d.pairing.revoke(c.params[0])) throw new HttpError(404, 'No such device');
+        if (!this.revoke(c.params[0])) throw new HttpError(404, 'No such device');
         return { ok: true };
+      }),
+      r('PATCH', /^\/api\/admin\/devices\/([^/]+)$/, 'admin', (c) => {
+        const dev = d.store.data.devices.find((x) => x.id === c.params[0]);
+        if (!dev) throw new HttpError(404, 'No such device');
+        if (typeof c.body?.hosts === 'boolean') {
+          if (dev.kind === 'desktop') throw new HttpError(400, 'Another computer can’t use this PC to reach further computers.');
+          dev.hosts = c.body.hosts || undefined;
+        }
+        d.store.saveNow();
+        this.d.workspace?.hosts.changed(); // among the events it gets when its stream starts again, now with the new rights
+        this.d.workspace?.dropDevice(dev.id);
+        return publicDevice(dev);
       }),
       r('GET', /^\/api\/admin\/start-at-sign-in$/, 'admin', async () => ({
         available: !!d.startAtSignIn,
@@ -348,9 +393,19 @@ export class Servers {
       'X-Accel-Buffering': 'no',
     });
     res.write(`retry: 3000\n\nevent: state\ndata: ${JSON.stringify(this.state())}\n\n`);
-    this.clients.add(res);
+    this.clients.set(res, c.device?.id);
     req.on('close', () => this.clients.delete(res));
     return undefined;
+  }
+
+  /** Takes a device's access away at once: its token, and the event streams it has open. */
+  private revoke(id: string): boolean {
+    const gone = this.d.store.data.devices.find((x) => x.id === id);
+    const ok = this.d.pairing.revoke(id);
+    if (gone && ok) this.d.workspace?.note({ id, name: gone.name, kind: gone.kind ?? 'phone' }, 'device.remove', 'ok');
+    for (const [res, device] of this.clients) if (device === id) res.end();
+    this.d.workspace?.dropDevice(id);
+    return ok;
   }
 
   private summary() {
@@ -406,8 +461,21 @@ function decodePart(s: string): string {
   }
 }
 
+/** Who asks, for messages and logs. A paired computer may add which of its own devices it asks for; that is only a label. */
+function whoIs(req: http.IncomingMessage, device: Device | undefined): string {
+  if (!device) return 'PC';
+  if (device.kind !== 'desktop') return device.name;
+  let actor = '';
+  try {
+    actor = cleanName(decodeURIComponent(String(req.headers['x-agent-actor'] ?? '')));
+  } catch {
+    /* no label then */
+  }
+  return actor && actor !== 'PC' ? `${actor} via ${device.name}` : device.name;
+}
+
 function publicDevice(d: Device) {
-  return { id: d.id, name: d.name, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, prefs: d.push?.prefs };
+  return { id: d.id, name: d.name, kind: d.kind ?? 'phone', hosts: !!d.hosts, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, prefs: d.push?.prefs };
 }
 
 function pickPrefs(p: any) {

@@ -58,6 +58,8 @@ export interface Config {
     helperSource: string;
     helperExe: string;
     trayScript: string;
+    /** The app's own window. Empty: open the page in the default browser instead. */
+    windowExe: string;
     claudeHome: string;
     /** Claude Code's main settings file (its list of projects). */
     claudeJson: string;
@@ -101,6 +103,7 @@ export function loadConfig(file = path.resolve(HOME, process.env.AGENT_MONITOR_C
     helperSource: PACKAGED ? '' : path.join(ROOT, 'helper', 'ProcHelper.cs'),
     helperExe: PACKAGED ? path.join(app, 'proc-helper.exe') : path.join(ROOT, 'bin', 'proc-helper.exe'),
     trayScript: PACKAGED ? path.join(app, 'tray.ps1') : path.join(ROOT, 'scripts', 'tray.ps1'),
+    windowExe: path.join(PACKAGED ? app : path.join(ROOT, 'bin'), 'window', 'AgentMonitorApp.exe'), // from source: npm run window
     claudeHome: process.env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'),
     claudeJson: process.env.CLAUDE_CONFIG_DIR ? path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(home, '.claude.json'),
     claudeAppData: path.join(appData, 'Claude'),

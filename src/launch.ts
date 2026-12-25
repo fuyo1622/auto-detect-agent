@@ -13,9 +13,9 @@ export interface CliResult {
   stillRunning?: boolean;
 }
 
-export function runCli(file: string, args: string[], timeoutMs = 60000): Promise<CliResult> {
+export function runCli(file: string, args: string[], timeoutMs = 60000, env?: NodeJS.ProcessEnv): Promise<CliResult> {
   return new Promise((resolve) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(file, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, ...(env ? { env } : {}) }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { code?: number | string }) | null;
       resolve({
         code: e ? (typeof e.code === 'number' ? e.code : null) : 0,

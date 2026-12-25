@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { AdapterError, type AccountStatus, type AgentAdapter, type RunInput, type RunResult } from '../src/workspace/adapters/types.ts';
 import { openDb } from '../src/workspace/db.ts';
-import { Engine, WorkspaceError, type NotifyPayload, type WsEvent } from '../src/workspace/engine.ts';
+import { buildReplay } from '../src/workspace/handoff.ts';
+import { Engine, EventBus, WorkspaceError, type NotifyPayload, type WsEvent } from '../src/workspace/engine.ts';
 import { createProfile } from '../src/workspace/profiles.ts';
 import { PROVIDERS } from '../src/workspace/providers.ts';
 import { Repo } from '../src/workspace/repo.ts';
@@ -91,6 +92,11 @@ function setup(t: test.TestContext, file = ':memory:') {
   return { dir, repo, engine, codex, claude, api, notes, events, project, codexProfile, claudeProfile, apiProfile };
 }
 
+/** An adapter whose native sessions keep the mode they were started in, like Antigravity's. */
+class ModeBoundAdapter extends FakeAdapter {
+  readonly modeBound = true;
+}
+
 const PC = { admin: true, name: 'PC' };
 const PHONE = { admin: false, name: 'iPhone' };
 
@@ -152,13 +158,60 @@ test('chat mode declines tool approvals without asking; agent mode asks and wait
   assert.ok(s.notes.some((n) => n.kind === 'approval'));
   assert.throws(() => s.engine.decidePermission(agent.id, perm.id, 'yes please', PHONE), WorkspaceError);
   s.engine.decidePermission(agent.id, perm.id, 'allow', PHONE);
-  assert.throws(() => s.engine.decidePermission(agent.id, perm.id, 'allow', PHONE), /no longer waiting/);
+  assert.throws(() => s.engine.decidePermission(agent.id, perm.id, 'deny', PC), /Already answered: allowed from iPhone/);
+  assert.throws(() => s.engine.decidePermission(agent.id, 'made-up', 'allow', PC), /no longer waiting/);
   await done(s.engine, agent.id);
   const out = s.repo.listMessages(agent.id)[1];
   assert.ok(out.content.some((b) => b.type === 'permission' && b.state === 'allowed' && b.decision === 'allow'));
   assert.ok(out.content.some((b) => b.type === 'text' && b.text === 'decision=allow'));
   const log = s.repo.db.prepare('select decision, decided_by from permission_log').all() as any[];
   assert.deepEqual(log.map((r) => [r.decision, r.decided_by]), [['allow', 'iPhone']]);
+});
+
+test('opening a conversation in the middle of a reply shows all of it so far, and the event number to go on from', async (t) => {
+  const s = setup(t);
+  let go!: () => void;
+  s.codex.script = async (i) => {
+    i.emit({ type: 'message.started', model: 'fake-model' });
+    i.emit({ type: 'message.delta', text: 'one ' });
+    await new Promise<void>((r) => (go = r));
+    i.emit({ type: 'message.delta', text: 'two' });
+    i.emit({ type: 'message.completed' });
+    return { status: 'completed' };
+  };
+  const conv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  await s.engine.send(conv.id, { text: 'count' }, PC);
+  await waitFor(() => s.events.some((e) => e.type === 'message.delta'));
+  // Taken together, as the server does: what is shown, and everything after it.
+  const seq = s.engine.bus.lastSeq;
+  const shown = (s.engine.messages(conv.id)[1].content[0] as any).text;
+  assert.equal(shown, 'one ');
+  go();
+  await done(s.engine, conv.id);
+  const later = s.engine.bus.since(seq)!.filter((e) => e.type === 'message.delta').map((e: any) => e.text ?? e.delta).join('');
+  assert.equal(shown + later, (s.repo.listMessages(conv.id)[1].content[0] as any).text, 'nothing missing, nothing twice');
+});
+
+test('events passed on from other computers are kept up to a size, and a client that missed too much is told', () => {
+  const bus = new EventBus(5000, 1000);
+  for (let i = 0; i < 10; i++) bus.publish('remote', { i }, 300);
+  assert.deepEqual(bus.since(7)!.map((e) => e.seq), [8, 9, 10]);
+  assert.equal(bus.since(3), undefined, 'reload instead');
+  bus.publish('remote', { big: true }, 5000);
+  assert.deepEqual(bus.since(10)!.map((e) => e.seq), [11], 'the newest one stays, however large');
+  bus.publish('local');
+  assert.deepEqual(bus.since(11)!.map((e) => e.seq), [12]);
+});
+
+test('deleting a conversation also forgets the answers kept for repeated requests', async (t) => {
+  const s = setup(t);
+  const conv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const id = '11111111-1111-4111-8111-111111111111';
+  s.repo.startRequest('pc', id, `POST /api/ws/conversations/${conv.id}/messages`);
+  s.repo.finishRequest('pc', id, 'done', 200, JSON.stringify({ conversationId: conv.id, text: 'private words' }));
+  assert.equal(s.repo.deleteConversation(conv.id), true);
+  const kept = s.repo.getRequest('pc', id)!;
+  assert.deepEqual([kept.state, kept.result], ['done', undefined], 'still known as done, so it can’t run again');
 });
 
 test('interrupt stops the run, expires a pending approval and keeps what arrived', async (t) => {
@@ -314,6 +367,43 @@ test('switching profile needs consent, sends exactly the previewed text once, an
   assert.ok(s.repo.latestCheckpoint(task.id));
 });
 
+test('an early Chinese limit and a pin survive more than 20 messages, in checkpoints and in cut transcripts', async (t) => {
+  const s = setup(t);
+  const conv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const limit = '不能修改資料庫，也不要使用付費功能。';
+  await s.engine.send(conv.id, { text: `幫我整理這個專案。${limit}` }, PC);
+  await done(s.engine, conv.id);
+  for (let i = 0; i < 14; i++) {
+    await s.engine.send(conv.id, { text: `第 ${i + 1} 步：please continue with part ${i + 1}` }, PC);
+    await done(s.engine, conv.id);
+  }
+  assert.ok(s.repo.listMessages(conv.id).length > 20);
+  const pin = s.engine.addPin(conv.id, '回覆一律用繁體中文');
+  assert.equal(s.engine.addPin(conv.id, '回覆一律用繁體中文').id, pin.id, 'the same pin is kept once');
+  assert.throws(() => s.engine.addPin(conv.id, '  '), (e: any) => e.code === 'empty');
+
+  const preview = await s.engine.previewSwitch(conv.id, s.claudeProfile.id);
+  assert.equal(preview.strategy, 'checkpoint', 'the default for a long conversation');
+  assert.ok(preview.checkpoint!.constraints.includes(limit));
+  assert.deepEqual(preview.checkpoint!.pinned, ['回覆一律用繁體中文']);
+  assert.ok(preview.checkpoint!.requirements[0].startsWith('幫我整理這個專案'), 'the first request is kept too');
+  await s.engine.switchProfile(conv.id, { toProfileId: s.claudeProfile.id, strategy: 'checkpoint', confirm: true }, PC);
+  await s.engine.send(conv.id, { text: '繼續' }, PC);
+  await done(s.engine, conv.id);
+  assert.ok(s.claude.runs[0].text.includes(limit) && s.claude.runs[0].text.includes('回覆一律用繁體中文'), 'it really reaches the next model');
+
+  // A transcript that has to be cut keeps both as well.
+  const cut = buildReplay(s.repo.listMessages(conv.id), ['回覆一律用繁體中文'], 200);
+  assert.ok(cut.includes(limit) && cut.startsWith('Pinned by the user'));
+  assert.ok(!buildReplay(s.repo.listMessages(conv.id)).includes('Limits the user set earlier'), 'nothing extra when it all fits');
+
+  assert.equal(s.engine.removePin(conv.id, pin.id), true);
+  assert.equal(s.engine.removePin(conv.id, pin.id), false);
+  s.engine.addPin(conv.id, 'x');
+  s.engine.deleteConversation(conv.id);
+  assert.deepEqual(s.repo.listPins(conv.id), [], 'pins go with the conversation');
+});
+
 test('a lost native session is replaced once, seeded with the conversation so far', async (t) => {
   const s = setup(t);
   const conv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
@@ -403,4 +493,63 @@ test('images are checked: real image bytes only, and only for providers that tak
   await s.engine.send(codexConv.id, { text: 'look', attachmentIds: [a.id] }, PC);
   await done(s.engine, codexConv.id);
   assert.equal(s.codex.runs[0].images.length, 1);
+});
+
+test('two messages at the same moment start one turn; a late Stop only hits the reply it was meant for', async (t) => {
+  const s = setup(t);
+  // The account check is where the first request waits while the second one arrives.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  s.codex.status = async () => (await gate, s.codex.statusValue);
+  const conv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const both = Promise.allSettled([s.engine.send(conv.id, { text: 'one' }, PC), s.engine.send(conv.id, { text: 'two' }, PHONE), s.engine.retry(conv.id, PC)]);
+  assert.throws(() => s.engine.setMode(conv.id, { mode: 'chat' }, PC), /Wait for the reply/);
+  release();
+  const r = await both;
+  assert.deepEqual(r.map((x) => x.status), ['fulfilled', 'rejected', 'rejected']);
+  await done(s.engine, conv.id);
+  assert.deepEqual(s.repo.listMessages(conv.id).map((m) => m.role), ['user', 'assistant']);
+
+  s.codex.script = (i) => new Promise((res) => i.signal.addEventListener('abort', () => res({ status: 'interrupted' })));
+  const first = s.repo.listMessages(conv.id)[1];
+  const { assistantMessage } = await s.engine.send(conv.id, { text: 'three' }, PC);
+  assert.equal(s.engine.interrupt(conv.id, first.id), false);
+  assert.equal(s.engine.isRunning(conv.id), true);
+  assert.equal(s.engine.interrupt(conv.id, assistantMessage.id), true);
+  await done(s.engine, conv.id);
+});
+
+test('a provider whose sessions keep their mode gets a new session, with the text so far, when the mode or folder changes', async (t) => {
+  const s = setup(t);
+  const agy = new ModeBoundAdapter('antigravity');
+  let n = 0;
+  agy.script = async (i) => {
+    const id = i.nativeSessionId ?? `agy-${++n}`;
+    if (!i.nativeSessionId) i.emit({ type: 'session.created', nativeSessionId: id });
+    i.emit({ type: 'message.delta', text: `Answer in ${i.mode}` });
+    return { status: 'completed', nativeSessionId: id };
+  };
+  (s.engine as any).d.adapters.antigravity = agy;
+  const profile = createProfile(s.repo, path.join(s.dir, 'profiles'), { providerId: 'antigravity', displayName: 'Antigravity' });
+  assert.throws(() => createProfile(s.repo, path.join(s.dir, 'profiles'), { providerId: 'antigravity', displayName: 'Second', isolated: true }), /one login per Windows user/);
+  const conv = s.engine.createConversation({ profileId: profile.id }, PC);
+  const say = async (text: string) => {
+    await s.engine.send(conv.id, { text }, PC);
+    await done(s.engine, conv.id);
+    return agy.runs.at(-1)!;
+  };
+  await say('Plan it');
+  assert.equal((await say('More')).nativeSessionId, 'agy-1');
+  s.engine.setMode(conv.id, { mode: 'agent', workingDir: s.project, confirm: true }, PC);
+  const moved = await say('Do it');
+  assert.equal(moved.nativeSessionId, undefined, 'the chat session is not reused with tools');
+  assert.match(moved.text, /Plan it[\s\S]*Answer in chat[\s\S]*Do it$/);
+  assert.equal((await say('Go on')).nativeSessionId, 'agy-2');
+  const other = path.join(s.dir, 'other');
+  fs.mkdirSync(other);
+  s.engine.setMode(conv.id, { mode: 'agent', workingDir: other, confirm: true }, PC);
+  assert.equal((await say('Here')).nativeSessionId, undefined, 'nor in another folder');
+  s.engine.setMode(conv.id, { mode: 'chat' }, PC);
+  assert.equal((await say('Back')).nativeSessionId, undefined);
+  assert.equal((await say('Again')).nativeSessionId, 'agy-4');
 });

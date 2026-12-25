@@ -7,8 +7,8 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-24, version 0.6.0. `npm test`: 216/216. `npm run e2e:workspace:exe`: 41/41.
-`npm run e2e:exe`: 40/40. On a very busy PC some tests time out; run them again alone before looking for a bug.
+Last updated 2026-12-25, version 0.8.0. `npm test`: 270/270. `npm run e2e:workspace:exe`: 41/41.
+`npm run e2e:hosts:exe`: 43/43. `npm run e2e:window:exe`: 27/27. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug.
 
 ## Phase A — Foundation
 
@@ -85,10 +85,15 @@ Last updated 2026-12-24, version 0.6.0. `npm test`: 216/216. `npm run e2e:worksp
 | | Item | Evidence |
 |---|---|---|
 | [~] | Program updates from the app: installed and newest version, Update with confirmation (PC only), new models without a restart | U, B with a stand-in updater. Real versions looked up 2026-12-24; `codex update` run for real in a terminal, the others not |
+| [x] | Antigravity as a workspace provider through ACP (0.7.0) | U, B, L 2026-12-24 |
+| [~] | Several computers: pairing, remote conversations, approvals, reconnecting, moving a conversation (0.7.0) | U, B with two installations on one PC. Not on two physical computers |
+| [x] | Limits in Chinese and pinned requirements survive handoffs (0.7.0) | U, B |
+| [x] | The app opens in a window of its own instead of the browser (0.8.0) | U, `npm run e2e:window:exe` with the real web view. Not tried on Windows 10 |
 
 ## Still to verify (needs the user)
 
 1. Claude Code live: renew the login (`claude auth login`), then send one chat turn and one agent turn.
 2. API providers live: put a key in a profile, allow API usage, send one short message (paid).
 3. A second Codex or Claude Code login in an isolated profile.
-4. The PWA on the iPhone: open the workspace, send a message, answer an approval from a push notification.
+4. Two physical computers over Tailscale: pair them, send a message, answer an approval.
+5. The PWA on the iPhone: open the workspace, send a message, answer an approval from a push notification.

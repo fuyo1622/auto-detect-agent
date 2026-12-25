@@ -25,10 +25,12 @@ A **session** (`agent_sessions`) is one provider-side context inside a conversat
 Code session id, or a range of messages for stateless API providers. A conversation has at most one open session.
 Switching profile closes it and opens a new one.
 
-- **Native resume.** Codex (`thread/resume`) and Claude Code (`--resume`) keep their own context. Each turn sends
+- **Native resume.** Codex (`thread/resume`), Claude Code (`--resume`) and Antigravity (`session/resume`) keep their own context. Each turn sends
   only the new message.
 - **Stateless.** API providers get the messages of the current session as history on every turn (failed replies
   left out, turns made to alternate).
+- **Mode bound to the session.** An Antigravity session keeps the mode it was started in. Switching between chat and
+  agent mode therefore starts a new one with the conversation so far, and a notice says so.
 - **Lost session.** If the provider no longer knows the session (Codex forgot the thread, Claude Code says "No
   conversation found"), one new session is started on the same profile, seeded with the conversation so far, and
   the reply says so.
@@ -66,7 +68,8 @@ first). It is shown in the side panel's **Task** tab and used for `checkpoint` h
 | Field | Source |
 |---|---|
 | Objective | the task |
-| Requirements, constraints | sentences in the user's messages ("must", "never", "only", …) |
+| Pinned by the user | what the user marked with **Keep in mind…**; always carried over, word for word |
+| Requirements, constraints | sentences in **all** of the user's messages that set a limit, in Chinese or English (「不能」「不要」「必須」「只能」, "must", "never", "only", …), word for word |
 | Decisions made | permission answers (allowed, denied) |
 | Completed work | tool calls that completed |
 | Failed attempts | declined steps (what they were), failed ones (with their last output line), error blocks |
@@ -75,6 +78,13 @@ first). It is shown in the side panel's **Task** tab and used for `checkpoint` h
 | Git state | branch, last commit, changed files |
 | Test results | commands that look like test runs (`npm test`, `pytest`, `go test`, …) and their exit code |
 | Next action | a plain instruction to continue from here |
+
+Limits are looked for in the whole conversation, not only in its latest part. Up to 60 of them (12,000 characters)
+are kept in their order; prohibitions go before softer wishes when there are too many, and what is left out is counted. The `replay` text does the same when older
+messages have to be cut: it starts with the pins, the limits from the part that was cut, and the first request. Before
+0.7.0 only English was recognized, and an early limit could get lost after about 20 messages.
+
+**Pins** are the sure way: **Keep in mind…** under a message, or the **Task** tab. They are kept until you remove them.
 
 The checkpoint is built from what the workspace saw. It is not a summary written by a model, so building one costs
 nothing and sends nothing anywhere.
@@ -87,18 +97,34 @@ nothing and sends nothing anywhere.
 | Commands and file changes | off; any approval request is declined automatically | asks first, by default for everything not read-only |
 | Codex | `read-only` sandbox | `workspace-write` limited to the folder, no network |
 | Claude Code | no tools, no MCP servers | its tools, with approvals through the workspace |
+| Antigravity | an agent without tools, plus deny rules | asks for everything; reads inside the folder are allowed by the workspace |
 
 Moving a conversation from chat to agent keeps it: same conversation, same provider session, the history stays. It
 needs the folder and an explicit confirmation (`confirm: true`), and a notice in the conversation records the change.
 The sandbox and approval settings go with every turn (Codex gets them in each `turn/start`, Claude Code at each
 process start), so the next turn already runs with the new permissions. Moving back to chat takes them away again.
 
+## Moving to another computer
+
+**… → Move to another computer** (when another host is paired). Never automatic:
+
+1. Pick the computer, the profile there, the mode and, for agent mode, a folder that computer already knows.
+2. The dialog shows exactly the text that will go: the recent conversation or the checkpoint, with pins and limits. It
+   can be edited.
+3. After the tick, a **new** conversation starts there. It is marked "Moved here", and the text goes to the agent with
+   your first message.
+4. The original stays as it was.
+
+Not sent: logins, tokens, API keys, cookies, files, uncommitted changes, environment variables, running programs, and
+pictures. If the work depends on uncommitted changes, commit and push them yourself first.
+
 ## Permissions
 
 An approval request becomes a `permission` block in the reply, the sidebar shows **Needs approval**, and a push
 notification goes to paired phones. Answers: **Allow once**, **Allow for this session** (with a second confirmation;
 Codex only), **Deny**. Stop, or the end of the turn, expires any unanswered request. Every answer is kept in
-`permission_log` with who answered (PC or the phone's name).
+`permission_log` with who answered (the PC, the phone, or the other computer). With several pages open, on one or
+several computers, the first answer counts; a later one is refused and the page shows what was decided.
 
 ## Background runs and reconnect
 

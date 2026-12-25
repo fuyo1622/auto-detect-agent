@@ -10,7 +10,7 @@ export function hashToken(token: string): string {
 }
 
 /**
- * Pairing: the PC shows a 6-digit code, the phone trades it for a long-lived token.
+ * Pairing: the PC shows a 6-digit code, the phone (or another computer) trades it for a long-lived token.
  * Only a hash of each token is stored.
  */
 export class Pairing {
@@ -34,25 +34,26 @@ export class Pairing {
     return { code: this.code.value, expiresAt: this.code.expiresAt };
   }
 
-  redeem(code: string, name: string, userAgent?: string): { token: string; device: Device } | { error: string } {
+  redeem(code: string, name: string, userAgent?: string, desktop?: { installationId: string }): { token: string; device: Device } | { error: string; locked?: boolean } {
     const now = Date.now();
     this.failures = this.failures.filter((t) => now - t < FAILURE_WINDOW_MS);
-    if (this.failures.length >= MAX_FAILURES) return { error: 'Too many wrong codes. Create a new code on the PC and wait a few minutes.' };
+    if (this.failures.length >= MAX_FAILURES) return { error: 'Too many wrong codes. Create a new code on the PC and wait a few minutes.', locked: true };
     const wanted = this.code;
     const given = String(code ?? '').replace(/\D/g, '');
     if (!wanted || wanted.expiresAt <= now || given.length !== 6 || !safeEqual(given, wanted.value)) {
       this.failures.push(now);
       return { error: 'That code is wrong or expired. Check the code on the PC.' };
     }
-    this.code = undefined; // one phone per code
+    this.code = undefined; // one device per code
     const token = crypto.randomBytes(32).toString('base64url');
     const device: Device = {
       id: crypto.randomUUID(),
-      name: (name || 'iPhone').slice(0, 60),
+      name: (name || (desktop ? 'Another computer' : 'iPhone')).slice(0, 60),
       tokenHash: hashToken(token),
       createdAt: now,
       lastSeenAt: now,
       userAgent: userAgent?.slice(0, 300),
+      ...(desktop ? { kind: 'desktop' as const, installationId: desktop.installationId } : {}),
     };
     this.store.data.devices.push(device);
     this.store.saveNow();

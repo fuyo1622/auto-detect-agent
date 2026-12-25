@@ -8,7 +8,9 @@ const PATTERNS: [RegExp, string][] = [
   [/\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}/g, 'sk-[redacted]'],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [redacted]'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, '[redacted-jwt]'],
-  [/\b(gh[pousr]_[A-Za-z0-9]{20,})/g, '[redacted-token]'],
+  [/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, '[redacted-token]'],
+  [/\bAIza[A-Za-z0-9_-]{30,}/g, '[redacted-google-key]'],
+  [/\bya29\.[A-Za-z0-9_-]{10,}/g, '[redacted-token]'],
   [/("?(?:api[_-]?key|access_token|refresh_token|password|secret)"?\s*[:=]\s*)"[^"]{4,}"/gi, '$1"[redacted]"'],
 ];
 

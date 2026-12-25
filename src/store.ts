@@ -9,6 +9,12 @@ export interface Device {
   createdAt: number;
   lastSeenAt: number;
   userAgent?: string;
+  /** Missing (paired before 0.7.0): a phone. A desktop is another Agent Monitor, limited to src/hosts/allowlist.ts. */
+  kind?: 'phone' | 'desktop';
+  /** Which installation a desktop is. */
+  installationId?: string;
+  /** This phone may also use the other computers this PC is paired with. Off unless turned on at the PC. */
+  hosts?: boolean;
   push?: { subscription: PushSubscription; prefs: NotifyPrefs; updatedAt: number };
 }
 

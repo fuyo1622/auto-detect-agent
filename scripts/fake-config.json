@@ -3,6 +3,15 @@
   "adminPort": 17451,
   "dryRun": true,
   "tray": false,
-  "paths": { "data": "data-fake" },
-  "agents": { "codex": { "command": "test/fixtures/fake-codex.mjs" } }
+  "paths": {
+    "data": "data-fake"
+  },
+  "agents": {
+    "codex": {
+      "command": "test/fixtures/fake-codex.mjs"
+    },
+    "antigravity": {
+      "command": "test/fixtures/fake-agy.mjs"
+    }
+  }
 }

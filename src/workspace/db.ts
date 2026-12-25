@@ -163,6 +163,58 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       );
     `,
   },
+  {
+    // The rows of this database belong to one host (settings.hostId); other hosts' data stays in their own databases.
+    version: 3,
+    name: 'hosts, repeated requests, audit log and pinned requirements',
+    sql: `
+      create table hosts (
+        id text primary key,
+        display_name text not null,
+        type text not null check (type in ('local', 'remote')),
+        endpoint text,
+        credential_ref text,
+        public_key text,
+        platform text,
+        app_version text,
+        protocol_version integer,
+        capabilities text not null default '[]',
+        last_seen_at integer,
+        created_at integer not null,
+        updated_at integer not null
+      );
+      create table request_log (
+        actor text not null,
+        id text not null,
+        op text not null,
+        state text not null,
+        http_status integer,
+        result text,
+        created_at integer not null,
+        finished_at integer,
+        primary key (actor, id)
+      );
+      create index request_log_at on request_log(created_at);
+      create table audit_log (
+        id integer primary key autoincrement,
+        at integer not null,
+        actor_id text,
+        actor_name text not null,
+        actor_kind text not null,
+        action text not null,
+        target text,
+        outcome text not null
+      );
+      create table pins (
+        id text primary key,
+        conversation_id text not null references conversations(id) on delete cascade,
+        text text not null,
+        message_id text,
+        created_at integer not null
+      );
+      create index pins_conv on pins(conversation_id, created_at);
+    `,
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
