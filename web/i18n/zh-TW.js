@@ -426,6 +426,7 @@ const ui = {
   'Toggle side panel (Ctrl+/)': '開關側邊面板（Ctrl+/）',
   'A local copy from your export file. It is not synced with {0}.': '來自你匯出檔案的本機副本，不會與 {0} 同步。',
   'Imported copy': '匯入的副本',
+  'Review what to share before continuing.': '繼續對話前，請確認要分享的內容。',
   'Agent mode in {0}. Click to go back to chat mode.': '代理模式，在 {0} 中執行。點一下可回到聊天模式。',
   'Chat mode: no commands, no file changes. Click to switch to agent mode.': '聊天模式：不執行指令，也不變更檔案。點一下可切換到代理模式。',
   'Agent · {0}': '代理 · {0}',

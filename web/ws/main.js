@@ -1194,12 +1194,16 @@ function draftKey() {
   return `ws.draft.${W.conv?.conversation.id ?? 'new'}`; // a new message keeps its text when another computer is chosen
 }
 
+function needsImportProfile() {
+  const conversation = W.conv?.conversation;
+  return conversation?.source.startsWith('import:') && !profileById(conversation.activeProfileId);
+}
+
 function composerHtml(isNew = false) {
   const c = W.conv?.conversation;
-  const p = profileById(c?.activeProfileId ?? W.newForm.profileId);
+  const p = needsImportProfile() ? undefined : profileById(c?.activeProfileId ?? W.newForm.profileId);
   const name = p?.displayName ?? tr('the assistant');
-  const disabled = c?.source?.startsWith('import:') && !c.activeProfileId ? '' : '';
-  return T`<form class="ws-composer" id="ws-composer" data-w-form="send" ${disabled}>
+  return T`<form class="ws-composer" id="ws-composer" data-w-form="send">
     <div id="ws-line-limits" class="ws-line-limits">${lineLimitsHtml()}</div>
     <div class="ws-attach-list" id="ws-attach-list">${attachHtml()}</div>
     <label class="ws-sr" for="ws-input">Message</label>
@@ -1218,6 +1222,8 @@ function levelOptions(levels, effort, line = (x) => x) {
 }
 
 function composerBarHtml(isNew = false) {
+  if (needsImportProfile()) return T`<span class="ws-muted ws-small ws-grow">Review what to share before continuing.</span>
+    <button type="button" class="ws-btn primary" data-w="switch">Choose a profile</button>`;
   const c = W.conv?.conversation;
   const pid = c?.activeProfileId ?? W.newForm.profileId;
   const p = profileById(pid);
@@ -1257,7 +1263,7 @@ function renderComposerBar() {
   if (el) el.innerHTML = composerBarHtml(!W.conv);
   paintLimits();
   const input = $('#ws-input');
-  const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
+  const p = needsImportProfile() ? undefined : profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
   if (input) input.placeholder = T`Message ${p?.displayName ?? tr('the assistant')}…`;
 }
 
@@ -1273,6 +1279,7 @@ function autosize(t) {
 }
 
 async function send() {
+  if (needsImportProfile()) return openSwitch();
   const input = $('#ws-input');
   const text = input.value.trim();
   if (!text) return;
@@ -1741,6 +1748,7 @@ function sideLimitsHtml() {
 
 /** The plan that answers here, above the message box where the sidebar is hidden. */
 function lineLimitsHtml() {
+  if (needsImportProfile()) return '';
   const c = W.conv?.conversation;
   const p = profileById(c?.activeProfileId ?? W.newForm.profileId);
   const snap = p && hasPlan(p) ? W.limits.get(p.id) : undefined;
@@ -2058,12 +2066,17 @@ async function openSwitch() {
 }
 
 async function refreshPreview(m, strategy) {
+  const request = Symbol();
+  m.previewRequest = request;
   m.preview = null;
   m.text = null;
   renderModal();
   try {
-    m.preview = await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff/preview`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy } });
+    const preview = await hapi(`/api/ws/conversations/${W.conv.conversation.id}/handoff/preview`, { method: 'POST', body: { toProfileId: m.toProfileId, strategy } });
+    if (m.previewRequest !== request) return;
+    m.preview = preview;
   } catch (e) {
+    if (W.modal !== m || m.previewRequest !== request) return;
     fail(e);
     closeModal();
     return;
@@ -2074,6 +2087,7 @@ async function refreshPreview(m, strategy) {
 async function switchGo(el) {
   const m = W.modal;
   const pv = m.preview;
+  if (!pv) return;
   const text = $('#ws-sw-text')?.value;
   if (pv.strategy !== 'native' && (pv.crossProvider || pv.crossAccount) && !$('#ws-sw-consent')?.checked) return toast(tr('Tick the box to confirm sending this content.'), 'warn');
   const { model, effort } = chosenLevel(W.models.get(m.toProfileId) ?? [], m.model, m.effort);
@@ -2890,6 +2904,7 @@ document.addEventListener('keydown', async (e) => {
 
 document.addEventListener('paste', async (e) => {
   if (e.target.id !== 'ws-input') return;
+  if (needsImportProfile()) return;
   const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));
   if (!files.length) return;
   const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);

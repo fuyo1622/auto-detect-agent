@@ -563,6 +563,17 @@ test('import: a ChatGPT export (zip) becomes local copies, once', async () => {
   const found = (await admin('GET', '/api/ws/conversations?q=Trip')).json.conversations;
   assert.equal(found.length, 1);
   assert.equal(found[0].source, 'import:chatgpt:chat-1');
+  const route = `/api/ws/conversations/${found[0].id}`;
+  const blocked = await admin('POST', `${route}/messages`, { text: 'continue' });
+  assert.equal(blocked.status, 400);
+  assert.match(blocked.json.error, /choose an agent/i);
+  const toProfileId = (await profileOf('codex')).id;
+  const preview = (await admin('POST', `${route}/handoff/preview`, { toProfileId })).json;
+  assert.match(preview.text, /Plan a trip/);
+  assert.match(preview.text, /Sure\./);
+  const handoff = await admin('POST', `${route}/handoff`, { toProfileId, strategy: preview.strategy, text: preview.text, confirm: true });
+  assert.equal(handoff.status, 200, handoff.text);
+  assert.equal((await conv(found[0].id)).conversation.activeProfileId, toProfileId);
   const bad = await request(ADMIN, 'POST', '/api/ws/import', { headers: { ...H, 'Content-Type': 'application/zip' }, raw: Buffer.from('not a zip') });
   assert.equal(bad.status, 400);
 });

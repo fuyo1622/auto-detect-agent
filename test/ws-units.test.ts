@@ -13,7 +13,7 @@ import { redact, redactText } from '../src/workspace/redact.ts';
 import { profileEnv } from '../src/workspace/profiles.ts';
 import { resetTime } from '../src/workspace/budget.ts';
 import { gitState } from '../src/workspace/git.ts';
-import { parseClaude, readZipEntries } from '../src/workspace/importers.ts';
+import { parseChatGPT, parseClaude, readZipEntries } from '../src/workspace/importers.ts';
 import { AnthropicAdapter } from '../src/workspace/adapters/anthropic.ts';
 import { OpenAICompatAdapter } from '../src/workspace/adapters/openai-compat.ts';
 import type { RunInput } from '../src/workspace/adapters/types.ts';
@@ -197,6 +197,22 @@ test('git: new files show in the diff with their content; binary, large and outs
 });
 
 // ---------------------------------------------------------------- import
+
+test('ChatGPT recovers the newest branch by mapping key when current_node is stale', () => {
+  const message = (parts: unknown, time: number) => ({
+    author: { role: 'assistant' }, content: { content_type: 'text', parts }, create_time: time,
+  });
+  const mapping = {
+    root: { message: message(['start'], 1) },
+    old: { parent: 'root', message: message(['old'], 2) },
+    malformed: { parent: 'root', message: message('broken', 5) },
+    latest: { parent: 'malformed', message: message(['latest'], 3) },
+    missing: null,
+  };
+  const [recovered, selected] = parseChatGPT([{ mapping, current_node: 'gone' }, { mapping, current_node: 'old' }]);
+  assert.deepEqual(recovered.messages.map((entry) => entry.text), ['start', 'latest']);
+  assert.deepEqual(selected.messages.map((entry) => entry.text), ['start', 'old']);
+});
 
 test('import: a Claude export keeps the active branch and text, and names attachments', () => {
   const list = [

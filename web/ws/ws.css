@@ -191,12 +191,13 @@ kbd { padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px;
 .ws-msgs { flex: 1; overflow-y: auto; min-height: 0; overflow-anchor: none; }
 .ws-msgs-inner { max-width: 860px; margin: 0 auto; padding: 14px 20px 24px; }
 .ws-msg { padding: 10px 0; }
-.ws-msg + .ws-msg { border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+.ws-msg.r-user { max-width: 85%; width: fit-content; margin-left: auto; }
+.ws-msg.r-user .ws-msg-actions { justify-content: flex-end; }
 .ws-msg-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--text); }
 .ws-msg-meta .ws-muted { font-weight: 400; }
 .ws-time { margin-left: auto; color: var(--text-3); font-weight: 400; }
 .ws-msg-body { min-width: 0; }
-.ws-user-text { white-space: pre-wrap; word-wrap: break-word; background: var(--card-2); border-radius: 10px; padding: 8px 12px; }
+.ws-user-text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--accent-soft); border-radius: 16px 16px 4px 16px; padding: 10px 14px; }
 .ws-msg.r-event { padding: 6px 0; }
 .ws-msg-actions { display: flex; gap: 2px; margin-top: 2px; opacity: 0; }
 .ws-msg:hover .ws-msg-actions, .ws-msg:focus-within .ws-msg-actions { opacity: 1; }
@@ -256,7 +257,7 @@ kbd { padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px;
 .ws-composer textarea#ws-input:focus { outline: none; border-color: var(--accent); }
 .ws-composer textarea#ws-input:focus + .ws-composer-bar { border-color: var(--accent); }
 .ws-composer-bar {
-  display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 8px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 6px 5px 8px;
   border: 1px solid var(--line); border-top: 0; border-radius: 0 0 12px 12px; background: var(--card);
 }
 .ws-warn-text { flex: 1; min-width: 0; font-size: 12px; color: color-mix(in srgb, var(--s-amber) 70%, var(--text)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -450,7 +451,13 @@ body.ws-panel-open .ws-panel { display: flex; }
   .ws-chat-hdr { gap: 4px; padding-left: 4px; padding-right: 4px; }
   .ws-mode { max-width: 92px; }
   .ws-prof { max-width: 40vw; }
-  .ws-prof .ws-tag, .ws-prof .ws-muted { display: none; }
+  .ws-prof .ws-tag { display: none; }
+  #ws-chat-hdr { flex-wrap: wrap; }
+  #ws-chat-hdr .ws-prof { order: 2; flex: 1 1 40%; max-width: 100%; }
+  #ws-chat-hdr .ws-mode { order: 1; }
+  #ws-chat-hdr .ws-title { flex-basis: calc(100% - 140px); }
+  #ws-chat-hdr > .ws-tag { order: 3; }
+  .ws-msg.r-user { max-width: 94%; }
   .ws-msg-actions { opacity: 1; }
   .ws-modal { top: auto; bottom: 0; left: 0; right: 0; transform: none; width: 100%; max-height: 88vh; border-radius: 14px 14px 0 0; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
   .ws-modal.menu { top: auto; left: 0; right: 0; width: 100%; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
@@ -461,7 +468,7 @@ body.ws-panel-open .ws-panel { display: flex; }
   /* Model and thinking level share the row with the buttons; a warning gets a line of its own above them. */
   .ws-composer-bar { flex-wrap: wrap; }
   .ws-composer-bar .ws-select.sm { flex: 1 1 110px; min-width: 0; }
-  .ws-composer-bar .ws-grow { display: none; }
+  .ws-composer-bar .ws-grow:empty { display: none; }
   .ws-composer-bar .ws-warn-text { order: -1; flex: 1 0 100%; white-space: normal; }
   .ws-composer-bar > .ws-btn:last-child { margin-left: auto; }
   .ws-log { height: 45vh; }

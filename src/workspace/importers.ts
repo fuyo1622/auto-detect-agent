@@ -93,15 +93,23 @@ export function parseChatGPT(list: Json[]): ImportedConversation[] {
     if (!c || typeof c !== 'object' || !c.mapping) continue;
     const mapping = c.mapping as Record<string, Json>;
     let node: string | undefined = c.current_node;
-    if (!node || !mapping[node]) {
+    if (!node || !Object.hasOwn(mapping, node) || !mapping[node]) {
       // No current node: take the newest leaf.
-      const leaves = Object.values(mapping).filter((n: Json) => !n.children?.length);
-      leaves.sort((a: Json, b: Json) => (a.message?.create_time ?? 0) - (b.message?.create_time ?? 0));
-      node = leaves[leaves.length - 1]?.id;
+      const parents = new Set(Object.values(mapping).map((entry) => entry?.parent));
+      let newest = -Infinity;
+      node = undefined;
+      for (const [key, entry] of Object.entries(mapping)) {
+        if (!entry || parents.has(key)) continue;
+        const time = seconds(entry.message?.create_time) ?? 0;
+        if (time >= newest) {
+          newest = time;
+          node = key;
+        }
+      }
     }
     const path: Json[] = [];
     const seen = new Set<string>();
-    while (node && mapping[node] && !seen.has(node)) {
+    while (node && Object.hasOwn(mapping, node) && mapping[node] && !seen.has(node)) {
       seen.add(node);
       path.push(mapping[node]);
       node = mapping[node].parent;
@@ -116,7 +124,8 @@ export function parseChatGPT(list: Json[]): ImportedConversation[] {
       const ct = m.content?.content_type;
       let text = '';
       if (ct === 'text' || ct === 'multimodal_text') {
-        text = (m.content.parts ?? [])
+        if (!Array.isArray(m.content.parts)) continue;
+        text = m.content.parts
           .map((p: Json) => (typeof p === 'string' ? p : p?.content_type === 'image_asset_pointer' ? '[image not included in the export]' : typeof p?.text === 'string' ? p.text : ''))
           .filter(Boolean)
           .join('\n');

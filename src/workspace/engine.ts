@@ -371,7 +371,7 @@ export class Engine {
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) throw new WorkspaceError(400, 'empty', 'Type a message first.');
     if (text.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That message is too long.');
-    const profile = repo.getProfile(conv.activeProfileId) ?? this.defaultProfile(conv.projectId);
+    const profile = repo.getProfile(conv.activeProfileId) ?? (conv.source.startsWith('import:') ? undefined : this.defaultProfile(conv.projectId));
     if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
     if (!conv.activeProfileId) repo.updateConversation(conv.id, { activeProfileId: profile.id });
     const { adapter, caps, model, effort } = await this.preflight(conv, profile, input.model);
