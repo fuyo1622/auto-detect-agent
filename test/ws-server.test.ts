@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, before, test } from 'node:test';
+import { ClaudeModelsReader, probeClaudeModels } from '../src/agents/claude-models.ts';
 import { ClaudeUsageReader, probeClaudeUsage } from '../src/agents/claude-usage.ts';
 import { loadConfig } from '../src/config.ts';
 import { Notifier } from '../src/notify.ts';
@@ -68,6 +69,7 @@ before(async () => {
     exe: () => undefined,
     list: [codexProgram('0.1.0', '0.2.0')],
     claudeUsage: new ClaudeUsageReader((exe, env) => probeClaudeUsage(exe, env, cfg.paths.data)),
+    claudeModels: new ClaudeModelsReader((exe, env, cwd) => probeClaudeModels(exe, env, cwd ?? cfg.paths.data)),
     folders: () => [
       { path: project, name: 'project', trustedBy: ['codex'] },
       { path: os.homedir(), name: 'home', trustedBy: ['claude'] },
@@ -303,6 +305,26 @@ test('opening the usage page brings Claude Code’s plan limits, without a turn'
   const usage = (await admin('GET', '/api/ws/usage')).json.profiles.find((p: any) => p.profileId === claude.id);
   assert.equal(usage.usageKind, 'quota');
   assert.equal(usage.today.events, 0, 'asking is not a turn');
+  // The sidebar and the account cards have them from the start, without the usage page.
+  for (const p of ['/api/ws/bootstrap', '/api/ws/profiles']) {
+    const list = (await phone('GET', p)).json.profiles;
+    assert.deepEqual(list.find((x: any) => x.id === claude.id).rateLimits, usage.rateLimits, p);
+  }
+});
+
+test('Antigravity’s limits, which only the monitor reads, reach the workspace as soon as they are read', async () => {
+  const agy = await profileOf('antigravity');
+  const known = async () => (await phone('GET', '/api/ws/bootstrap')).json.profiles.find((p: any) => p.id === agy.id).rateLimits;
+  assert.equal(await known(), undefined);
+  const quota = [{ label: 'Gemini · 5 hours', usedPercent: 25 }];
+  agents.list = [...agents.list, { id: 'antigravity', installed: false, quota }];
+  agents.emit('update', agents.list);
+  const first = await known();
+  assert.deepEqual([first.windows, first.reached], [quota, false]);
+  agents.emit('update', agents.list);
+  assert.equal((await known()).updatedAt, first.updatedAt, 'the same numbers are not news');
+  agents.list = agents.list.filter((a: any) => a.id !== 'antigravity');
+  agents.emit('update', agents.list);
 });
 
 test('Claude Code headless needs an explicit opt-in, then chats through the user’s own CLI', async () => {
@@ -399,7 +421,23 @@ test('Antigravity: chat, then agent mode with an approval from the phone, a diff
   assert.deepEqual((await phone('GET', `/api/ws/profiles/${p.id}/models`)).json.models.map((m: any) => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator']);
 });
 
-// ---------------------------------------------------------------- thinking level
+// ---------------------------------------------------------------- model and thinking level
+
+test('the versions of Claude Code’s models are offered, and one can be chosen and given up again', async () => {
+  const claude = await profileOf('claude-code');
+  const { models } = (await phone('GET', `/api/ws/profiles/${claude.id}/models`)).json;
+  assert.deepEqual(models.find((m: any) => m.isDefault), { id: 'opus', label: 'Opus 5.6 (latest)', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], isDefault: true, defaultEffort: 'medium' });
+  assert.ok(models.some((m: any) => m.id === 'claude-opus-5-5' && m.label === 'Opus 5.5'));
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: claude.id, model: 'claude-opus-5-5' })).json;
+  const ask = async () => {
+    await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'which level?' });
+    return lastText(await settled(c.id));
+  };
+  assert.match(await ask(), /^model=claude-opus-5-5 effort=none/);
+  await phone('PATCH', `/api/ws/conversations/${c.id}`, { model: null });
+  assert.match(await ask(), /^model=claude-opus-5-6 effort=none/, 'the default is named, or Claude Code would stay with the last one');
+  assert.match(await ask(), /^model=none/);
+});
 
 test('the thinking level is chosen apart from the model, kept with the conversation and shown on the reply', async () => {
   const claude = await profileOf('claude-code');
@@ -592,6 +630,14 @@ test('closing the workspace during a reply records it as interrupted, without er
   db.close();
   assert.equal(m.status, 'interrupted');
   assert.ok(codex);
+});
+
+test('a question that is still open when the workspace closes is refused, and is not an error', async () => {
+  const other = new Workspace({ cfg, log, agents: { exe: () => undefined, folders: () => [] } as never, dbFile: path.join(dir, 'close-test-2.db') });
+  const route = other.routes().find((r) => r.method === 'GET' && r.pattern.test('/api/ws/profiles'))!;
+  const answer = Promise.resolve(route.handler({ url: new URL('http://x/api/ws/profiles'), admin: true, params: [], who: 'PC' } as never)).then(() => 200, (e) => e.status);
+  await other.close();
+  assert.equal(await answer, 503);
 });
 
 test('no errors were logged', () => {

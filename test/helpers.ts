@@ -112,13 +112,13 @@ export function baseView(over: Partial<SessionView> = {}): SessionView {
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Compiles a small C# program into dir/name with the compiler that ships with Windows (used for fake CLIs). */
-export function compileFake(dir: string, name: string, source: string): string {
+export function compileFake(dir: string, name: string, source: string, target: 'exe' | 'winexe' = 'exe'): string {
   const csc = path.join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
   fs.mkdirSync(dir, { recursive: true });
   const src = path.join(dir, `${name}.cs`);
   const out = path.join(dir, name);
   fs.writeFileSync(src, source);
-  const r = spawnSync(csc, ['-nologo', '-target:exe', `-out:${out}`, src], { encoding: 'utf8', windowsHide: true });
+  const r = spawnSync(csc, ['-nologo', `-target:${target}`, `-out:${out}`, src], { encoding: 'utf8', windowsHide: true });
   if (r.status !== 0) throw new Error(`csc failed: ${r.stdout}${r.stderr}`);
   return out;
 }

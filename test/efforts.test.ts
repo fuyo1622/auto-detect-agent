@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { groupLevels, joinLevel, splitLevel } from '../src/agents/efforts.ts';
+import { groupLevels, joinLevel, levelsOf as levelsOnPC, splitLevel } from '../src/agents/efforts.ts';
 import { parseAgyModels } from '../src/agents/parse.ts';
 import { chosenLevel, keepLevel, levelName, levelsOf } from '../web/efforts.js';
 
@@ -50,7 +50,11 @@ test('pages: the levels offered are those of the chosen model', () => {
   assert.deepEqual(levelsOf(models, 'a'), { efforts: ['low', 'high', 'max'], byDefault: 'high' });
   assert.deepEqual(levelsOf(models, ''), { efforts: ['low', 'high'] }, 'no model chosen, none marked as default: what all of them take');
   assert.deepEqual(levelsOf([{ ...models[0], isDefault: true }, models[1]], ''), { efforts: ['low', 'high', 'max'], byDefault: 'high' });
-  assert.deepEqual(levelsOf([...models, { id: 'c', label: 'C' }], ''), { efforts: [] });
+  assert.deepEqual(levelsOf([...models, { id: 'c', label: 'C' }], ''), { efforts: ['low', 'high'] }, 'one without levels (an orchestrator) doesn’t take the choice away');
+  assert.deepEqual(levelsOf([{ id: 'c', label: 'C' }], ''), { efforts: [] });
+  assert.deepEqual(levelsOf([...models, { id: 'c', label: 'C', isDefault: true }], ''), { efforts: [], byDefault: undefined }, 'unless it is the default');
+  const lists = [models, [], [...models, { id: 'c', label: 'C' }], [{ id: 'c', label: 'C' }], [{ ...models[0], isDefault: true }, models[1]], [...models, { id: 'c', label: 'C', isDefault: true }]];
+  for (const l of lists) for (const m of ['', 'a', 'c', 'gone']) assert.deepEqual(levelsOnPC(l, m), levelsOf(l, m).efforts, 'the PC accepts what the pages offer');
   assert.deepEqual(levelsOf(models, 'gone'), { efforts: [], byDefault: undefined });
   assert.deepEqual(levelsOf([], ''), { efforts: [], byDefault: undefined });
   assert.equal(keepLevel(models, 'b', 'high'), 'high');

@@ -12,9 +12,10 @@ import type { TailscaleStatus } from '../tailscale.ts';
 import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type AgentStatus, type AgentUpdate, type FolderOption, type ModelOption, type QuotaWindow, type SessionView } from '../types.ts';
 import { baseName, normPath, readJsonFile } from '../util.ts';
 import { probeCodex, type CodexProbe } from './codex-rpc.ts';
+import { type ClaudeModelsProber, ClaudeModelsReader, probeClaudeModels } from './claude-models.ts';
 import { type ClaudeUsageProber, ClaudeUsageReader, probeClaudeUsage } from './claude-usage.ts';
 import { groupLevels } from './efforts.ts';
-import { AGENTS, CLAUDE_MODELS, findProgram, parseVersion, versionLess } from './defs.ts';
+import { AGENTS, findProgram, parseVersion, versionLess } from './defs.ts';
 import {
   codexRemoteState,
   parseAgyModels,
@@ -50,6 +51,7 @@ export interface AgentsDeps {
   run?: Runner;
   probeCodex?: CodexProber;
   probeClaude?: ClaudeUsageProber;
+  probeClaudeModels?: ClaudeModelsProber;
   /** Looks up the newest version of an npm package. */
   fetchLatest?: (pkg: string, tag: string) => Promise<string | undefined>;
   /** Folders not worth offering (temp and scratch folders). Tests replace it, since their folders are in temp. */
@@ -88,6 +90,7 @@ export class Agents extends EventEmitter {
   list: AgentStatus[] = [];
   /** Also used by the workspace, so both ask Claude Code for its limits only once. */
   readonly claudeUsage: ClaudeUsageReader;
+  readonly claudeModels: ClaudeModelsReader;
   private readonly d: AgentsDeps;
   private readonly run: Runner;
   private readonly runUpdate: Runner;
@@ -114,13 +117,12 @@ export class Agents extends EventEmitter {
     this.run = d.run ?? ((file, args, ms) => runCli(...viaNode(file, args), ms));
     this.runUpdate = d.run ?? ((file, args, ms) => runUpdater(...viaNode(file, args), ms));
     this.probe = d.probeCodex ?? ((exe, args, ms) => probeCodex(...viaNode(exe, args), ms));
-    this.claudeUsage = new ClaudeUsageReader(
-      d.probeClaude ??
-        ((exe, env) => {
-          fs.mkdirSync(d.cfg.paths.data, { recursive: true });
-          return probeClaudeUsage(exe, env, d.cfg.paths.data);
-        }),
-    );
+    const own = () => {
+      fs.mkdirSync(d.cfg.paths.data, { recursive: true });
+      return d.cfg.paths.data;
+    };
+    this.claudeUsage = new ClaudeUsageReader(d.probeClaude ?? ((exe, env) => probeClaudeUsage(exe, env, own())));
+    this.claudeModels = new ClaudeModelsReader(d.probeClaudeModels ?? ((exe, env, cwd) => probeClaudeModels(exe, env, cwd ?? own())));
     this.list = this.enabled().map((id) => ({ ...blank(id, Date.now()), pending: true }));
   }
 
@@ -454,11 +456,16 @@ export class Agents extends EventEmitter {
   private async checkClaude(exe: string, s: AgentStatus): Promise<void> {
     const r = await this.run(exe, ['auth', 'status'], 20_000);
     Object.assign(s, parseClaudeAuth(r.stdout));
-    s.models = CLAUDE_MODELS;
     s.remote = claudeRemote(this.d.sessions?.() ?? []);
     const login = `${s.version}\n${r.stdout}`;
-    if (login !== this.claudeLogin) this.claudeUsage.forget();
+    if (login !== this.claudeLogin) {
+      this.claudeUsage.forget();
+      this.claudeModels.forget();
+    }
     this.claudeLogin = login;
+    const models = await this.claudeModels.read(exe);
+    if (models.error) this.d.log.debug(`could not read the models of Claude Code: ${models.error}`);
+    s.models = models.list;
     if (s.signedIn === false) return;
     const usage = await this.claudeUsage.read(exe, process.env, Date.now() - this.lastForcedAt < 10_000 ? CLAUDE_USAGE_FORCED_MS : undefined);
     s.quota = usage.quota;
@@ -556,7 +563,7 @@ export class Agents extends EventEmitter {
       remote.detail = ts?.running
         ? 'Off. Turn it on to open opencode from your phone (inside your tailnet only).'
         : ts?.installed
-          ? 'Off. Connect Tailscale on this PC first (its tray icon).'
+          ? 'Off. Start Tailscale on this PC first.'
           : 'Off. Needs Tailscale on this PC and your phone.';
     }
     s.remote = remote;

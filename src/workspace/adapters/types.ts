@@ -5,7 +5,6 @@ import type { ModelOption } from '../../types.ts';
 import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, RateLimitSnapshot } from '../types.ts';
 
 export interface ModelInfo extends ModelOption {
-  isDefault?: boolean;
   images?: boolean;
 }
 
@@ -79,7 +78,7 @@ export interface AgentAdapter {
   steer?(profile: Profile, nativeSessionId: string, text: string): Promise<boolean>;
   /** Why this profile may not run at all right now (checked before a message is accepted), if anything. */
   blocked?(profile: Profile): { code: string; message: string } | undefined;
-  /** Reads the plan limits again in the background (the usage page was opened), for a provider that has to be asked. */
+  /** Reads the plan limits again in the background (the usage page was opened, say), for a provider that doesn't report them by itself. */
   refreshLimits?(profile: Profile): void;
   /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
   reload?(): void;

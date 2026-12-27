@@ -108,7 +108,7 @@ export const AGENTS: Record<AgentId, AgentDef> = {
   },
 };
 
-/** Claude Code's model aliases always point at the latest model of each family. */
+/** Claude Code's model aliases always point at the latest model of each family. Offered until Claude Code has listed its own. */
 export const CLAUDE_MODELS: ModelOption[] = [
   { id: 'opus', label: 'Opus (latest)', efforts: CLAUDE_EFFORTS },
   { id: 'sonnet', label: 'Sonnet (latest)', efforts: CLAUDE_EFFORTS },
@@ -147,8 +147,8 @@ export function launchCommand(exe: string, req: Pick<LaunchRequest, 'agent' | 'm
       // Codex has no flag of its own for the level.
       return [exe, ...(model ? ['-m', model] : []), ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []), ...(req.remote ? [] : ['--no-daemon'])];
     case 'antigravity':
-      // The level is part of the model's id here (see efforts.ts).
-      return [exe, ...(model ? ['--model', model] : []), ...(req.remote ? ['--remote-control'] : [])];
+      // The level is part of the model's id here (see efforts.ts); alone, it is for the default model.
+      return [exe, ...(model ? ['--model', model] : effort ? ['--effort', effort] : []), ...(req.remote ? ['--remote-control'] : [])];
     case 'opencode':
       return [exe];
   }

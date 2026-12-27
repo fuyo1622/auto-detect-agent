@@ -140,6 +140,11 @@ export class HostManager {
     return this.d.repo.listHosts().map((h) => this.view(h));
   }
 
+  /** Another computer is paired with this one. Also asked while the app closes, when the database may be gone. */
+  hasPaired(): boolean {
+    return !this.closed && this.d.repo.listHosts().some((h) => h.type !== 'local');
+  }
+
   private view(h: HostRow): PublicHost {
     const base = { id: h.id, type: h.type, displayName: h.displayName, platform: h.platform, appVersion: h.appVersion, protocolVersion: h.protocolVersion, capabilities: h.capabilities };
     if (h.type === 'local') return { ...base, status: 'online' };

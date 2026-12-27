@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { loadConfig } from '../src/config.ts';
-import { CLAUDE_USAGE_ARGS } from '../src/agents/claude-usage.ts';
+import { CLAUDE_ASK_ARGS } from '../src/agents/claude-ask.ts';
 import { buildSnapshot } from '../src/proc/helper.ts';
 import { ClaudeSource } from '../src/sources/claude.ts';
 
@@ -89,7 +89,7 @@ const snap = buildSnapshot(NOW, [
   proc(300, 1, NOW - 1800_000, `"${CLI_EXE}" --remote-control --resume ${ID.unregistered}`),
   proc(400, 1, NOW - 60_000, `"${CLI_EXE}" --remote-control`),
   proc(500, 1, NOW - 60_000, `"${CLI_EXE}" -p "summarize"`),
-  proc(510, 1, NOW - 1000, `"${CLI_EXE}" ${CLAUDE_USAGE_ARGS.join(' ')}`),
+  proc(510, 1, NOW - 1000, `"${CLI_EXE}" ${CLAUDE_ASK_ARGS.join(' ')}`),
   proc(800, 1, NOW - 30_000, `"${CLI_EXE}" --resume ${ID.forkParent} --fork-session`),
   { pid: 900, ppid: 1, name: 'Claude.exe', startFt: ft(NOW - 9_000_000), exe: DESKTOP_EXE, cmd: `"${DESKTOP_EXE}"` },
   proc(600, 900, NOW - 600_000, `"${CLI_EXE}" --output-format stream-json --input-format stream-json`),

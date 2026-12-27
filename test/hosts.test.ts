@@ -643,6 +643,29 @@ test('guessing codes: after ten wrong ones even the right code is refused, for c
   assert.ok(!B.store.data.devices.some((d) => d.name === 'Stranger'));
 });
 
+test('whether Tailscale is needed here is known, also when the app closes while it is being asked', async () => {
+  assert.equal((await A.api('GET', '/api/admin/tailscale')).json.used, true, 'a paired computer is reached through it');
+  const C = await new Host('Closing').start();
+  const before = (await C.api('GET', '/api/admin/tailscale')).json;
+  let go = () => {};
+  const asked = new Promise<void>((started) => {
+    (C.servers as any).d.tailscale.refresh = async () => {
+      started();
+      await new Promise<void>((r) => (go = r));
+      return { installed: true, running: false };
+    };
+  });
+  const answer = C.api('GET', '/api/admin/tailscale').then((r) => r.status, () => 'connection closed');
+  await asked;
+  await C.ws.close(); // its database is gone now
+  go();
+  const status = await answer;
+  await C.stop(); // before the checks: left running, it would keep the test from ending
+  assert.equal(before.used, false);
+  assert.equal(status, 200);
+  assert.deepEqual(C.log.lines.filter((l) => l.startsWith('ERROR')), []);
+});
+
 test('no errors were logged on either side', () => {
   assert.deepEqual([...A.log.lines, ...B.log.lines].filter((l) => l.startsWith('ERROR')), []);
 });

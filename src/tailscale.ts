@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { runCli } from './launch.ts';
+import { openProgram, runCli } from './launch.ts';
 import type { Logger } from './log.ts';
+import { sleep } from './util.ts';
 
 export interface TailscaleStatus {
   installed: boolean;
   /** Logged in and connected. */
   running: boolean;
   state?: string;
+  /** What is missing when it is installed but not connected. Signing in and approving happen in Tailscale itself. */
+  needs?: 'start' | 'login' | 'approval';
   dnsName?: string;
   /** `tailscale serve` forwards HTTPS to the phone port. */
   serving: boolean;
@@ -17,28 +20,103 @@ export interface TailscaleStatus {
   checkedAt: number;
 }
 
-/** Finds Tailscale and whether `tailscale serve` already publishes the phone port to the tailnet. */
+export interface TailscaleOptions {
+  /** Folder of Tailscale's programs. Empty: where its installer puts them, or PATH. */
+  dir?: string;
+  /** Opens a program the way a double click does. */
+  open?: (file: string) => Promise<void>;
+  pollMs?: number;
+  /** How long "sign in" or "approve" must last while it starts before it is believed. */
+  settleMs?: number;
+  timeoutMs?: number;
+}
+
+/** Finds Tailscale and whether `tailscale serve` already publishes the phone port to the tailnet; starts it when asked. */
 export class Tailscale {
   status: TailscaleStatus = { installed: false, running: false, serving: false, checkedAt: 0 };
   private exe: string | undefined;
-  private checking = false;
+  private checking: Promise<TailscaleStatus> | undefined;
+  private startingNow: Promise<{ ok: boolean; message: string }> | undefined;
+  private byHand = false;
   private readonly port: number;
   private readonly log: Logger;
+  private readonly o: Required<TailscaleOptions>;
 
-  constructor(port: number, log: Logger) {
+  constructor(port: number, log: Logger, options: TailscaleOptions = {}) {
     this.port = port;
     this.log = log;
+    this.o = { dir: '', open: openProgram, pollMs: 1000, settleMs: 5000, timeoutMs: 45000, ...options };
   }
 
   async refresh(force = false): Promise<TailscaleStatus> {
-    if (this.checking || (!force && Date.now() - this.status.checkedAt < 60000)) return this.status;
-    this.checking = true;
-    try {
-      this.status = await this.check();
-    } finally {
-      this.checking = false;
+    const fresh = () => !force && Date.now() - this.status.checkedAt < 60000;
+    if (fresh()) return this.status;
+    // A check that is already under way may have missed what this caller just changed.
+    if (this.checking) await this.checking;
+    if (fresh()) return this.status;
+    this.checking ??= this.check()
+      .then((s) => (this.status = s))
+      .finally(() => (this.checking = undefined));
+    return this.checking;
+  }
+
+  /** It is being started from here right now. */
+  get starting(): boolean {
+    return !!this.startingNow;
+  }
+
+  /**
+   * Opens Tailscale's own app, which starts its service (no administrator needed), and waits until this PC is
+   * connected. Signing in stays with Tailscale: this only says when it is needed. By itself (`auto`) it doesn't undo
+   * a "Disconnect" that was chosen in Tailscale; a click does, also while an automatic start is still under way.
+   */
+  start(auto = false): Promise<{ ok: boolean; message: string }> {
+    if (!auto) this.byHand = true;
+    this.startingNow ??= this.connect().finally(() => {
+      this.startingNow = undefined;
+      this.byHand = false;
+    });
+    return this.startingNow;
+  }
+
+  private async connect(): Promise<{ ok: boolean; message: string }> {
+    const exe = this.findExe();
+    if (!exe) return { ok: false, message: 'Tailscale is not installed on this PC.' };
+    const connected = () => ({ ok: true, message: this.status.url ? `Tailscale is connected. Phone address: ${this.status.url}` : 'Tailscale is connected.' });
+    if ((await this.refresh(true)).running) return connected();
+    const app = path.join(path.dirname(exe), 'tailscale-ipn.exe');
+    if (!fs.existsSync(app)) return { ok: false, message: 'Tailscale’s app was not found next to its command line program.' };
+    this.log.info('starting Tailscale:', app, `(it was: ${this.status.state})`);
+    // Also when only the service runs: without its app (or "run unattended") Tailscale disconnects this PC.
+    await this.o.open(app);
+
+    const opened = Date.now();
+    let turnedOn = false;
+    let since = opened;
+    let last = this.status.state;
+    while (Date.now() - opened < this.o.timeoutMs) {
+      await sleep(this.o.pollMs);
+      const s = await this.refresh(true);
+      if (s.running) {
+        this.log.info('tailscale: connected', s.url ?? '');
+        return connected();
+      }
+      if (s.state !== last) [last, since] = [s.state, Date.now()];
+      // "Disconnect" was chosen in Tailscale earlier. Without flags, `up` only connects: it changes no setting.
+      if (s.state === 'Stopped' && !turnedOn && this.byHand) {
+        turnedOn = true;
+        const r = await runCli(exe, ['up'], 20000);
+        this.log.info('tailscale up:', r.code === 0 ? 'ok' : r.stderr.trim().split('\n')[0] || r.error);
+        continue;
+      }
+      // While it starts it can say this for a moment even when it is signed in.
+      if (Date.now() - since < this.o.settleMs) continue;
+      if (s.state === 'Stopped' && !this.byHand) return { ok: false, message: 'Tailscale is open, but it was disconnected there.' };
+      if (s.needs === 'login') return { ok: false, message: 'Tailscale is open, but you need to sign in: use its icon next to the clock.' };
+      if (s.needs === 'approval') return { ok: false, message: 'Tailscale is open, but this PC still has to be approved in the Tailscale admin console.' };
     }
-    return this.status;
+    this.log.warn('tailscale did not connect in time:', last);
+    return { ok: false, message: 'Tailscale was opened but is not connected yet. Look at its icon next to the clock.' };
   }
 
   /** Publishes the phone port as https://<pc>.<tailnet>.ts.net (tailnet only, not the internet). */
@@ -74,6 +152,7 @@ export class Tailscale {
   private findExe(): string | undefined {
     if (this.exe && fs.existsSync(this.exe)) return this.exe;
     const candidates = [
+      ...(this.o.dir ? [path.join(this.o.dir, 'tailscale.exe')] : []),
       path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Tailscale', 'tailscale.exe'),
       path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Tailscale', 'tailscale.exe'),
       ...(process.env.PATH ?? '').split(';').filter(Boolean).map((d) => path.join(d, 'tailscale.exe')),
@@ -111,6 +190,7 @@ export class Tailscale {
       installed: true,
       running,
       state,
+      needs: running ? undefined : state === 'NeedsLogin' ? 'login' : state === 'NeedsMachineAuth' ? 'approval' : 'start',
       dnsName,
       serving,
       url: serving && dnsName ? `https://${dnsName}` : undefined,

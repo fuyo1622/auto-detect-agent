@@ -94,6 +94,11 @@ function spawnDetached(file: string, args: string[], cwd?: string, verbatim = fa
   });
 }
 
+/** Opens a program like a double click does. Explorer starts it, so it is not tied to this process. */
+export function openProgram(file: string): Promise<void> {
+  return spawnDetached('explorer.exe', [file]);
+}
+
 /** Starts an MSIX app by its AppUserModelID (e.g. Claude_pzs8sxrjxfjjc!Claude). */
 export function launchPackagedApp(aumid: string): Promise<void> {
   return spawnDetached('explorer.exe', [`shell:AppsFolder\\${aumid}`]);

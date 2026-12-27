@@ -29,6 +29,17 @@ if (argv[0] === 'login') {
   else console.log(account === 'apikey' ? 'Signed in as (Gemini API key).' : 'Signed in as someone.private@example.com (Google OAuth).');
   process.exit(account === 'none' ? 1 : 0);
 }
+if (argv[0] === 'usage') {
+  if (account === 'none') console.log('Not signed in.');
+  else {
+    const at = (h) => new Date(Date.now() + h * 3600_000).toISOString();
+    for (const [group, week, five] of [['Gemini Models', 90, 75], ['Claude and GPT models', 40, 100]]) {
+      console.log(`${group}\tWeekly Limit Remaining\t${week}%\t${at(60)}`);
+      console.log(`${group}\tFive Hour Limit Remaining\t${five}%\t${at(3)}`);
+    }
+  }
+  process.exit(0);
+}
 if (argv[0] === 'models') {
   for (const [id, label] of MODELS) console.log(`${id}\t${label}`);
   process.exit(0);

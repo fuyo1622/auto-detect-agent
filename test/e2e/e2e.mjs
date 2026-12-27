@@ -170,6 +170,8 @@ await page.evaluate(`document.querySelector('[data-act=tab][data-tab=sessions]')
 await page.evaluate(`window.__seen = []; setInterval(async () => { const r = await navigator.serviceWorker.ready; for (const n of await r.getNotifications()) { const k = n.tag + '|' + n.title + '|' + n.body; if (!window.__seen.includes(k)) window.__seen.push(k); } }, 300), true`);
 const seen = () => page.evaluate(`window.__seen`);
 const waitPush = (re, ms = 30000) => until(`push ${re}`, async () => (await seen()).find((n) => re.test(n)), ms);
+/** What the agent says about its pushes: tells one that was never sent from one the push service didn't deliver. */
+const pushLog = () => fs.readFileSync(path.join(DATA, 'agent.log'), 'utf8').split('\n').filter((l) => / push /.test(l)).join(' | ') || 'no push in the log';
 
 // ---------------------------------------------------------------- A: Remote Control lost -> push -> Reconnect from the phone
 step('A: Remote Control drops, then Reconnect from the phone');
@@ -235,7 +237,7 @@ execFileSync('taskkill.exe', ['/PID', String(pidC), '/F']); // a crash, from the
 s = await until('C dead', async () => (await find(kC))?.health === 'dead' && find(kC));
 check('C becomes "Stopped unexpectedly"', !!s, s?.detail);
 const pushC = await waitPush(/SELF-TEST C.*Stopped unexpectedly/);
-check('push "Stopped unexpectedly" arrives', !!pushC, pushC);
+check('push "Stopped unexpectedly" arrives', !!pushC, pushC || pushLog());
 const rC = await act(kC, 'resume', {});
 check('Resume succeeds', rC.ok === true, rC.message);
 const relC = await reopened(ID(3), wC, 'SELF-TEST C (ignore)');

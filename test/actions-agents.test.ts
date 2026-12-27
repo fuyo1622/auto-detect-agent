@@ -164,11 +164,13 @@ test('start: the thinking level goes along in each agent’s own way, and only o
   assert.equal(await command('antigravity', 'neon', 'low'), '--model neon-low');
   assert.equal(await command('antigravity', 'neon'), '--model neon-medium');
   assert.equal(await command('antigravity', 'orchestrator'), '--model orchestrator');
+  assert.equal(await command('antigravity', undefined, 'low'), '--effort low', 'the level alone, for the default model');
   const refused = /Pick a thinking level/;
   assert.match(await command('claude', 'haiku', 'max'), refused, 'not a level of this model');
   assert.match(await command('claude', undefined, 'max'), refused, 'not a level of every model');
   assert.match(await command('claude', 'opus', 'high --dangerously-skip-permissions'), refused);
-  assert.match(await command('antigravity', undefined, 'low'), refused);
+  assert.match(await command('antigravity', undefined, 'high'), refused);
+  assert.match(await command('antigravity', 'orchestrator', 'low'), refused);
   assert.match(await command('opencode', undefined, 'low'), refused);
   assert.equal(opened.length, 0);
 });

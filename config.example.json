@@ -18,6 +18,7 @@
   "dryRun": false,
   "defaults": {
     "keepAwake": "off",
-    "autoReconnect": false
+    "autoReconnect": false,
+    "startTailscale": false
   }
 }

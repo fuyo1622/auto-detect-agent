@@ -459,6 +459,9 @@ test('Antigravity: account and models are read without a turn, and without the a
   await w.turn('Hi');
   assert.equal((await w.adapter.status(w.profile)).plan, 'Google AI Pro', 'the plan is learnt from the first session');
   assert.deepEqual((await w.adapter.listModels(w.profile)).filter((m) => m.isDefault).map((m) => [m.id, m.defaultEffort]), [['gemini-4-neon', 'high']], 'and so is its default');
+  w.adapter.dispose();
+  w.adapter = w.make();
+  assert.deepEqual((await w.adapter.listModels(w.profile)).filter((m) => m.isDefault).map((m) => [m.id, m.defaultEffort]), [['gemini-4-neon', 'high']], 'also after a restart, before the first turn');
   process.env.FAKE_AGY_ACCOUNT = 'apikey';
   assert.equal((await w.adapter.status(w.profile)).billing, 'pay_as_you_go', 'a metered login is not taken for the plan');
   process.env.FAKE_AGY_ACCOUNT = 'none';

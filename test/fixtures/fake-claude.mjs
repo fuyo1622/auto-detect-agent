@@ -4,9 +4,11 @@
 // FAKE_CLAUDE_KEY_SOURCE sets apiKeySource in the init message; FAKE_CLAUDE_LOST=1 reports a missing session.
 // "level" in the prompt makes it say which --model and --effort it was started with.
 // It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
-// ("100,15", "api-key", "unsupported", "old", "silent").
+// ("100,15", "api-key", "unsupported", "old", "silent"). And initialize and get_settings: its models, and the one it uses by
+// default (Opus 5.6, or "model" in .claude/settings.json of the folder it starts in).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
@@ -25,7 +27,7 @@ if (args[0] === 'auth' && args[1] === 'status') {
 } else if (args[0] === '--version') {
   process.stdout.write('2.0.0 (Claude Code)\n', () => process.exit(0));
 } else if (opt('--input-format') === 'stream-json') {
-  usageServer();
+  controlServer();
 } else {
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (d) => (prompt += d));
@@ -36,7 +38,28 @@ if (args[0] === 'auth' && args[1] === 'status') {
 }
 
 
-function usageServer() {
+const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const MODELS = [
+  ['default', 'claude-opus-5-6', 'Default (recommended)', LEVELS],
+  ['opus', 'claude-opus-5-6', 'Opus 5.6', LEVELS],
+  ['sonnet', 'claude-sonnet-5-6', 'Sonnet 5.6', LEVELS],
+  ['fable', 'claude-fable-5-2', 'Fable 5.2', LEVELS],
+  ['haiku', 'claude-haiku-5-5', 'Haiku 5.5', LEVELS],
+  ['claude-opus-5-5', 'claude-opus-5-5', 'Opus 5.5', LEVELS],
+  ['claude-sonnet-5-5', 'claude-sonnet-5-5', 'Sonnet 5.5', LEVELS],
+  ['claude-haiku-4-5-20251001', 'claude-haiku-4-5-20251001', 'Haiku 4.5'],
+  ['claude-opus-4-6', 'claude-opus-4-6', 'Opus 4.6', LEVELS.filter((l) => l !== 'xhigh')],
+].map(([value, resolvedModel, displayName, levels]) => ({ value, resolvedModel, displayName, description: '', ...(levels ? { supportsEffort: true, supportedEffortLevels: levels } : {}) }));
+
+function usualModel() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join('.claude', 'settings.json'), 'utf8')).model ?? 'claude-opus-5-6';
+  } catch {
+    return 'claude-opus-5-6';
+  }
+}
+
+function controlServer() {
   const mode = process.env.FAKE_CLAUDE_USAGE ?? '42,15';
   if (mode === 'old') {
     process.stderr.write("error: unknown option '--safe-mode'\n", () => process.exit(1));
@@ -50,10 +73,13 @@ function usageServer() {
       const m = JSON.parse(buf.slice(0, i));
       buf = buf.slice(i + 1);
       // Anything but the question would be a message, which costs the user a turn.
-      if (m.type !== 'control_request' || m.request?.subtype !== 'get_usage') throw new Error(`unexpected input: ${m.type}`);
+      const asked = m.type === 'control_request' ? m.request?.subtype : undefined;
+      if (!['get_usage', 'initialize', 'get_settings'].includes(asked)) throw new Error(`unexpected input: ${m.type}`);
       if (mode === 'silent') continue;
       const reply = (r) => out({ type: 'control_response', response: { request_id: m.request_id, ...r } });
-      if (mode === 'unsupported') reply({ subtype: 'error', error: 'Unsupported control request subtype: get_usage' });
+      if (asked === 'initialize') reply({ subtype: 'success', response: { models: MODELS } });
+      else if (asked === 'get_settings') reply({ subtype: 'success', response: { applied: { model: usualModel(), effort: 'medium' } } });
+      else if (mode === 'unsupported') reply({ subtype: 'error', error: 'Unsupported control request subtype: get_usage' });
       else if (mode === 'api-key') reply({ subtype: 'success', response: { subscription_type: null, rate_limits_available: false, rate_limits: null } });
       else {
         const [five, week] = mode.split(',').map(Number);

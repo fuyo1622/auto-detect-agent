@@ -145,7 +145,7 @@ test('settings saved by an older version get new defaults', (t) => {
   const file = path.join(tempDir(t), 'old.json');
   fs.writeFileSync(file, JSON.stringify({ version: 1, devices: [], settings: { keepAwake: 'always', stuckMinutes: 30 } }));
   const store = new Store(file, cfg.defaults);
-  assert.deepEqual(store.data.settings, { keepAwake: 'always', autoReconnect: false }, 'settings that no longer exist are dropped');
+  assert.deepEqual(store.data.settings, { keepAwake: 'always', autoReconnect: false, startTailscale: false }, 'settings that no longer exist are dropped');
   assert.deepEqual(store.data.dismissed, {});
 });
 
@@ -165,7 +165,7 @@ test('config.json values override the defaults; paths can be overridden one by o
   const c = loadConfig(file);
   assert.equal(c.phonePort, 9000);
   assert.equal(c.adminPort, 7421);
-  assert.deepEqual(c.defaults, { keepAwake: 'off', autoReconnect: true });
+  assert.deepEqual(c.defaults, { keepAwake: 'off', autoReconnect: true, startTailscale: false });
   assert.equal(c.paths.claudeHome, 'X:\\claude');
   assert.ok(c.paths.claudeAppData.endsWith('Claude'));
   assert.equal(c.paths.helperSource.endsWith('ProcHelper.cs'), true, 'from source, the helper is built from its C# file');

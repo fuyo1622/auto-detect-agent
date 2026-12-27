@@ -5,6 +5,7 @@
 // belongs to another computer reaches this page through the PC, never directly.
 import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
+import { shortLimits } from './limits.js';
 import { esc, renderMarkdown } from './markdown.js';
 import { chosenLevel, keepLevel, levelName, levelsOf } from '../efforts.js';
 import { action, choose, chosen, fromPC, LANGUAGES, LOCALE, note, reason, T, tr } from '../i18n/index.js';
@@ -64,6 +65,9 @@ const W = {
   conv: null,
   runs: [],
   statuses: new Map(),
+  /** Profile -> the newest reading of its plan's limits. */
+  limits: new Map(),
+  limitsAt: 0,
   models: new Map(),
   folders: [],
   panel: store.get('ws.panel', 'session'),
@@ -217,10 +221,11 @@ async function boot() {
   W.hostId = '';
   W.runs = W.boot.runs;
   W.ready = true;
+  learnLimits(W.boot.profiles);
   document.body.classList.toggle('ws-phone', !W.localAdmin);
   live.start(W.boot.epoch, W.boot.seq);
   if (!multi()) W.all = false;
-  if (takeHash()) return void loadOthers();
+  if (takeHash()) return void (loadOthers(), checkNet());
   const last = store.get('ws.host', '');
   if (last && W.hosts.some((h) => h.id === last)) await viewHost(last);
   else {
@@ -231,6 +236,7 @@ async function boot() {
     void loadFolders();
   }
   void loadOthers();
+  void checkNet();
 }
 
 async function openLast() {
@@ -271,6 +277,7 @@ async function viewHost(key, then = {}) {
     diff: null, liveDiff: null, usage: null, log: [], attachments: [], modal: null, drawer: false, stick: true,
   });
   W.statuses.clear();
+  W.limits.clear();
   W.models.clear();
   W.newForm = { profileId: '', mode: 'chat', folder: '', model: '', effort: '' };
   if (key && ['import', 'hosts', 'active'].includes(W.view)) W.view = 'chat';
@@ -288,6 +295,7 @@ async function viewHost(key, then = {}) {
     if (!same()) return;
     W.boot = b;
     W.admin = key ? false : b.admin;
+    learnLimits(b.profiles);
     W.runs = b.runs;
     await loadList();
   } catch (e) {
@@ -328,6 +336,7 @@ async function loadOthers() {
   if (W.view === 'active') renderMain();
 }
 let othersTimer;
+let netTimer;
 function scheduleOthers() {
   clearTimeout(othersTimer);
   othersTimer = setTimeout(() => void loadOthers(), 700);
@@ -413,6 +422,8 @@ function renderHostNote() {
   el.hidden = !el.innerHTML;
 }
 
+const LIMITS_EVERY_MS = 5 * 60_000;
+
 async function loadStatuses(force = false) {
   const same = sameHost();
   try {
@@ -420,12 +431,28 @@ async function loadStatuses(force = false) {
     if (!same()) return;
     for (const p of r.profiles) W.statuses.set(p.id, p.status);
     W.boot.profiles = r.profiles.map(({ status, ...p }) => p);
+    learnLimits(r.profiles);
+    W.limitsAt = Date.now();
     renderMainSoft();
+    paintLimits();
     if (W.panelOpen && W.panel === 'session') renderPanel();
   } catch {
     /* shown where needed */
   }
 }
+
+/** Plan limits also change outside the workspace (in a terminal, on the phone), so they are read again while the page is looked at. No turn is used. */
+async function refreshLimits(maxAgeMs) {
+  if (!W.ready || W.down || document.visibilityState !== 'visible' || Date.now() - W.limitsAt < maxAgeMs) return;
+  W.limitsAt = Date.now();
+  const same = sameHost();
+  const r = await hapi('/api/ws/profiles').catch(() => undefined); // the next time asks again
+  if (!r || !same()) return;
+  for (const p of r.profiles) W.statuses.set(p.id, p.status);
+  learnLimits(r.profiles);
+  paintLimits();
+}
+setInterval(() => void refreshLimits(LIMITS_EVERY_MS - 5000), LIMITS_EVERY_MS);
 
 async function loadFolders() {
   const same = sameHost();
@@ -728,6 +755,10 @@ function onEvent(e, again = false) {
       break;
     case 'usage.updated':
     case 'rate_limits.updated':
+      if (e.snapshot) {
+        setLimits(e.profileId, e.snapshot);
+        paintLimits();
+      }
       if (W.view === 'usage' || (W.panelOpen && W.panel === 'usage')) void loadUsage();
       break;
     case 'usage.warning':
@@ -827,6 +858,8 @@ function renderSide() {
       ${!list.length ? `<p class="ws-muted ws-pad">${W.down ? tr('Its conversations show here when it is back.') : W.query ? tr('Nothing matches.') : W.archived ? tr('No archived conversations.') : tr('No conversations yet.')}</p>` : ''}
       ${all || W.down ? '' : `<button class="ws-link ws-pad" data-w="archived">${W.archived ? tr('← Back to conversations') : tr('Archived conversations')}</button>`}
     </div>
+    <div id="ws-side-net">${netHtml()}</div>
+    <div id="ws-side-limits" class="ws-side-limits">${sideLimitsHtml()}</div>
     <nav class="ws-side-nav" aria-label="Workspace">
       ${multi() ? navBtn('active', tr('Running now'), running ? `<span class="ws-tag">${running}</span>` : '') : ''}
       ${navBtn('accounts', tr('Agents & accounts'), (W.boot.programs ?? []).filter((p) => p.update?.available).length ? T`<span class="ws-tag">Update</span>` : '')}
@@ -836,6 +869,56 @@ function renderSide() {
       ${navBtn('settings', tr('Settings'))}
       <button class="ws-nav" data-w="monitor">Monitor <span class="ws-muted">sessions on this PC</span></button>
     </nav>`;
+}
+
+/** On this PC only: says when Tailscale is off although a phone or another computer needs it, and starts it. */
+function netHtml() {
+  const n = W.net;
+  if (!W.localAdmin || !n?.installed || n.running || !n.used) return '';
+  const busy = n.starting || W.netStarting;
+  const [text, button] = {
+    login: [tr('Tailscale needs you to sign in'), tr('Open')],
+    approval: [tr('This PC still has to be approved in the Tailscale admin console'), ''],
+  }[n.needs] ?? [tr('Tailscale is off, so your phone can’t reach this PC'), tr('Start')];
+  return `<div class="ws-net" role="status"><span class="ws-dot ${busy ? 'run' : 'wait'}"></span><span class="ws-net-text">${busy ? tr('Starting Tailscale…') : text}</span>${button && !busy ? `<button class="ws-btn sm" data-w="tailscale">${button}</button>` : ''}</div>`;
+}
+
+function paintNet() {
+  const el = $('#ws-side-net');
+  const html = netHtml();
+  if (el && el.innerHTML !== html) el.innerHTML = html;
+}
+
+/** Asked again once a minute, and more often while it is off: it may be turned on outside the app too. */
+async function checkNet() {
+  clearTimeout(netTimer);
+  if (!W.localAdmin) return;
+  if (document.visibilityState === 'visible') {
+    try {
+      W.net = await api('/api/admin/tailscale');
+      paintNet();
+    } catch {
+      /* the page says by itself when the PC doesn't answer */
+    }
+  }
+  clearTimeout(netTimer);
+  netTimer = setTimeout(checkNet, W.net?.installed && !W.net.running ? 10_000 : 60_000);
+}
+
+async function startTailscale() {
+  if (W.netStarting) return;
+  W.netStarting = true;
+  paintNet();
+  try {
+    const r = await api('/api/admin/tailscale/start', { method: 'POST', body: {} });
+    toast(fromPC(r.message), r.ok ? 'ok' : 'error');
+  } catch (e) {
+    fail(e);
+  } finally {
+    W.netStarting = false;
+    await checkNet();
+    paintNet();
+  }
 }
 
 /** The conversations in the sidebar, newest first; with `key` set for those of other computers. */
@@ -852,6 +935,16 @@ function navBtn(view, label, extra = '') {
 function renderMain() {
   const el = $('#ws-main');
   if (!el) return;
+  // The same page drawn again (new data came in) stays where it was scrolled to.
+  const shown = `${W.hostId}:${W.view}`;
+  const top = el.dataset.shown === shown ? ($('.ws-scroll', el)?.scrollTop ?? 0) : 0;
+  el.dataset.shown = shown;
+  drawMain(el);
+  const page = $('.ws-scroll', el);
+  if (page && top) page.scrollTop = top;
+}
+
+function drawMain(el) {
   if (W.view === 'hosts') {
     el.innerHTML = topBar(tr('Computers'), false) + `<div class="ws-scroll"><div class="ws-page">${hostsHtml({ hosts: W.hosts.length ? W.hosts : [{ ...W.local, displayName: W.local?.name, type: 'local', status: 'online' }], admin: W.localAdmin, info: W.info, devices: W.devices, pairing: W.pairing, audit: W.audit })}</div></div>`;
     if (!W.info) void loadHosts();
@@ -1107,6 +1200,7 @@ function composerHtml(isNew = false) {
   const name = p?.displayName ?? tr('the assistant');
   const disabled = c?.source?.startsWith('import:') && !c.activeProfileId ? '' : '';
   return T`<form class="ws-composer" id="ws-composer" data-w-form="send" ${disabled}>
+    <div id="ws-line-limits" class="ws-line-limits">${lineLimitsHtml()}</div>
     <div class="ws-attach-list" id="ws-attach-list">${attachHtml()}</div>
     <label class="ws-sr" for="ws-input">Message</label>
     <textarea id="ws-input" rows="1" placeholder="Message ${esc(name)}…" aria-describedby="ws-hint"></textarea>
@@ -1161,6 +1255,7 @@ function composerBarHtml(isNew = false) {
 function renderComposerBar() {
   const el = $('#ws-composer-bar');
   if (el) el.innerHTML = composerBarHtml(!W.conv);
+  paintLimits();
   const input = $('#ws-input');
   const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
   if (input) input.placeholder = T`Message ${p?.displayName ?? tr('the assistant')}…`;
@@ -1361,7 +1456,7 @@ function panelBody() {
       <dt>Provider</dt><dd>${esc(PROVIDER_NAME[p?.providerId] ?? '—')}</dd>
       <dt>Billing</dt><dd>${esc(fromPC(p?.billingLabel) ?? '—')}${st?.billing && st.billing !== 'unknown' && p && st.billing !== p.billingType ? T` <span class="ws-tag bad">login bills ${esc(BILLING[st.billing] ?? st.billing)}</span>` : ''}</dd>
       <dt>Login</dt><dd>${st ? (st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown')) : '…'}${st?.problem ? `<div class="ws-small ws-bad">${esc(fromPC(st.problem))}</div>` : ''}</dd>
-      <dt>Model</dt><dd>${esc(sel.model || tr('Default'))}</dd>
+      <dt>Model</dt><dd>${esc(sel.model ? fromPC(models.find((x) => x.id === sel.model)?.label) || sel.model : tr('Default'))}</dd>
       ${levels.efforts.length || sel.effort ? T`<dt>Thinking level</dt><dd>${esc(sel.effort ? levelName(sel.effort) : levels.byDefault ? T`Default (${levelName(levels.byDefault)})` : tr('Default'))}</dd>` : ''}
       <dt>Mode</dt><dd>${c.mode === 'agent' ? T`Agent in <code>${esc(c.workingDir)}</code>` : tr('Chat')}</dd>
       <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : T`<span class="ws-muted">Not started yet</span>`}</dd>
@@ -1444,8 +1539,11 @@ async function loadUsage() {
     u = { profiles: [], policy: {}, error: e.message };
   }
   if (!same()) return;
+  const cards = JSON.stringify(W.usage?.policy) === JSON.stringify(u.policy) ? $('#ws-usage-cards') : null;
   W.usage = u;
-  if (W.view === 'usage') renderMain();
+  // New numbers don't touch the policy form below, which may be in the middle of a change.
+  if (W.view === 'usage' && cards) cards.innerHTML = u.profiles.map(usageCard).join('');
+  else if (W.view === 'usage') renderMain();
   if (W.panelOpen && W.panel === 'usage') renderPanel();
 }
 
@@ -1550,7 +1648,6 @@ function profileCard(p) {
   const st = W.statuses.get(p.id);
   const login = !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
   const mismatch = st && st.billing !== 'unknown' && st.billing !== p.billingType;
-  const rl = st?.rateLimits;
   const s = p.settings;
   const prov = providerOf(p.providerId);
   const cli = !!prov?.cli;
@@ -1565,7 +1662,7 @@ function profileCard(p) {
       ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? T`<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? T`${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? T`${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
       ${cli ? T`<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? fromPC(prov.approvals?.auto) : fromPC(prov.approvals?.ask)) ?? tr('Asks first'))}</dd>` : ''}
       ${p.providerId === 'claude-code' ? T`<dt>Headless</dt><dd>${s.allowHeadless ? tr('On: the workspace runs your Claude Code with claude -p') : tr('Off: use the terminal instead')}</dd>` : ''}
-      ${rl?.windows?.length ? T`<dt>Limits</dt><dd>${rl.windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('')}</dd>` : ''}
+      ${hasPlan(p) ? T`<dt>Usage</dt><dd data-limits="${esc(p.id)}">${cardLimitsHtml(p)}</dd>` : ''}
     </dl>
     ${W.admin ? T`<div class="ws-card-actions">
       ${cli ? T`<button class="ws-btn sm" data-w="login" data-id="${esc(p.id)}">Sign in…</button>` : ''}
@@ -1577,10 +1674,98 @@ function profileCard(p) {
   </article>`;
 }
 
+const levelOfUse = (v) => (v >= 100 ? 'bad' : v >= (W.usage?.policy?.notifyAtPercent ?? W.boot?.policy?.notifyAtPercent ?? 80) ? 'warn' : '');
+
 function bar(label, pct, resetsAt) {
   const v = Math.max(0, Math.min(100, pct ?? 0));
-  const cls = v >= 100 ? 'bad' : v >= (W.usage?.policy?.notifyAtPercent ?? W.boot?.policy?.notifyAtPercent ?? 80) ? 'warn' : '';
+  const cls = levelOfUse(v);
   return `<div class="ws-bar-row"><span class="ws-small">${esc(label)}</span><span class="ws-bar ${cls}" role="progressbar" aria-valuenow="${Math.round(v)}" aria-valuemin="0" aria-valuemax="100"><span style="width:${v}%"></span></span><span class="ws-small">${Math.round(v)}%${resetsAt ? T` · resets ${clock(resetsAt)}` : ''}</span></div>`;
+}
+
+// ------------------------------------------------------------------ plan limits, wherever they show
+
+/** Readings come with the profiles and as events, in any order: the newest one counts. */
+function setLimits(id, snap) {
+  if (snap?.windows && (snap.updatedAt ?? 0) >= (W.limits.get(id)?.updatedAt ?? 0)) W.limits.set(id, snap);
+}
+
+function learnLimits(profiles) {
+  for (const p of profiles ?? []) {
+    setLimits(p.id, p.rateLimits);
+    setLimits(p.id, p.status?.rateLimits);
+  }
+}
+
+/** A plan with limits, as far as is known, and signed in to. */
+function hasPlan(p) {
+  const st = W.statuses.get(p.id);
+  return !!p.enabled && !p.metered && p.capabilities?.usage === 'quota' && st?.installed !== false && st?.signedIn !== false;
+}
+
+const pctText = (w) => (w.usedPercent == null ? '–' : `${Math.round(w.usedPercent)}%`);
+
+function limitCells(windows) {
+  return windows
+    .map((w) => `<span class="ws-lim"><span>${esc(fromPC(w.label))} <b>${pctText(w)}</b></span><span class="ws-bar ${levelOfUse(w.usedPercent ?? 0)}"><span style="width:${Math.min(100, w.usedPercent ?? 0)}%"></span></span></span>`)
+    .join('');
+}
+
+/** When it gets tight, the time it resets matters too. */
+function limitResets(windows, snap) {
+  const reached = snap.reached ? T`<span class="ws-lim-reset ws-bad">Limit reached</span>` : '';
+  return reached + windows
+    .filter((w) => w.resetsAt && levelOfUse(w.usedPercent ?? 0))
+    .map((w) => `<span class="ws-lim-reset">${T`${esc(fromPC(w.label))}: resets ${clock(w.resetsAt)}`}</span>`)
+    .join('');
+}
+
+/** All windows with their reset times, for the tooltip and for screen readers. */
+function limitsTitle(p, windows) {
+  return [p.displayName, ...windows.map((w) => `${fromPC(w.label)} ${Math.round(w.usedPercent)}%${w.resetsAt ? T` · resets ${clock(w.resetsAt)}` : ''}`)].join('\n');
+}
+
+/** Every plan, in the sidebar. */
+function sideLimitsHtml() {
+  const list = (W.boot?.profiles ?? []).filter((p) => hasPlan(p) && W.limits.get(p.id)?.windows.length);
+  return list
+    .map((p) => {
+      const snap = W.limits.get(p.id);
+      const all = snap.windows;
+      const short = shortLimits(all);
+      const twin = list.some((x) => x !== p && x.providerId === p.providerId);
+      const title = esc(limitsTitle(p, all));
+      return `<button class="ws-side-limit" data-w="view" data-view="usage" title="${title}" aria-label="${title}">${logo(p.providerId)}<span class="ws-lims">${twin ? `<span class="ws-lim-name">${esc(p.displayName)}</span>` : ''}${limitCells(short)}${limitResets(short, snap)}</span></button>`;
+    })
+    .join('');
+}
+
+/** The plan that answers here, above the message box where the sidebar is hidden. */
+function lineLimitsHtml() {
+  const c = W.conv?.conversation;
+  const p = profileById(c?.activeProfileId ?? W.newForm.profileId);
+  const snap = p && hasPlan(p) ? W.limits.get(p.id) : undefined;
+  const all = snap?.windows;
+  if (!all?.length) return '';
+  const short = shortLimits(all, (c ? c.model : W.newForm.model) ?? '');
+  const title = esc(limitsTitle(p, all));
+  return `<button type="button" class="ws-lims" data-w="view" data-view="usage" title="${title}" aria-label="${title}">${limitCells(short)}${limitResets(short, snap)}</button>`;
+}
+
+function cardLimitsHtml(p) {
+  const windows = W.limits.get(p.id)?.windows ?? [];
+  return windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('') || T`<span class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</span>`;
+}
+
+/** Shows new readings where they are, without touching the rest of the page. */
+function paintLimits() {
+  const side = $('#ws-side-limits');
+  if (side) side.innerHTML = sideLimitsHtml();
+  const line = $('#ws-line-limits');
+  if (line) line.innerHTML = lineLimitsHtml();
+  for (const el of $$('[data-limits]')) {
+    const p = profileById(el.dataset.limits);
+    if (p) el.innerHTML = cardLimitsHtml(p);
+  }
 }
 
 // ------------------------------------------------------------------ usage
@@ -1613,7 +1798,7 @@ function usageHtml() {
   if (!W.usage) return T`<p class="ws-muted">Loading…</p>`;
   const pol = W.usage.policy;
   return T`
-    <div class="ws-grid">${W.usage.profiles.map(usageCard).join('')}</div>
+    <div class="ws-grid" id="ws-usage-cards">${W.usage.profiles.map(usageCard).join('')}</div>
     <section class="ws-section"><div class="ws-section-h"><h2>Policy</h2></div>
       <form class="ws-form" data-w-form="policy">
         <label class="ws-check"><input type="checkbox" name="preferSubscription" ${pol.preferSubscription ? 'checked' : ''} ${W.admin ? '' : 'disabled'}> Prefer subscription profiles for new conversations</label>
@@ -2166,6 +2351,9 @@ document.addEventListener('click', async (e) => {
       if (d.view === 'active') W.external = null;
       render();
       if (d.view === 'accounts') void loadStatuses();
+      break;
+    case 'tailscale':
+      void startTailscale();
       break;
     case 'monitor':
       showMonitor(true);
@@ -2781,6 +2969,8 @@ addEventListener('agentmonitor:unpaired', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && W.ready && W.conn !== 'live') live.reconnectNow();
+  void refreshLimits(60_000);
+  if (document.visibilityState === 'visible' && W.ready) void checkNet();
 });
 addEventListener('online', () => W.ready && live.reconnectNow());
 if ('serviceWorker' in navigator) {

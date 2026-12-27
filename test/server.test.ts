@@ -32,6 +32,7 @@ const calls: { kind: string; args: unknown[]; req: ActionRequest }[] = [];
 const view = baseView({ key: 'claude:abc', title: 'Fix login' });
 let shutdownCalled = false;
 let tailscaleUrl: string | undefined;
+let tailscaleStarts = 0;
 
 const deps: ServerDeps = {
   cfg,
@@ -76,6 +77,11 @@ const deps: ServerDeps = {
     },
     async enableServe() {
       return { ok: false, message: 'Tailscale is not installed on this PC.' };
+    },
+    starting: false,
+    async start() {
+      tailscaleStarts++;
+      return { ok: true, message: 'Tailscale is connected.' };
     },
   } as any,
   awake: { active: false, async update() {} } as any,
@@ -138,6 +144,36 @@ test('PC port: cross-site requests and changes without the client header are ref
   assert.equal(shutdownCalled, false);
 });
 
+test('PC port: Tailscale is started from the page, but not by a dry-run copy or another site', async () => {
+  tailscaleUrl = undefined;
+  const off = await request(ADMIN, 'GET', '/api/admin/tailscale');
+  assert.equal(off.status, 200);
+  assert.equal(off.json.running, false);
+  assert.equal(off.json.starting, false);
+  assert.equal(off.json.used, store.data.devices.length > 0);
+  assert.equal((await request(ADMIN, 'POST', '/api/admin/tailscale/start')).status, 403);
+  cfg.dryRun = true;
+  const dry = await request(ADMIN, 'POST', '/api/admin/tailscale/start', { headers: H });
+  cfg.dryRun = false;
+  assert.match(dry.json.message, /Dry run/);
+  assert.equal(tailscaleStarts, 0);
+  const r = await request(ADMIN, 'POST', '/api/admin/tailscale/start', { headers: H });
+  assert.deepEqual(r.json, { ok: true, message: 'Tailscale is connected.' });
+  assert.equal(tailscaleStarts, 1);
+});
+
+test('starting Tailscale together with the app: off at first, changed on the PC only', async () => {
+  assert.equal(store.data.settings.startTailscale, false);
+  const auth = { Authorization: `Bearer ${await pairPhone('Settings phone')}` };
+  const phone = await request(PHONE, 'PATCH', '/api/settings', { headers: auth, body: { startTailscale: true, keepAwake: 'always' } });
+  assert.equal(phone.status, 403);
+  assert.deepEqual([store.data.settings.startTailscale, store.data.settings.keepAwake], [false, 'off'], 'nothing of it was changed');
+  const pc = await request(ADMIN, 'PATCH', '/api/settings', { headers: H, body: { startTailscale: true } });
+  assert.equal(pc.json.startTailscale, true);
+  assert.equal(new Store(path.join(dir, 'state.json'), cfg.defaults).data.settings.startTailscale, true, 'kept after a restart');
+  await request(ADMIN, 'PATCH', '/api/settings', { headers: H, body: { startTailscale: false } });
+});
+
 test('PC port: pairing info has a 6-digit code, and a QR link once there is a phone address', async () => {
   tailscaleUrl = undefined;
   const a = await request(ADMIN, 'GET', '/api/admin/pairing');
@@ -165,7 +201,7 @@ test('PC port: settings are validated and saved', async () => {
   assert.equal(bad.status, 400);
   const ok = await request(ADMIN, 'PATCH', '/api/settings', { headers: H, body: { keepAwake: 'while-working', autoReconnect: 1, stuckMinutes: 30 } });
   assert.equal(ok.status, 200);
-  assert.deepEqual(ok.json, { keepAwake: 'while-working', autoReconnect: true }, 'unknown settings are ignored');
+  assert.deepEqual(ok.json, { keepAwake: 'while-working', autoReconnect: true, startTailscale: false }, 'unknown settings are ignored');
   const saved = new Store(path.join(dir, 'state.json'), cfg.defaults);
   assert.equal(saved.data.settings.autoReconnect, true, 'written to disk');
   const off = await request(ADMIN, 'PATCH', '/api/settings', { headers: H, body: { autoReconnect: false } });
@@ -338,6 +374,8 @@ test('phone port: PC-only routes do not exist for the phone', async () => {
     ['GET', '/api/admin/pairing'],
     ['POST', '/api/admin/shutdown'],
     ['POST', '/api/admin/tailscale/serve'],
+    ['GET', '/api/admin/tailscale'],
+    ['POST', '/api/admin/tailscale/start'],
     ['GET', '/api/admin/start-at-sign-in'],
     ['POST', '/api/admin/start-at-sign-in'],
     ['GET', '/api/summary'],

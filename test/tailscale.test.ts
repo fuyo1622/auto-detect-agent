@@ -1,52 +1,24 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { Tailscale } from '../src/tailscale.ts';
 import { compileFake, memoryLog, tempDir } from './helpers.ts';
 
-// A fake tailscale.exe that prints what the real CLI prints (status --json, serve status --json, serve --bg).
-const FAKE = `
-using System; using System.IO;
-static class Fake {
-  static int Main(string[] a) {
-    string dir = Environment.GetEnvironmentVariable("FAKE_TS_DIR");
-    string args = string.Join(" ", a);
-    File.AppendAllText(Path.Combine(dir, "calls.txt"), args + "\\n");
-    Func<string, bool> has = n => File.Exists(Path.Combine(dir, n));
-    if (has("daemon-down")) { Console.Error.WriteLine("failed to connect to local tailscaled; it doesn't appear to be running"); return 1; }
-    string state = has("logged-out") ? "NeedsLogin" : "Running";
-    if (args == "status --json") {
-      Console.WriteLine("{\\n  \\"Version\\": \\"1.88.1-t\\",\\n  \\"BackendState\\": \\"" + state + "\\",\\n  \\"Self\\": {\\n    \\"DNSName\\": \\"my-pc.tail1234.ts.net.\\"\\n  }\\n}");
-      return 0;
-    }
-    if (args == "serve status --json") {
-      if (!has("serving")) { Console.WriteLine("{}"); return 0; }
-      Console.WriteLine("{\\n  \\"TCP\\": {\\n    \\"443\\": {\\n      \\"HTTPS\\": true\\n    }\\n  },\\n  \\"Web\\": {\\n    \\"my-pc.tail1234.ts.net:443\\": {\\n      \\"Handlers\\": {\\n        \\"/\\": {\\n          \\"Proxy\\": \\"http://127.0.0.1:" + Environment.GetEnvironmentVariable("FAKE_TS_PORT") + "\\"\\n        }\\n      }\\n    }\\n  }\\n}");
-      return 0;
-    }
-    if (a.Length > 0 && a[0] == "serve") {
-      if (has("https-off")) { Console.Error.WriteLine("Serve is not enabled on your tailnet.\\nTo enable, visit:\\n\\n         https://login.tailscale.com/f/serve?node=nXXXX"); return 1; }
-      File.WriteAllText(Path.Combine(dir, "serving"), "1");
-      Console.WriteLine("Available within your tailnet:\\n\\nhttps://my-pc.tail1234.ts.net/\\n|-- proxy http://127.0.0.1:7420\\n\\nServe started and running in the background.");
-      return 0;
-    }
-    return 2;
-  }
-}`;
-
 const dir = tempDir(undefined);
-const state = path.join(dir, 'state');
+const programs = path.join(dir, 'Tailscale');
+const state = path.join(programs, 'state');
 const saved = { pf: process.env.ProgramFiles, pf86: process.env['ProgramFiles(x86)'] };
 const PORT = 7420;
 
 before(() => {
-  compileFake(path.join(dir, 'Tailscale'), 'tailscale.exe', FAKE);
+  const fake = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'FakeTailscale.cs'), 'utf8');
+  compileFake(programs, 'tailscale.exe', fake);
+  compileFake(programs, 'tailscale-ipn.exe', fake, 'winexe');
   fs.mkdirSync(state);
   process.env.ProgramFiles = dir; // the agent looks in %ProgramFiles%\Tailscale first
   process.env['ProgramFiles(x86)'] = dir;
-  process.env.FAKE_TS_DIR = state;
-  process.env.FAKE_TS_PORT = String(PORT);
 });
 after(() => {
   process.env.ProgramFiles = saved.pf;
@@ -56,7 +28,7 @@ after(() => {
 beforeEach(() => {
   for (const f of fs.readdirSync(state)) fs.rmSync(path.join(state, f));
 });
-const flag = (name: string) => fs.writeFileSync(path.join(state, name), '1');
+const flag = (name: string, text = '1') => fs.writeFileSync(path.join(state, name), text);
 const calls = () => fs.readFileSync(path.join(state, 'calls.txt'), 'utf8').trim().split('\n');
 
 test('signed in, not serving yet: no phone address', async () => {
@@ -77,7 +49,7 @@ test('"Turn on phone address" runs tailscale serve and then reports the https ad
 });
 
 test('serving a different port does not count', async () => {
-  flag('serving');
+  flag('serving', `http://127.0.0.1:${PORT}`);
   const s = await new Tailscale(PORT + 1, memoryLog()).refresh(true);
   assert.equal(s.serving, false);
 });
@@ -94,6 +66,7 @@ test('logged out: not running, and serve is not even asked', async () => {
   const s = await new Tailscale(PORT, memoryLog()).refresh(true);
   assert.equal(s.running, false);
   assert.equal(s.state, 'NeedsLogin');
+  assert.equal(s.needs, 'login');
   assert.equal(calls().some((c) => c.startsWith('serve')), false);
 });
 
@@ -102,6 +75,7 @@ test('Tailscale service not running: the reason is shown, not a stack of command
   const s = await new Tailscale(PORT, memoryLog()).refresh(true);
   assert.equal(s.running, false);
   assert.equal(s.state, "failed to connect to local tailscaled; it doesn't appear to be running");
+  assert.equal(s.needs, 'start');
 });
 
 test('results are cached for a minute unless forced', async () => {
@@ -112,4 +86,100 @@ test('results are cached for a minute unless forced', async () => {
   assert.equal(calls().length, n);
   await ts.refresh(true);
   assert.ok(calls().length > n);
+});
+
+// ---------------------------------------------------------------- starting it
+
+const opened = () => (fs.existsSync(path.join(state, 'opened.txt')) ? fs.readFileSync(path.join(state, 'opened.txt'), 'utf8').trim().split('\n').length : 0);
+// Explorer opens a program a moment later, which could reach into the next test: only the first test goes through it.
+const times = { pollMs: 50, settleMs: 300, timeoutMs: 15000 };
+const quick = { ...times, open: async (file: string) => void execFileSync(file) };
+
+test('Start: its app is opened like by a double click, and the phone address is back', async () => {
+  flag('daemon-down');
+  flag('slow');
+  flag('serving', `http://127.0.0.1:${PORT}`);
+  const ts = new Tailscale(PORT, memoryLog(), times);
+  const [a, b] = [ts.start(), ts.start()]; // two clicks
+  assert.equal(ts.starting, true);
+  assert.deepEqual(await a, { ok: true, message: 'Tailscale is connected. Phone address: https://my-pc.tail1234.ts.net' });
+  assert.equal(await b, await a);
+  assert.equal(ts.starting, false);
+  assert.equal(opened(), 1, 'opened once');
+  assert.equal(ts.status.running, true);
+  assert.equal(ts.status.needs, undefined);
+  assert.equal(calls().includes('up'), false, 'it connected by itself');
+});
+
+test('Start when it is connected already: nothing is opened', async () => {
+  const r = await new Tailscale(PORT, memoryLog(), quick).start();
+  assert.deepEqual(r, { ok: true, message: 'Tailscale is connected.' });
+  assert.equal(opened(), 0);
+});
+
+test('Start after "Disconnect" in Tailscale: `up` without flags, once', async () => {
+  flag('stopped');
+  const r = await new Tailscale(PORT, memoryLog(), quick).start();
+  assert.equal(r.ok, true, r.message);
+  assert.deepEqual(calls().filter((c) => c.startsWith('up')), ['up']);
+});
+
+test('an automatic start opens it, but leaves a "Disconnect" as it is; a click meanwhile connects', async () => {
+  flag('daemon-down');
+  assert.equal((await new Tailscale(PORT, memoryLog(), quick).start(true)).ok, true);
+  flag('daemon-down');
+  flag('stopped');
+  const ts = new Tailscale(PORT, memoryLog(), quick);
+  const r = await ts.start(true);
+  assert.deepEqual(r, { ok: false, message: 'Tailscale is open, but it was disconnected there.' });
+  assert.equal(calls().includes('up'), false);
+  const auto = ts.start(true);
+  assert.equal((await ts.start()).ok, true, 'the click');
+  assert.equal((await auto).ok, true);
+  assert.equal(calls().filter((c) => c === 'up').length, 1);
+});
+
+test('Start while signed out or not approved: says so, and does not sign in by itself', async () => {
+  flag('daemon-down');
+  flag('logged-out');
+  const ts = new Tailscale(PORT, memoryLog(), quick);
+  const r = await ts.start();
+  assert.equal(r.ok, false);
+  assert.match(r.message, /sign in/);
+  assert.equal(ts.status.needs, 'login');
+  fs.rmSync(path.join(state, 'logged-out'));
+  flag('approval');
+  const r2 = await ts.start();
+  assert.match(r2.message, /approved/);
+  assert.equal(calls().some((c) => /^(up|login)/.test(c)), false);
+});
+
+test('Start that never gets there ends with a hint, and can be tried again', async () => {
+  flag('daemon-down');
+  const files: string[] = [];
+  const ts = new Tailscale(PORT, memoryLog(), { ...quick, timeoutMs: 600, open: async (f) => void files.push(f) });
+  const r = await ts.start();
+  assert.equal(r.ok, false);
+  assert.match(r.message, /not connected yet/);
+  await ts.start();
+  assert.deepEqual(files, [path.join(programs, 'tailscale-ipn.exe'), path.join(programs, 'tailscale-ipn.exe')]);
+});
+
+test('another folder of programs can be set; without the app next to it nothing is started', async () => {
+  const lone = path.join(dir, 'lone');
+  fs.mkdirSync(path.join(lone, 'state'), { recursive: true });
+  fs.copyFileSync(path.join(programs, 'tailscale.exe'), path.join(lone, 'tailscale.exe'));
+  fs.writeFileSync(path.join(lone, 'state', 'daemon-down'), '1');
+  const r = await new Tailscale(PORT, memoryLog(), { ...quick, dir: lone }).start();
+  assert.equal(r.ok, false);
+  assert.match(r.message, /app was not found/);
+});
+
+test('a forced check does not settle for one that began before it', async () => {
+  const ts = new Tailscale(PORT, memoryLog());
+  const early = ts.refresh(true);
+  const forced = ts.refresh(true);
+  await early;
+  await forced;
+  assert.equal(calls().filter((c) => c === 'status --json').length, 2);
 });

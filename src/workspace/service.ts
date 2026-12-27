@@ -122,6 +122,7 @@ export class Workspace {
         log,
         bridge: this.bridge,
         usage: d.agents.claudeUsage,
+        models: d.agents.claudeModels,
         onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
         runsDir: path.join(this.dataDir, 'runs'),
         permissionServer: () => (PACKAGED ? { command: process.execPath, args: ['mcp-permission'] } : { command: process.execPath, args: [path.join(ROOT, 'src', 'main.ts'), 'mcp-permission'] }),
@@ -137,6 +138,7 @@ export class Workspace {
         log,
         version: d.version,
         quota: () => d.agents.list?.find((a) => a.id === 'antigravity')?.quota,
+        onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
       }),
       'openai-api': new OpenAICompatAdapter(),
       'anthropic-api': new AnthropicAdapter(),
@@ -164,6 +166,8 @@ export class Workspace {
     const stop = engine.bus.subscribe((e) => this.write(e));
     let shown = JSON.stringify(this.programs());
     const onAgents = () => {
+      // Only the monitor reads Antigravity's limits.
+      for (const p of this.repo.listProfiles()) if (p.enabled && p.providerId === 'antigravity') this.engine.adapter(p.providerId)?.refreshLimits?.(p);
       const programs = this.programs();
       const now = JSON.stringify(programs);
       if (now === shown) return;
@@ -292,6 +296,8 @@ export class Workspace {
       billingLabel: billingLabel(p.billingType),
       metered: isMetered(p.billingType),
       capabilities: this.engine.adapter(p.providerId)?.capabilities(p) ?? def.capabilities,
+      /** The last reading of the plan's limits; newer ones arrive as `rate_limits.updated`. */
+      rateLimits: isMetered(p.billingType) ? undefined : this.repo.getRateLimits(p.id),
     };
   }
 
@@ -345,6 +351,8 @@ export class Workspace {
         } catch (e) {
           if (e instanceof WorkspaceError) throw new HttpError(e.status, e.message, e.code);
           if (e instanceof FolderError || e instanceof ImportError) throw new HttpError(400, e.message);
+          // It was still being answered when the app closed.
+          if (!this.repo.db.isOpen) throw new HttpError(503, 'Agent Monitor is stopping.', 'stopping');
           throw e;
         }
       };

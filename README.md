@@ -52,7 +52,9 @@ Monitor, delete `workspace.db`, `workspace.db-wal` and `workspace.db-shm`, and r
 
 ## Phone setup (once, about 10 minutes)
 
-1. **Tailscale** on the PC and on the iPhone, signed in to the same account (<https://tailscale.com/download>).
+1. **Tailscale** on the PC and on the iPhone, signed in to the same account (<https://tailscale.com/download>). When it
+   is off on the PC, Agent Monitor can start it: **Start** in the workspace's sidebar (shown once a phone or computer is
+   paired) or **Start Tailscale** on the Phone setup page. Signing in stays with Tailscale.
 2. **Phone address.** The setup page turns it on (Phone setup → **Turn on phone address**; the installer already
    tries this). It is reachable only from your own Tailscale devices. If Tailscale asks for HTTPS certificates, turn
    them on in the Tailscale admin console (DNS → HTTPS Certificates) and try again.
@@ -80,11 +82,14 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
   the Antigravity app and CLI stay separate; its own Remote Control reaches those.
 - **Model and thinking level** are two choices next to the message box, for Claude Code, Codex and Antigravity. Only the
   levels of the chosen model are offered, and each reply names the one it used. **Default** leaves it to the agent's own
-  settings, which are never changed. Codex's *Ultra* and *Persistent* run extra agents or keep going by themselves, so they
+  settings, which are never changed. For Claude Code the list is its own: *Opus 5.6 (latest)* moves on to the next Opus
+  when there is one, *Opus 5.5* stays with that version. Codex's *Ultra* and *Persistent* run extra agents or keep going by themselves, so they
   are offered only for sessions in a terminal (New session, below).
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
 - **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
-- **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets.
+- **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets. The limits of every plan are
+  also at the bottom of the sidebar, on narrow screens above the message box for the agent that answers, and on the
+  cards in **Agents & accounts**. They are read again every 5 minutes while the page is open, which uses no tokens.
 - **Import** reads the export files of ChatGPT and Claude. Nothing is synced with their websites.
 - For the Anthropic API, server-side fallback is on: if the model declines a request, Anthropic may answer with
   another model, and the reply names it. Each profile can turn this off.
@@ -199,12 +204,15 @@ Remote Control**.
   choosing Sleep still sleeps. For Remote Control from the phone, "Always" is the most reliable.
 - **Auto-reconnect** (off by default): when an idle terminal session loses Remote Control, reopens it after 2 minutes,
   at most 3 times an hour, and tells the phone.
+- **Start Tailscale too** (off by default, changed on the PC only): opens Tailscale when Agent Monitor starts and it is
+  off. With **Start when you sign in**, the phone reaches the PC again after a restart and sign-in. If you chose
+  "Disconnect" in Tailscale, it stays disconnected until you click **Start**.
 
 ## Troubleshooting
 
 - **The phone says "Can't reach your PC":** the PC must be awake with Agent Monitor running, and Tailscale must be
-  running and connected on both the PC (its tray icon) and the phone. The dashboard's Phone setup page shows whether
-  the phone address is on.
+  running and connected on both the PC and the phone. The dashboard's Phone setup page shows whether the phone address
+  is on, and starts Tailscale on the PC when it is off.
 - **It opens in the browser instead of its window:** the PC has no WebView2 runtime. Windows 11 has it; on Windows 10,
   install Microsoft's "Evergreen" WebView2 runtime. The same page is always at <http://127.0.0.1:7421> on this PC.
 - **No tray icon:** Agent Monitor isn't running: after a restart it starts by itself only if **Start when you sign
@@ -284,8 +292,8 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
 - `checkUpdates` (true): look up the newest versions of the agents, at `updateRegistry` (https://registry.npmjs.org)
 - `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
 - `tray`, `publicUrl` (empty = ask Tailscale), `vapidSubject`, `dryRun` (plan actions, never close or open anything)
-- `defaults`: starting values of the in-app settings (`keepAwake`, `autoReconnect`)
-- `paths`: where data and Claude's files are. Relative paths start from `%LOCALAPPDATA%\AgentMonitor` (installed) or
+- `defaults`: starting values of the in-app settings (`keepAwake`, `autoReconnect`, `startTailscale`)
+- `paths`: where data, Claude's files and Tailscale's programs (`tailscale`, empty = found by itself) are. Relative paths start from `%LOCALAPPDATA%\AgentMonitor` (installed) or
   this folder (from source).
 
 To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev` uses `scripts/dev-config.json`).
@@ -305,7 +313,8 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
   `agy remote-control status`, `agy models`, `opencode auth list`, `opencode service status`. Claude Code's limits come
   from a `get_usage` request to the program itself (`claude -p` with stream-json input, in safe mode). No message is
   sent, so it uses no tokens. Anthropic calls that request experimental: if it changes, the card says the usage could
-  not be read. It is asked every few minutes, and at most once a minute. Codex limits and remote
+  not be read. It is asked every few minutes, and at most once a minute. Its models and default model are asked the same
+  way (`initialize` and `get_settings`), about once an hour and after an update. Codex limits and remote
   control come from its app server (`codex app-server`, JSON-RPC over stdin and stdout). Folders come from the trusted
   lists in `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/antigravity-cli/settings.json`.
 

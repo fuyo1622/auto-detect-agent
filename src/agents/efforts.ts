@@ -51,6 +51,17 @@ export function groupLevels<T extends ModelOption & { isDefault?: boolean }>(fla
   return out;
 }
 
+/**
+ * The levels to choose from with this model. Without one: those of the default model, or while that isn't known, those
+ * that all models with levels share. The pages do the same (web/efforts.js).
+ */
+export function levelsOf(models: ModelOption[], model?: string): string[] {
+  const m = model ? models.find((x) => x.id === model) : models.find((x) => x.isDefault);
+  if (m || model) return m?.efforts ?? [];
+  const some = models.filter((x) => x.efforts?.length);
+  return (some[0]?.efforts ?? []).filter((e) => some.every((x) => x.efforts!.includes(e)));
+}
+
 /** The id the agent knows a grouped model by, at this level or else at its default one. */
 export function joinLevel(models: ModelOption[], model: string, effort?: string): string {
   const m = models.find((x) => x.id === model);

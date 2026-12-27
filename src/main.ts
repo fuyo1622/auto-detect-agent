@@ -143,7 +143,7 @@ async function runAgent(cfg: Config): Promise<void> {
   const notifier = new Notifier(cfg, store, log);
   notifier.init();
   const pairing = new Pairing(store);
-  const tailscale = new Tailscale(cfg.phonePort, log);
+  const tailscale = new Tailscale(cfg.phonePort, log, { dir: cfg.paths.tailscale });
   const awake = new KeepAwake(helper, store, log);
   const agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions });
   monitor.agentRemoteOn = (id) => agents.get(id)?.remote.state === 'on';
@@ -230,6 +230,15 @@ async function runAgent(cfg: Config): Promise<void> {
   void tailscale.refresh(true).then((s) => {
     log.info('tailscale:', s.installed ? (s.serving ? s.url : s.state) : 'not installed');
     agents.start(); // opencode's phone address needs Tailscale's state
+    if (!store.data.settings.startTailscale || !s.installed || s.running) return;
+    if (cfg.dryRun) return log.info('dry run: would start Tailscale');
+    void tailscale.start(true).then(
+      (r) => {
+        log.info('started Tailscale by itself:', r.message);
+        servers.broadcast();
+      },
+      (e) => log.warn('Tailscale could not be started:', (e as Error).message),
+    );
   });
   setInterval(() => void tailscale.refresh(), 60000).unref();
 

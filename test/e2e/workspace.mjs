@@ -1,7 +1,8 @@
 // Browser test of the AI workspace: the real app from source in headless Edge, with stand-in programs for Codex and
 // Claude Code (test/fixtures), its own data folder and ports 17440/17441. Nothing reaches a real provider or account.
 // It checks a chat reply, agent mode with an approval and a file change, Stop, provider switching with consent,
-// updating a program (a stand-in registry and updater), the phone view, the monitor switch, and that the page logs no errors. About a minute. `npm run e2e:workspace` tests the
+// updating a program (a stand-in registry and updater), the phone view, the monitor switch, starting Tailscale (a stand-in
+// too, the real one is not touched), and that the page logs no errors. About a minute. `npm run e2e:workspace` tests the
 // source, `npm run e2e:workspace:exe` the built dist\AgentMonitor.exe (it unpacks into a sandbox, not the installed copy).
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -33,6 +34,15 @@ fs.writeFileSync(path.join(PROJECT, 'README.md'), '# e2e\n');
 fs.copyFileSync(path.join(ROOT, 'test', 'fixtures', 'fake-codex.mjs'), path.join(HERE, 'fake-codex.mjs')); // a copy, so it can look updated
 git('add', '.');
 git('commit', '-qm', 'init');
+// A stand-in for Tailscale's two programs, compiled here. It is off until its app is opened.
+const TAILSCALE = path.join(HERE, 'tailscale');
+const ts = (name) => path.join(TAILSCALE, 'state', name);
+fs.mkdirSync(path.join(TAILSCALE, 'state'), { recursive: true });
+for (const [name, target] of [['tailscale.exe', 'exe'], ['tailscale-ipn.exe', 'winexe']])
+  execFileSync('C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe', ['-nologo', `-target:${target}`, `-out:${path.join(TAILSCALE, name)}`, path.join(ROOT, 'test', 'fixtures', 'FakeTailscale.cs')]);
+fs.writeFileSync(ts('daemon-down'), '1');
+fs.writeFileSync(ts('slow'), '1');
+fs.writeFileSync(ts('serving'), 'http://127.0.0.1:17440');
 // The version list Agent Monitor asks (a stand-in for the npm registry).
 const lookups = [];
 const registry = http.createServer((req, res) => {
@@ -49,7 +59,7 @@ fs.writeFileSync(
     dryRun: false, // the update really runs, on the stand-in; the real agents are off or replaced below
     updateRegistry: `http://127.0.0.1:${registry.address().port}`,
     tray: false,
-    paths: { data: DATA, claudeHome: path.join(HERE, 'claude-home'), claudeAppData: path.join(HERE, 'claude-appdata') },
+    paths: { data: DATA, claudeHome: path.join(HERE, 'claude-home'), claudeAppData: path.join(HERE, 'claude-appdata'), tailscale: TAILSCALE },
     agents: { codex: { command: path.join(HERE, 'fake-codex.mjs') }, claude: { command: path.join(ROOT, 'test', 'fixtures', 'fake-claude.mjs') }, antigravity: { enabled: false }, opencode: { enabled: false } },
   }),
 );
@@ -57,11 +67,15 @@ fs.writeFileSync(
 step(EXE ? 'start the packaged app' : 'start the app from source');
 const logFile = path.join(HERE, 'console.txt');
 const env = { ...process.env, FAKE_CODEX_STATE: CODEX_STATE, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
-const app = EXE
-  ? spawn(EXE, ['--foreground'], { cwd: path.dirname(EXE), env, stdio: ['ignore', 'pipe', 'pipe'] })
-  : spawn(process.execPath, [path.join(ROOT, 'src', 'main.ts'), '--foreground'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
-app.stdout.on('data', (d) => fs.appendFileSync(logFile, d));
-app.stderr.on('data', (d) => fs.appendFileSync(logFile, d));
+const startApp = () => {
+  const p = EXE
+    ? spawn(EXE, ['--foreground'], { cwd: path.dirname(EXE), env, stdio: ['ignore', 'pipe', 'pipe'] })
+    : spawn(process.execPath, [path.join(ROOT, 'src', 'main.ts'), '--foreground'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  p.stdout.on('data', (d) => fs.appendFileSync(logFile, d));
+  p.stderr.on('data', (d) => fs.appendFileSync(logFile, d));
+  return p;
+};
+let app = startApp();
 const api = async (method, p, body) => {
   const r = await fetch(ADMIN + p, { method, headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e' }, body: body ? JSON.stringify(body) : undefined }).catch(() => undefined);
   return r && { status: r.status, json: await r.json().catch(() => ({})) };
@@ -188,7 +202,43 @@ try {
   const after = await page.evaluate(`document.querySelector('#ws-msgs').innerText`);
   check('Claude Code answers after the switch, and the handoff is recorded', /Hi from fake Claude/.test(after) && /hi-from-fake-claude/.test(after) && /Switched|handoff|Handed/i.test(after), after.replace(/\s+/g, ' ').slice(-200));
 
+  step('a version of Claude Code’s model');
+  const versions = await options('#ws-model');
+  check('every version is offered, with the default named', /^\*Default model, Opus 5\.6 \(latest\) \(default\), .*Opus 5\.5, .*Haiku 4\.5, Opus 4\.6$/.test(versions), versions);
+  const saved = async (model) => {
+    for (let i = 0; i < 50 && (await api('GET', `/api/ws/conversations/${convId}`)).json.conversation.model !== model; i++) await sleep(100);
+  };
+  const levelAsked = async (n) => {
+    await sendText('which level?');
+    const said = `(document.querySelector('#ws-msgs').innerText.match(/model=\\S+ effort=\\S+/g) ?? [])`;
+    await page.waitFor(`${said}.length >= ${n}`, 20000).catch(() => undefined);
+    await idle();
+    return page.evaluate(`${said}.at(-1) ?? ''`);
+  };
+  await pick('#ws-model', 'claude-haiku-4-5-20251001');
+  await saved('claude-haiku-4-5-20251001');
+  await sleep(300);
+  check('a version without thinking levels has no menu for them', !(await page.evaluate(`!!document.querySelector('#ws-effort')`)));
+  await pick('#ws-model', 'claude-opus-5-5');
+  await saved('claude-opus-5-5');
+  await page.waitFor(`document.querySelectorAll('#ws-effort option').length === 6`, 10000).catch(() => undefined);
+  const chosen = await levelAsked(1);
+  check('the chosen version answers', chosen === 'model=claude-opus-5-5 effort=none', chosen);
+  await pick('#ws-model', '');
+  await saved(undefined);
+  await sleep(300);
+  const usual = await levelAsked(2);
+  check('and after going back to the default model, the default one', usual === 'model=claude-opus-5-6 effort=none', usual);
+
   step('plan limits of Claude Code');
+  await page.evaluate(`document.querySelector('[data-w=view][data-view=accounts]').click(), true`);
+  const account = `[...document.querySelectorAll('.ws-card')].find(c => /Claude Code/.test(c.innerText))?.querySelector('[data-limits]')?.innerText.replace(/\\s+/g, ' ') ?? ''`;
+  await page.waitFor(`/15%/.test(${account})`, 15000).catch(() => undefined);
+  check('the account card shows them without a visit to the usage page', /^5 hours 42% · resets .+ Week 15% · resets /.test(await page.evaluate(account)), await page.evaluate(account));
+  await click('#ws-side .ws-conv[aria-current=true]');
+  await page.waitFor(`!!document.querySelector('#ws-composer')`);
+  const plans = `[...document.querySelectorAll('.ws-side-limit')].map(b => b.innerText.replace(/\\s+/g, ' ')).join(' | ')`;
+  check('next to a conversation, the sidebar shows every plan', /^C 5 hours 42% Week 15% \| X 5 hours 1[25]% Week 30%$/.test(await page.evaluate(plans)) /* 15 after a reply */ && !(await page.evaluate(`document.querySelector('#ws-line-limits').offsetHeight`)), await page.evaluate(plans));
   await page.evaluate(`document.querySelector('[data-w=view][data-view=usage]').click(), true`);
   const claudeCard = `[...document.querySelectorAll('.ws-card')].find(c => /Claude Code/.test(c.innerText))?.innerText.replace(/\\s+/g, ' ') ?? ''`;
   await page.waitFor(`/15%/.test(${claudeCard})`, 15000).catch(() => undefined);
@@ -256,6 +306,7 @@ try {
   check('it shows that it is updating', (await program()).update.state === 'running');
   await page.waitFor(`/was updated from 0\\.1\\.0 to 0\\.2\\.0/.test(document.querySelector('#ws-programs')?.innerText ?? '')`, 15000);
   check('then the new version, with nothing left to do', /0\.2\.0 0\.2\.0 Up to date/.test(await row()) && !/Update$/m.test((await $text('.ws-side-nav')).split('\n')[0]), await row());
+  check('Tailscale is off, but no phone is paired yet: nothing is said about it', (await api('GET', '/api/admin/tailscale')).json.running === false && (await $text('#ws-side-net')) === '');
   await pickCodex();
   await page.waitFor(`/Fake next/.test(document.querySelector('#ws-composer select')?.innerText ?? '')`, 10000).catch(() => undefined);
   check('its new model is offered without a restart or reload', /Fake next/.test(await modelNames()), await modelNames());
@@ -276,6 +327,8 @@ try {
   const mobile = await page.evaluate(`(() => { const s = document.querySelector('#ws-side'); const r = s.getBoundingClientRect(); return { sideHidden: r.right <= 0 || getComputedStyle(s).visibility === 'hidden' || r.left >= innerWidth, overflow: document.documentElement.scrollWidth > innerWidth + 1, input: getComputedStyle(document.querySelector('#ws-input')).fontSize }; })()`);
   check('on a phone the sidebar is a drawer and nothing overflows sideways', mobile.sideHidden && !mobile.overflow, JSON.stringify(mobile));
   check('inputs use 16px text on a phone (no zoom on focus)', mobile.input === '16px', mobile.input);
+  const line = await page.evaluate(`(() => { const e = document.querySelector('#ws-line-limits'); return e.offsetHeight ? e.innerText.replace(/\\s+/g, ' ') : ''; })()`);
+  check('there the message box shows the plan that answers', /^5 hours \d+% Week \d+%$/.test(line), line);
   await click('[data-w=drawer]');
   await sleep(400);
   check('the drawer opens', await page.evaluate(`(() => { const r = document.querySelector('#ws-side').getBoundingClientRect(); return r.left >= 0 && r.right > 100; })()`));
@@ -303,6 +356,43 @@ try {
   await sleep(1000);
   await page.page('Network.setBlockedURLs', { urls: [] });
   check('when its first request fails, it tries again and does not end up in the monitor', await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg') && !document.body.classList.contains('v-monitor')`, 12000).catch(() => false));
+
+  step('Tailscale (stand-in), started from the app');
+  await page.waitFor(`!!document.querySelector('[data-w=tailscale]')`, 15000).catch(() => undefined);
+  check('with a paired phone the sidebar says that it is off', /Tailscale is off, so your phone can’t reach this PC/.test(await $text('#ws-side-net')), await $text('#ws-side-net'));
+  await page.evaluate(`(() => { const b = document.querySelector('[data-w=tailscale]'); b.click(); b.click(); return true; })()`);
+  check('it shows that it is starting', /Starting Tailscale…/.test(await $text('#ws-side-net')) && !(await page.evaluate(`!!document.querySelector('[data-w=tailscale]')`)));
+  check('once it is connected the line is gone', await page.waitFor(`document.querySelector('#ws-side-net').innerText === ''`, 30000).catch(() => false), await $text('#ws-toast'));
+  const net = (await api('GET', '/api/admin/tailscale')).json;
+  check('its app was opened once, and the phone address is back', net.running && net.url === 'https://my-pc.tail1234.ts.net' && fs.readFileSync(ts('opened.txt'), 'utf8').trim() === 'opened', JSON.stringify(net));
+  check('a phone cannot start it', (await fetch('http://127.0.0.1:17440/api/admin/tailscale/start', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e', Authorization: `Bearer ${token}` }, body: '{}' })).status === 404);
+  fs.writeFileSync(ts('daemon-down'), '1');
+  await api('POST', '/api/admin/pairing', {}); // looks again
+  await click('[data-w=monitor]');
+  await page.evaluate(`location.hash = '#pc', true`);
+  await page.waitFor(`!!document.querySelector('[data-act=pc-tailscale]')`, 10000).catch(() => undefined);
+  check('the phone setup page has the button too', /Tailscale is off[^]*Start Tailscale/.test(await $text('#main')), (await $text('#main')).replace(/\s+/g, ' ').slice(0, 200));
+  await click('[data-act=pc-tailscale]');
+  check('and shows the phone address afterwards', await page.waitFor(`/Phone address is on: https:\\/\\/my-pc\\.tail1234\\.ts\\.net/.test(document.querySelector('#main').innerText)`, 30000).catch(() => false), (await $text('#main')).replace(/\s+/g, ' ').slice(0, 200));
+
+  await page.evaluate(`document.querySelector('[data-act=tab][data-tab=settings]').click(), true`);
+  await page.waitFor(`!!document.querySelector('[data-act=start-tailscale]')`, 10000).catch(() => undefined);
+  check('starting it with the app is an option, off at first', (await page.evaluate(`document.querySelector('[data-act=start-tailscale]')?.checked`)) === false);
+  await click('[data-act=start-tailscale]');
+  await page.waitFor(`/Saved/.test(document.body.innerText)`, 5000).catch(() => undefined);
+  const phoneSets = await fetch('http://127.0.0.1:17440/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e', Authorization: `Bearer ${token}` }, body: '{"startTailscale":false}' });
+  check('a phone cannot change it', phoneSets.status === 403 && (await api('GET', '/api/state')).json.agent.settings.startTailscale === true, phoneSets.status);
+  await api('POST', '/api/admin/shutdown');
+  for (let i = 0; i < 50 && app.exitCode === null; i++) await sleep(200);
+  const times = () => fs.readFileSync(ts('opened.txt'), 'utf8').trim().split('\n').length;
+  const openedBefore = times();
+  fs.writeFileSync(ts('daemon-down'), '1');
+  app = startApp();
+  let again;
+  for (let i = 0; i < 100 && !again?.running; i++, await sleep(200)) again = (await api('GET', '/api/admin/tailscale'))?.json;
+  check('started again, the app opens Tailscale by itself, once', again?.running && times() === openedBefore + 1, `${JSON.stringify(again)} opened ${times() - openedBefore}x`);
+  await page.waitFor(`document.querySelector('[data-act=start-tailscale]')?.checked === true && !/Can’t reach your PC/.test(document.body.innerText)`, 15000).catch(() => undefined);
+  check('and the setting is still on', await page.evaluate(`document.querySelector('[data-act=start-tailscale]')?.checked === true`));
 
   check('no errors in the page console', page.consoleErrors.length === 0, page.consoleErrors.join(' ; '));
 } catch (e) {

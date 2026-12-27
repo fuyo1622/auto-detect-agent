@@ -46,6 +46,7 @@ const S = {
   pc: null,
   devices: null,
   signIn: null, // PC only: { available, on } for "Start when you sign in"
+  tailscale: false, // PC only: Tailscale is installed
   folders: null, // folders a new session can start in (loaded when the New session sheet opens)
   launch: null, // the New session sheet's choices: { agent, cwd, custom, model, remote }
   busy: new Set(),
@@ -952,10 +953,17 @@ function settingsHtml() {
           <label class="toggle"><input type="checkbox" data-act="signin" ${S.signIn.on ? 'checked' : ''}><span></span><span class="sr">Start when you sign in</span></label></div>`
       : '';
 
+  const startTs =
+    S.who?.admin && S.tailscale && settings
+      ? T`<div class="row"><div class="grow">Start Tailscale too<small>When Agent Monitor starts and Tailscale is off, open it, so your phone can reach this PC. Together with “Start when you sign in”, also after a restart.</small></div>
+          <label class="toggle"><input type="checkbox" data-act="start-tailscale" ${settings.startTailscale ? 'checked' : ''}><span></span><span class="sr">Start Tailscale too</span></label></div>`
+      : '';
+
   const pcGroup = settings
     ? T`<div class="label">On the PC</div>
       <div class="group">
         ${signIn}
+        ${startTs}
         <div class="row"><div class="grow">Keep the PC awake<small>${st.agent.awake ? tr('Active now: the PC won’t sleep on its own.') : tr('Stops Windows from sleeping by itself, so sessions stay reachable.')}</small></div></div>
         <div class="segmented">${seg('off', tr('Off'))}${seg('while-working', tr('While working'))}${seg('always', tr('Always'))}</div>
         <div class="row"><div class="grow">Auto-reconnect<small>When a terminal session loses Remote Control and is idle, reopen it with Remote Control after 2 minutes (at most 3 times an hour).</small></div>
@@ -1036,11 +1044,10 @@ async function saveSettings(patch) {
 // Read again each time Settings opens: Windows' own Startup apps page can change it too.
 async function loadSignIn() {
   if (!S.who?.admin) return;
-  try {
-    S.signIn = await api('/api/admin/start-at-sign-in');
-  } catch {
-    S.signIn = undefined;
-  }
+  const get = (path) => api(path).catch(() => undefined);
+  const [signIn, ts] = await Promise.all([get('/api/admin/start-at-sign-in'), get('/api/admin/tailscale')]);
+  S.signIn = signIn;
+  S.tailscale = !!ts?.installed;
   if (S.tab === 'settings') renderMain();
 }
 
@@ -1064,7 +1071,12 @@ function pcHtml() {
   const line = (ok, text, help = '') => `<div class="row status-line">${mark(ok)}<div class="grow">${text}${help ? `<small>${help}</small>` : ''}</div></div>`;
   let tsRows = line(ts.installed, ts.installed ? tr('Tailscale is installed') : tr('Install Tailscale on this PC'), ts.installed ? '' : T`Download it from <a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a> and sign in.`);
   if (ts.installed) {
-    tsRows += line(ts.running, ts.running ? T`Signed in as ${esc(ts.dnsName || tr('this PC'))}` : tr('Sign in to Tailscale'), ts.running ? '' : T`Tailscale says: ${esc(ts.state || tr('not running'))}. Open Tailscale from the tray and log in.`);
+    const off = {
+      login: [tr('Sign in to Tailscale'), tr('Open Tailscale, then sign in with its icon next to the clock.'), tr('Open Tailscale')],
+      approval: [tr('This PC is not approved yet'), tr('Approve it in the Tailscale admin console.'), ''],
+    }[ts.needs] || [tr('Tailscale is off'), tr('Your phone and other computers can’t reach this PC until it is on.'), tr('Start Tailscale')];
+    tsRows += line(ts.running, ts.running ? T`Signed in as ${esc(ts.dnsName || tr('this PC'))}` : off[0], ts.running ? '' : off[1]);
+    if (!ts.running && off[2]) tsRows += `<div class="row"><button class="btn primary block ${S.tsStarting ? 'busy' : ''}" data-act="pc-tailscale">${S.tsStarting ? tr('Starting Tailscale…') : off[2]}</button></div>`;
   }
   if (ts.running) {
     tsRows += ts.serving
@@ -1295,6 +1307,18 @@ document.addEventListener('click', (e) => {
     case 'pc-code':
       loadPc(true);
       break;
+    case 'pc-tailscale':
+      if (S.tsStarting) break;
+      S.tsStarting = true;
+      renderMain();
+      api('/api/admin/tailscale/start', { method: 'POST' })
+        .then((r) => toast(fromPC(r.message), r.ok ? 'ok' : 'error'))
+        .catch((err) => toast(err.message, 'error'))
+        .finally(() => {
+          S.tsStarting = false;
+          loadPc();
+        });
+      break;
     case 'pc-serve':
       el.classList.add('busy');
       api('/api/admin/tailscale/serve', { method: 'POST' })
@@ -1324,6 +1348,8 @@ document.addEventListener('change', (e) => {
       .catch((err) => toast(err.message, 'error'));
   } else if (d.act === 'auto') {
     saveSettings({ autoReconnect: el.checked });
+  } else if (d.act === 'start-tailscale') {
+    saveSettings({ startTailscale: el.checked });
   } else if (d.act === 'signin') {
     saveSignIn(el.checked);
   } else if (d.act === 'l-folder' && S.launch) {

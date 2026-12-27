@@ -175,6 +175,8 @@ export interface ModelOption {
   efforts?: string[];
   /** The level it uses when none is chosen, where that is known. */
   defaultEffort?: string;
+  /** The agent uses this one when none is chosen. */
+  isDefault?: boolean;
 }
 
 export interface AgentStatus {
@@ -228,6 +230,8 @@ export type KeepAwake = 'off' | 'while-working' | 'always';
 export interface Settings {
   keepAwake: KeepAwake;
   autoReconnect: boolean;
+  /** Open Tailscale when Agent Monitor starts and it is off. Changed on the PC only. */
+  startTailscale: boolean;
   /** The language of the pages on this PC, for the tray icon. Missing: that of Windows. */
   language?: Lang;
 }

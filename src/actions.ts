@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGENTS, launchCommand } from './agents/defs.ts';
-import { EFFORT_RE, joinLevel } from './agents/efforts.ts';
+import { EFFORT_RE, joinLevel, levelsOf } from './agents/efforts.ts';
 import type { Agents } from './agents/registry.ts';
 import type { Config } from './config.ts';
 import { describeLaunch, isAlive, killTree, launchInTerminal, launchPackagedApp } from './launch.ts';
@@ -96,9 +96,7 @@ export class Actions extends EventEmitter {
     }
     const effort = input.effort?.trim() || undefined;
     if (effort) {
-      // Without a model it has to be a level that all of them take: the agent picks the model itself.
-      const offered = (model ? status?.models.filter((m) => m.id === model) : status?.models) ?? [];
-      if (!def.launchModels || !EFFORT_RE.test(effort) || !offered.length || !offered.every((m) => m.efforts?.includes(effort))) {
+      if (!def.launchModels || !EFFORT_RE.test(effort) || !levelsOf(status?.models ?? [], model).includes(effort)) {
         return { ok: false, message: 'Pick a thinking level from the list.' };
       }
     }

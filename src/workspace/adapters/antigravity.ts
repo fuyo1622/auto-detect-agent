@@ -72,6 +72,7 @@ export interface AntigravityOptions {
   version?: string;
   /** Plan usage, as the monitor reads it with `agy usage`. */
   quota?: () => RateLimitWindow[] | undefined;
+  onRateLimits?: (profileId: string, snap: RateLimitSnapshot) => void;
   idleMs?: number;
   timeouts?: Partial<AcpTimeouts>;
   spawn?: Spawner;
@@ -88,10 +89,15 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly turns = new Map<string, Turn>();
   private readonly sweeper: NodeJS.Timeout;
   private models: { at: number; list: ModelInfo[] } | undefined;
+  /** What a new session uses when no model is chosen (gemini-4-neon-high). `agy models` doesn't say it. */
+  private usual: string | undefined;
   private plan: string | undefined;
+  /** Profile -> the limits it was last given. */
+  private readonly limitsGiven = new Map<string, string>();
 
   constructor(o: AntigravityOptions) {
     this.o = o;
+    this.usual = readUsual(this.usualFile());
     this.sweeper = setInterval(() => this.sweep(), 30_000);
     this.sweeper.unref();
   }
@@ -208,10 +214,24 @@ export class AntigravityAdapter implements AgentAdapter {
       out.signedIn = false;
       out.problem = 'Not signed in. Use Sign in on this profile, or run agy login in a terminal.';
     } else out.problem = `The sign-in state could not be read (${cleanLine(r.error ?? text)}).`;
-    const windows = out.signedIn ? this.o.quota?.() : undefined;
-    // Antigravity's limits are per group of models, so a full one doesn't pause the whole profile.
-    if (windows?.length) out.rateLimits = { windows, plan: out.plan, reached: false, extraUsage: 'unknown', updatedAt: Date.now() } satisfies RateLimitSnapshot;
+    if (out.signedIn) out.rateLimits = this.limits(out.plan);
     return out;
+  }
+
+  /** Antigravity's limits are per group of models, so a full one doesn't pause the whole profile. */
+  private limits(plan = this.plan): RateLimitSnapshot | undefined {
+    const windows = this.o.quota?.();
+    return windows?.length ? { windows, plan, reached: false, extraUsage: 'unknown', updatedAt: Date.now() } : undefined;
+  }
+
+  /** Passes on what the monitor has read since. */
+  refreshLimits(profile: Profile): void {
+    if (profile.billingType !== 'subscription') return;
+    const snap = this.limits();
+    const now = JSON.stringify(snap?.windows);
+    if (!snap || this.limitsGiven.get(profile.id) === now) return;
+    this.limitsGiven.set(profile.id, now);
+    this.o.onRateLimits?.(profile.id, snap);
   }
 
   async listModels(profile: Profile): Promise<ModelInfo[]> {
@@ -219,14 +239,31 @@ export class AntigravityAdapter implements AgentAdapter {
     const cmd = this.o.command();
     if (!cmd) return [];
     const r = await runCli(cmd[0], [...cmd.slice(1), 'models'], 30_000, profileEnv(profile));
-    const list = groupLevels(parseAgyModels(r.stdout).map((m) => ({ id: m.id, label: m.label, images: true })));
+    const list = this.grouped(parseAgyModels(r.stdout));
     if (list.length) this.models = { at: Date.now(), list };
     return list;
   }
 
+  private grouped(flat: { id: string; label: string }[]): ModelInfo[] {
+    return groupLevels(flat.map((m) => ({ id: m.id, label: m.label, images: true, ...(m.id === this.usual ? { isDefault: true } : {}) })));
+  }
+
+  private usualFile(): string {
+    return path.join(this.o.dataDir, 'default-model.txt');
+  }
+
   /** What a new or reopened session says about the plan and the models is newer than any cached list. */
-  private learn(info: AcpSessionInfo): void {
-    if (info.models.length) this.models = { at: Date.now(), list: groupLevels(info.models.map((m) => ({ ...m, isDefault: m.id === info.currentModel, images: true }))) };
+  private learn(info: AcpSessionInfo, isNew: boolean): void {
+    if (isNew && info.currentModel && info.currentModel !== this.usual) {
+      this.usual = info.currentModel;
+      // Kept for the next start: the page offers the levels of the default model before the first turn.
+      try {
+        fs.writeFileSync(this.usualFile(), info.currentModel);
+      } catch (e) {
+        this.o.log.debug(`could not keep Antigravity's default model: ${(e as Error).message}`);
+      }
+    }
+    if (info.models.length) this.models = { at: Date.now(), list: this.grouped(info.models) };
     const tier = (info.meta?.antigravity as { tier?: { name?: unknown } } | undefined)?.tier?.name;
     if (typeof tier === 'string') this.plan = tier.slice(0, 60);
   }
@@ -294,8 +331,8 @@ export class AntigravityAdapter implements AgentAdapter {
       info = await rt.client.newSession(input.cwd);
       input.emit({ type: 'session.created', nativeSessionId: info.sessionId });
     }
-    this.learn(info);
-    rt.sessions.set(info.sessionId, { model: info.currentModel, defaultModel: info.currentModel });
+    this.learn(info, !known);
+    rt.sessions.set(info.sessionId, { model: info.currentModel, defaultModel: this.usual ?? info.currentModel });
     // "default" asks according to the settings above. Said explicitly, in case a session remembers a looser mode.
     if (info.modes.includes('default') && info.currentMode !== 'default') await rt.client.setMode(info.sessionId, 'default');
     return { id: info.sessionId };
@@ -418,5 +455,14 @@ export class AntigravityAdapter implements AgentAdapter {
       input.emit({ type: 'error', code: 'limit_reached', message: `${message} Antigravity’s limits are per group of models: wait for the reset, or pick another model.`, retryable: true });
     } else input.emit({ type: 'error', code: e.code ?? 'antigravity_error', message, retryable: e.code !== 'incompatible' });
     return { status: 'failed', nativeSessionId };
+  }
+}
+
+function readUsual(file: string): string | undefined {
+  try {
+    const id = fs.readFileSync(file, 'utf8').trim();
+    return /^[\w.:/@[\]-]{1,100}$/.test(id) ? id : undefined;
+  } catch {
+    return undefined; // not known yet
   }
 }

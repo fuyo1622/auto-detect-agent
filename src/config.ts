@@ -67,6 +67,8 @@ export interface Config {
     codexHome: string;
     /** Antigravity CLI's folder (settings, conversations). */
     agyHome: string;
+    /** Folder of Tailscale's programs. Empty: found automatically. */
+    tailscale: string;
   };
 }
 
@@ -83,7 +85,7 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   publicUrl: '',
   vapidSubject: 'mailto:auto-detect-agent@example.com',
   dryRun: false,
-  defaults: { keepAwake: 'off', autoReconnect: false },
+  defaults: { keepAwake: 'off', autoReconnect: false, startTailscale: false },
   agentRefreshMinutes: 5,
   agents: {},
   checkUpdates: true,
@@ -109,12 +111,13 @@ export function loadConfig(file = path.resolve(HOME, process.env.AGENT_MONITOR_C
     claudeAppData: path.join(appData, 'Claude'),
     codexHome: process.env.CODEX_HOME ?? path.join(home, '.codex'),
     agyHome: path.join(home, '.gemini', 'antigravity-cli'),
+    tailscale: '',
   };
   const defaults = { ...DEFAULTS.defaults, ...(user.defaults ?? {}) };
   return {
     ...DEFAULTS,
     ...user,
-    defaults: { keepAwake: defaults.keepAwake, autoReconnect: defaults.autoReconnect },
+    defaults: { keepAwake: defaults.keepAwake, autoReconnect: defaults.autoReconnect, startTailscale: defaults.startTailscale },
     agents: { ...(user.agents ?? {}) },
     // Relative paths in config.json are relative to the project folder (or the AgentMonitor folder when packaged).
     paths: Object.fromEntries(Object.entries({ ...defaultPaths, ...(user.paths ?? {}) }).map(([k, v]) => [k, v && path.resolve(HOME, v)])) as Config['paths'],

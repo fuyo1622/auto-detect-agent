@@ -303,11 +303,13 @@ export class Servers {
       r('PATCH', /^\/api\/settings$/, 'any', async (c) => {
         const s = d.store.data.settings;
         const b = c.body ?? {};
+        if (b.startTailscale !== undefined && !c.admin) throw new HttpError(403, 'This can only be changed on the PC.');
         if (b.keepAwake !== undefined) {
           if (!KEEP_AWAKE.has(b.keepAwake)) throw new HttpError(400, 'keepAwake must be off, while-working or always');
           s.keepAwake = b.keepAwake;
         }
         if (b.autoReconnect !== undefined) s.autoReconnect = !!b.autoReconnect;
+        if (b.startTailscale !== undefined) s.startTailscale = !!b.startTailscale;
         d.store.saveNow();
         d.log.info(`[${c.who}] settings:`, s);
         await d.awake.update(d.monitor.sessions);
@@ -382,6 +384,26 @@ export class Servers {
         const on = await d.startAtSignIn(!!c.body?.on);
         d.log.info(`[${c.who}] start at sign-in:`, on ? 'on' : 'off');
         return { available: true, on };
+      }),
+      // Asked again and again by the open page on this PC. While Tailscale is off, someone may be starting it right now.
+      r('GET', /^\/api\/admin\/tailscale$/, 'admin', async () => {
+        const s = await d.tailscale.refresh(!d.tailscale.status.running && Date.now() - d.tailscale.status.checkedAt > 5000);
+        return {
+          installed: s.installed,
+          running: s.running,
+          needs: s.needs,
+          url: s.url,
+          starting: d.tailscale.starting,
+          /** Something here is reached through it: a paired phone or computer. */
+          used: d.store.data.devices.length > 0 || !!d.workspace?.hosts.hasPaired(),
+        };
+      }),
+      r('POST', /^\/api\/admin\/tailscale\/start$/, 'admin', async (c) => {
+        if (d.cfg.dryRun) return { ok: true, message: 'Dry run, nothing was changed.' };
+        d.log.info(`[${c.who}] start Tailscale`);
+        const result = await d.tailscale.start();
+        this.broadcast();
+        return result;
       }),
       r('POST', /^\/api\/admin\/tailscale\/serve$/, 'admin', async () => {
         const result = await d.tailscale.enableServe();

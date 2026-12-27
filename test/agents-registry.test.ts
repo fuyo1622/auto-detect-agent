@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
+import type { ClaudeModelsProber } from '../src/agents/claude-models.ts';
 import type { ClaudeUsageAnswer } from '../src/agents/claude-usage.ts';
 import type { CodexProbe } from '../src/agents/codex-rpc.ts';
 import { Agents, type RemoteChange, type TailscaleLike, type VersionChange } from '../src/agents/registry.ts';
@@ -71,6 +72,10 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
     asks.claude++;
     return opts.usage?.() ?? { response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 32, resets_at: '2026-12-25T16:10:00+00:00' }, seven_day: { utilization: 5, resets_at: null } } } };
   };
+  const probeClaudeModels: ClaudeModelsProber = async () => ({
+    init: { response: { models: [{ value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6' }, { value: 'claude-opus-5-5', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5' }] } },
+    settings: {},
+  });
   const served: [number, string | undefined][] = [];
   const tsStatus: TailscaleStatus = { installed: true, running: true, serving: true, dnsName: 'pc.tail1.ts.net', url: 'https://pc.tail1.ts.net', proxies: { '443': 'http://127.0.0.1:7420' }, checkedAt: 0 };
   const tailscale: TailscaleLike = {
@@ -96,7 +101,7 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
     if (v instanceof Error) throw v;
     return v;
   };
-  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, fetchLatest, isScratch: () => false });
+  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, probeClaudeModels, fetchLatest, isScratch: () => false });
   return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked, asks };
 }
 
@@ -110,7 +115,7 @@ test('every installed agent: version, plan, quota, remote control and actions', 
   assert.equal(byId.claude.plan, 'Claude Max');
   assert.equal(byId.claude.remote.state, 'on');
   assert.match(byId.claude.remote.detail!, /1 of 2 sessions/);
-  assert.ok(byId.claude.models.some((m) => m.id === 'opus'));
+  assert.deepEqual(byId.claude.models.map((m) => m.label), ['Opus 5.6 (latest)', 'Opus 5.5']);
   assert.deepEqual(byId.claude.actions, ['refresh']);
   assert.deepEqual(byId.claude.quota, [
     { label: '5 hours', usedPercent: 32, resetsAt: Date.UTC(2026, 11, 25, 16, 10) },

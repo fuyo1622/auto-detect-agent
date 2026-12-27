@@ -52,6 +52,7 @@ export class Store {
       settings: {
         keepAwake: loaded?.settings?.keepAwake ?? defaults.keepAwake,
         autoReconnect: loaded?.settings?.autoReconnect ?? defaults.autoReconnect,
+        startTailscale: loaded?.settings?.startTailscale ?? defaults.startTailscale,
         ...(isLang(loaded?.settings?.language) ? { language: loaded.settings.language } : {}),
       },
       dismissed: loaded?.dismissed ?? {},

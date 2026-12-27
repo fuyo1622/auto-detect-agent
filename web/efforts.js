@@ -17,11 +17,15 @@ const NAMES = {
 /** A level this copy doesn't know yet keeps the provider's own word for it. */
 export const levelName = (level) => (Object.hasOwn(NAMES, level) ? NAMES[level]() : level.charAt(0).toUpperCase() + level.slice(1));
 
-/** What can be chosen with this model. Without one: the levels of the default model, or else those all models share. */
+/**
+ * What can be chosen with this model. Without one: the levels of the default model, or while that isn't known, those
+ * that all models with levels share. The PC checks the same (src/agents/efforts.ts).
+ */
 export function levelsOf(models, model) {
   const m = model ? models.find((x) => x.id === model) : models.find((x) => x.isDefault);
   if (m || model || !models.length) return { efforts: m?.efforts ?? [], byDefault: m?.defaultEffort };
-  return { efforts: (models[0].efforts ?? []).filter((e) => models.every((x) => x.efforts?.includes(e))) };
+  const some = models.filter((x) => x.efforts?.length);
+  return { efforts: (some[0]?.efforts ?? []).filter((e) => some.every((x) => x.efforts.includes(e))) };
 }
 
 /** The level to keep when another model is chosen: the same one if that model has it, else its default (''). */

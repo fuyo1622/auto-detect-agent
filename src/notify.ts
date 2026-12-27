@@ -18,6 +18,8 @@ export const DEFAULT_PREFS: NotifyPrefs = { problems: true, system: true, worksp
 
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX = 30;
+/** Without a limit, a connection that hangs would lose the push without a word in the log. */
+const SEND_TIMEOUT_MS = 30_000;
 
 const PROBLEM_LABEL: Record<string, string> = {
   dead: 'Stopped unexpectedly.',
@@ -84,7 +86,7 @@ export class Notifier {
       targets.map(async (d) => {
         try {
           const message = { ...payload, title: say(payload.title, d.lang), body: say(payload.body, d.lang) };
-          await webpush.sendNotification(d.push!.subscription, JSON.stringify(message), { TTL: 6 * 3600, urgency: 'high' });
+          await webpush.sendNotification(d.push!.subscription, JSON.stringify(message), { TTL: 6 * 3600, urgency: 'high', timeout: SEND_TIMEOUT_MS });
           sent++;
         } catch (e) {
           failed++;
@@ -97,7 +99,11 @@ export class Notifier {
         }
       }),
     );
-    if (sent) this.sentAt.push(now);
+    if (sent) {
+      this.sentAt.push(now);
+      // Accepted by the push service. Whether the phone then shows it can't be seen from here.
+      this.log.info(`push sent to ${sent} of ${targets.length}:`, say(payload.title));
+    }
     return { sent, failed };
   }
 

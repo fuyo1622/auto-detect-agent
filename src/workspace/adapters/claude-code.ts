@@ -6,6 +6,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ClaudeModelsReader } from '../../agents/claude-models.ts';
 import type { ClaudeUsageReader } from '../../agents/claude-usage.ts';
 import { CLAUDE_MODELS } from '../../agents/defs.ts';
 import { parseClaudeAuth } from '../../agents/parse.ts';
@@ -25,8 +26,6 @@ type Runner = (file: string, args: string[], timeoutMs?: number, env?: NodeJS.Pr
 /** "workspace" is a reserved MCP server name in Claude Code. */
 export const MCP_SERVER = 'agentmonitor';
 export const PERMISSION_TOOL = `mcp__${MCP_SERVER}__approve`;
-
-export const CLAUDE_CHAT_MODELS: ModelInfo[] = CLAUDE_MODELS.map((m) => ({ ...m, ...(m.id === 'opus' ? { isDefault: true } : {}) }));
 
 const CHAT_PROMPT =
   'You are being used as a general-purpose chat assistant from the Agent Monitor workspace (chat mode). No tools are available. ' +
@@ -76,6 +75,8 @@ export interface ClaudeOptions {
   runsDir: string;
   /** Asks Claude Code for the plan limits; shared with the monitor. */
   usage?: Pick<ClaudeUsageReader, 'read'>;
+  /** Asks Claude Code which models it offers; shared with the monitor. */
+  models?: Pick<ClaudeModelsReader, 'read'>;
   onRateLimits?: (profileId: string, snap: RateLimitSnapshot) => void;
   spawn?: Spawner;
   run?: Runner;
@@ -107,6 +108,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   private readonly statusCache = new Map<string, { at: number; status: AccountStatus }>();
   /** Profile -> time of the reading it was last given. */
   private readonly limitsAt = new Map<string, number>();
+  /** Session -> whether its last turn ran with a model that was chosen for it. */
+  private readonly chosen = new Map<string, boolean>();
   private disposed = false;
 
   constructor(o: ClaudeOptions) {
@@ -135,8 +138,20 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       .catch((e: Error) => this.o.log.warn(`could not store Claude Code's limits: ${e.message}`));
   }
 
-  async listModels(): Promise<ModelInfo[]> {
-    return CLAUDE_CHAT_MODELS;
+  async listModels(profile: Profile): Promise<ModelInfo[]> {
+    const exe = this.o.exe();
+    return exe && this.o.models ? (await this.o.models.read(exe, profileEnv(profile))).list : CLAUDE_MODELS;
+  }
+
+  /**
+   * Claude Code continues a session with the model it last used, also when that one was chosen for it and the
+   * conversation has gone back to the default since. Then the default has to be named, as it is set for this folder.
+   */
+  private async modelFor(exe: string, input: RunInput): Promise<string | undefined> {
+    const before = input.nativeSessionId ? this.chosen.get(input.nativeSessionId) : false;
+    if (input.model || before === false) return input.model;
+    const usual = (await this.o.models?.read(exe, profileEnv(input.profile), input.cwd))?.model;
+    return usual ?? (before ? 'default' : undefined);
   }
 
   async status(profile: Profile): Promise<AccountStatus> {
@@ -173,7 +188,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const newId = sessionId ? undefined : crypto.randomUUID();
 
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
-    if (input.model) args.push('--model', input.model);
+    const model = await this.modelFor(exe, input);
+    if (model) args.push('--model', model);
     if (input.effort) args.push('--effort', input.effort);
     if (sessionId) args.push('--resume', sessionId);
     else args.push('--session-id', newId!);
@@ -345,6 +361,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     if (mcpFile) fs.rmSync(mcpFile, { force: true });
     this.refreshLimits(profile, USAGE_AFTER_TURN_MS);
 
+    if (native) this.chosen.set(native, !!input.model);
     if (aborted) return { status: 'interrupted', nativeSessionId: native };
     if (lost) return { status: 'failed', sessionLost: true };
     if (!sawResult && !errored) {
