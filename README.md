@@ -90,7 +90,14 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets. The limits of every plan are
   also at the bottom of the sidebar, on narrow screens above the message box for the agent that answers, and on the
   cards in **Agents & accounts**. They are read again every 5 minutes while the page is open, which uses no tokens.
-- **Import** reads the export files of ChatGPT and Claude. Nothing is synced with their websites.
+- **Import** (on the PC) copies conversations that Codex, Claude Code and Antigravity already keep on this PC, with the
+  text of both sides but no commands, file changes or images. The originals are only read. If the folder of a
+  conversation is still there, your next message continues it there in agent mode, in a new session; the agent then reads
+  the earlier conversation again, which counts toward your plan. It also reads the export files of ChatGPT and Claude;
+  nothing is synced with their websites.
+- **Projects with settings of their own.** Claude Code settings, hooks and MCP servers in a project's folder can start
+  programs. The first time after Agent Monitor starts, and whenever those files change, the workspace asks whether you
+  trust them. It doesn't ask for folders you already trust in Claude Code.
 - For the Anthropic API, server-side fallback is on: if the model declines a request, Anthropic may answer with
   another model, and the reply names it. Each profile can turn this off.
 
@@ -291,6 +298,9 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
 - `agentRefreshMinutes` (5): how often versions, sign-ins, usage and remote control are checked
 - `checkUpdates` (true): look up the newest versions of the agents, at `updateRegistry` (https://registry.npmjs.org)
 - `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
+- `geminiWeb` (false): offer the Gemini web app in the workspace, by hand. Each question gets a button that copies it and
+  opens gemini.google.com, and you paste the answer back. It uses the Gemini app's own limits. Google offers no way for
+  other programs to use that plan, so the workspace doesn't automate the site.
 - `tray`, `publicUrl` (empty = ask Tailscale), `vapidSubject`, `dryRun` (plan actions, never close or open anything)
 - `defaults`: starting values of the in-app settings (`keepAwake`, `autoReconnect`, `startTailscale`)
 - `paths`: where data, Claude's files and Tailscale's programs (`tailscale`, empty = found by itself) are. Relative paths start from `%LOCALAPPDATA%\AgentMonitor` (installed) or

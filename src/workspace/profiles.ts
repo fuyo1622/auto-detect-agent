@@ -3,7 +3,7 @@
 // isolated config folder of its own (a separate CODEX_HOME / CLAUDE_CONFIG_DIR with its own login).
 import fs from 'node:fs';
 import path from 'node:path';
-import { isCli, PROVIDERS } from './providers.ts';
+import { isCli, isWeb, PROVIDERS } from './providers.ts';
 import { newId, type Repo } from './repo.ts';
 import type { BillingType, Profile, ProfileSettings, ProviderId } from './types.ts';
 import { PROVIDER_IDS } from './types.ts';
@@ -20,20 +20,21 @@ const API_KEY_ENV: Partial<Record<ProviderId, string[]>> = {
 const CONFIG_DIR_ENV: Partial<Record<ProviderId, string>> = { codex: 'CODEX_HOME', 'claude-code': 'CLAUDE_CONFIG_DIR' };
 
 /**
- * One profile per CLI provider, using the login that CLI already has. API profiles are added by the user.
+ * One profile per CLI provider, using the login that CLI already has, and one per web app if those are on (`web`).
+ * API profiles are added by the user.
  * A provider that a newer version added gets its profile once, at the first start of that version; a profile the user
  * removed doesn't come back.
  */
-export function seedProfiles(repo: Repo): void {
+export function seedProfiles(repo: Repo, web = false): void {
   const seeded = repo.getSetting<ProviderId[]>('seededProviders', repo.getSetting('profilesSeeded', false) ? ['codex', 'claude-code'] : []);
-  const missing = PROVIDER_IDS.filter((id) => isCli(id) && !seeded.includes(id));
+  const missing = PROVIDER_IDS.filter((id) => (isCli(id) || (web && isWeb(id))) && !seeded.includes(id));
   if (!missing.length) return;
   repo.tx(() => {
     for (const id of missing) {
       const def = PROVIDERS[id];
       repo.createProfile({
         providerId: id,
-        displayName: `${def.name} (your ${def.name} login)`,
+        displayName: isWeb(id) ? def.name : `${def.name} (your ${def.name} login)`,
         serviceId: def.serviceId,
         authType: def.authType,
         billingType: def.billingType,
@@ -66,6 +67,7 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
   const id = newId();
   let configDir: string | undefined;
   const cli = isCli(input.providerId);
+  const web = isWeb(input.providerId);
   if (cli && input.isolated) {
     if (!def.isolatedLogin) throw new Error(def.isolationNote ?? `${def.name} profiles can’t have a login of their own.`);
     configDir = path.join(profilesDir, id);
@@ -75,9 +77,9 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
     ? repo.createAccount({ providerId: input.providerId, displayName: input.accountName.trim().slice(0, 80), subscription: input.subscription?.trim().slice(0, 60) || undefined })
     : undefined;
   // API providers are always metered; CLI providers default to the plan but may be API-key logins (detected live).
-  const billing: BillingType = cli ? (input.billingType === 'api_credit' || input.billingType === 'pay_as_you_go' ? input.billingType : 'subscription') : (input.billingType === 'api_credit' ? 'api_credit' : 'pay_as_you_go');
+  const billing: BillingType = web ? 'subscription' : cli ? (input.billingType === 'api_credit' || input.billingType === 'pay_as_you_go' ? input.billingType : 'subscription') : (input.billingType === 'api_credit' ? 'api_credit' : 'pay_as_you_go');
   const settings: ProfileSettings = { ...(input.settings ?? {}) };
-  if (!cli) settings.apiEnabled = false; // metered billing is never on until the user turns it on
+  if (!cli && !web) settings.apiEnabled = false; // metered billing is never on until the user turns it on
   return repo.createProfile({
     id,
     providerId: input.providerId,

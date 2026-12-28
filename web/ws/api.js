@@ -94,7 +94,7 @@ export async function api(path, { method = 'GET', body } = {}) {
 }
 
 /** The first profile of an agent is named "Codex (your Codex login)" by the PC. Names that people gave stay as they are. */
-export const profileName = (name) => (/^(Claude Code|Codex|Antigravity) \(your \1 login\)$/.test(name) ? fromPC(name) : name);
+export const profileName = (name) => (/^((Claude Code|Codex|Antigravity) \(your \2 login\)|Gemini \(web\))$/.test(name) ? fromPC(name) : name);
 
 /** Sends a file as the raw request body. */
 export async function upload(path, file, onProgress) {

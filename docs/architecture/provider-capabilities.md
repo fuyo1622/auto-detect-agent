@@ -92,7 +92,9 @@ terminal with Remote Control.
 | Agent mode approvals | `--permission-prompt-tool mcp__agentmonitor__approve`: a stdio MCP server (`AgentMonitor.exe mcp-permission`) asks the workspace over a per-turn token | Stand-in only (the real MCP server and bridge are used in the tests) |
 | "Auto" for file edits (opt-in) | `--permission-mode acceptEdits`; commands still asked | Stand-in only |
 | Allow for the whole session | not available through the permission tool | Unsupported (only Allow once / Deny) |
-| Continue the session | `--resume <id>` | Stand-in only |
+| Working folder | the conversation's folder; an empty one of its own in chat mode. Up to 0.10.5 it was Agent Monitor's own folder by mistake | Experimentally verified 2026-12-28 |
+| The project's own settings (`.claude/settings*.json`, `.mcp.json`) | Claude Code's trust question doesn't come up in `-p` mode, so the workspace asks it, again when the files change; not for folders trusted in Claude Code | Stand-in only |
+| Continue the session | `--resume <id>`; an unknown one is recognized by `startup_failure_reason` | Experimentally verified 2026-12-28 |
 | Stop | ends the process; the next message resumes | Stand-in only |
 | Add to a running turn | n/a in `-p` mode | Unsupported |
 | Images | not passed in this integration | Unsupported |
@@ -100,6 +102,26 @@ terminal with Remote Control.
 | API key in use behind a subscription profile | `apiKeySource` in the init message: stopped before anything is sent | Stand-in only |
 | Separate profiles (`CLAUDE_CONFIG_DIR`) | its own config folder; API key variables removed from the environment | Unknown (needs a second real login) |
 | Terminal fallback (Remote Control) | the monitor's launcher | Experimentally verified (monitor end-to-end test, 0.4.0) |
+
+## Gemini (web): the Gemini app, by hand
+
+Checked 2026-12-28: Google documents no way for another program to use the Gemini app's plan. Gemini CLI stopped
+serving personal accounts on 2026-06-18 (Google points to Antigravity instead), the Gemini API is billed or rated
+separately, and Google may refuse sign-ins from browsers embedded in another app. So this profile prepares questions and
+keeps answers, and the user does the rest on gemini.google.com in their own browser.
+
+Hidden since 2026-12-28: copying by hand was too much work in practice. `"geminiWeb": true` in `config.json` brings it back.
+
+| Capability | How | Status |
+|---|---|---|
+| Question as a card, with a button that copies it and opens Gemini | `web_prompt` block; the address is fixed in the page | Stand-in only (nothing is sent to Google in tests) |
+| Prefilled question in the address | not documented by Google | Unsupported |
+| Answer pasted back, replaced later, also after a restart or from a phone | `POST …/messages/:id/answer` | Stand-in only |
+| Follow-up in the same Gemini chat, or the whole conversation for a new one | `GET …/messages/:id/prompt` | Stand-in only |
+| Handoff to and from the other agents, with preview and consent | as for every provider | Stand-in only |
+| Limits | only in Gemini: Settings → Usage limits (5 hours and weekly) | Unsupported |
+| Whether the limits are apart from Antigravity's | Gemini's help doesn't mention Antigravity; Antigravity's plans page speaks of "your shared Gemini quota" for AI Pro | Unknown |
+| Models, images, tools | chosen or attached in Gemini | Unsupported here |
 
 ## OpenAI API (bring your own key)
 
@@ -138,6 +160,22 @@ terminal with Remote Control.
 | Import a ChatGPT export (`conversations.json` or the export zip) | started by the user; branches resolved to the current one; stored as local copies, labeled as imports | Stand-in only (constructed export) |
 | Import a Claude export | same | Stand-in only (constructed export) |
 | Import twice | duplicates detected by source id | Stand-in only |
+
+## Conversations the agents keep on this PC
+
+Import → From this PC (PC only; a phone or a paired computer can't list or import them). Copies the text of both sides;
+commands, file changes and images stay out, and so does everything a program put into the conversation by itself.
+
+| Agent | Listed and read through | Continued through | Status |
+|---|---|---|---|
+| Codex | `thread/list`, `thread/read` of its app-server | `thread/fork` | Experimentally verified 2026-12-28 |
+| Claude Code | its session files (`~/.claude/projects/*/*.jsonl`); there is no command that lists them, so a new version may need changes here | `claude -p --resume <id> --fork-session` | Experimentally verified 2026-12-28 (2.1.358) |
+| Antigravity | `session/list`; `session/load` on a copy of the conversation's file | `session/fork` on a copy | Experimentally verified 2026-12-28. Conversations of `agy -p` are not in its own list, so they aren't offered |
+
+The original is never written to: each agent makes a session of its own with the earlier conversation in it. That happens
+with the first message, not at the import, so importing uses no tokens. If the folder is gone, or agents may not work
+there, the copy is plain text and can be continued with any profile, like an export. Conversations that were started in
+the workspace are left out. At most 500 per agent are listed.
 
 ## Kept from the monitor
 

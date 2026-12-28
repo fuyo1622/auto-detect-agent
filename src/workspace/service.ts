@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import type http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import type { Agents, VersionChange } from '../agents/registry.ts';
 import { NODE_FOR_SCRIPTS, PACKAGED, ROOT, type Config } from '../config.ts';
@@ -14,20 +15,23 @@ import { HostManager } from '../hosts/manager.ts';
 import { hostRoutes, mayUseHosts } from '../hosts/routes.ts';
 import { HttpError, type Ctx, type Route } from '../http-util.ts';
 import type { Logger } from '../log.ts';
+import { normPath } from '../util.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
 import { AntigravityAdapter } from './adapters/antigravity.ts';
 import { ClaudeCodeAdapter, PermissionBridge } from './adapters/claude-code.ts';
 import { CodexAdapter } from './adapters/codex.ts';
+import { GeminiWebAdapter } from './adapters/gemini-web.ts';
 import { OpenAICompatAdapter } from './adapters/openai-compat.ts';
 import type { AgentAdapter } from './adapters/types.ts';
 import { cleanPolicy, getPolicy, startOfDay, startOfMonth } from './budget.ts';
 import { openDb } from './db.ts';
-import { Engine, WorkspaceError, type NotifyPayload, type Who, type WsEvent } from './engine.ts';
+import { Engine, sessionView, WorkspaceError, type NotifyPayload, type Who, type WsEvent } from './engine.ts';
 import { FolderError } from './folders.ts';
 import { gitState } from './git.ts';
 import { ImportError, parseExport, saveImport } from './importers.ts';
+import { LocalImport } from './local-import.ts';
 import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
-import { billingLabel, isCli, isMetered, PROVIDERS } from './providers.ts';
+import { billingLabel, isCli, isMetered, isWeb, PROVIDERS } from './providers.ts';
 import { cleanSettings, Repo } from './repo.ts';
 import { requestId, RequestLog } from './requests.ts';
 import { SecretStore } from './secrets.ts';
@@ -74,6 +78,7 @@ function bool(v: unknown): boolean | undefined {
 export class Workspace {
   readonly repo: Repo;
   readonly engine: Engine;
+  private readonly local: LocalImport;
   readonly secrets: SecretStore;
   readonly bridge: PermissionBridge;
   readonly dataDir: string;
@@ -93,7 +98,7 @@ export class Workspace {
     this.profilesDir = path.join(cfg.paths.data, 'profiles');
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.repo = new Repo(openDb(d.dbFile ?? path.join(cfg.paths.data, 'workspace.db')));
-    seedProfiles(this.repo);
+    seedProfiles(this.repo, cfg.geminiWeb);
     this.secrets = d.secrets ?? new SecretStore(path.join(cfg.paths.data, 'secrets'));
     this.identity = new HostIdentity(cfg.paths.data, this.secrets, d.version ?? '0.0.0');
     this.repo.setSetting('hostId', this.identity.id);
@@ -125,6 +130,9 @@ export class Workspace {
         models: d.agents.claudeModels,
         onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
         runsDir: path.join(this.dataDir, 'runs'),
+        home: cfg.paths.claudeHome,
+        // As in Claude Code, a trusted folder covers what is in it; but not everything of the user's.
+        trusted: (folder) => d.agents.folders().some((f) => f.trustedBy.includes('claude') && normPath(f.path) !== normPath(os.homedir()) && !/^\.\.|^[a-z]:/i.test(path.relative(f.path, folder))),
         permissionServer: () => (PACKAGED ? { command: process.execPath, args: ['mcp-permission'] } : { command: process.execPath, args: [path.join(ROOT, 'src', 'main.ts'), 'mcp-permission'] }),
       }),
       antigravity: new AntigravityAdapter({
@@ -135,11 +143,13 @@ export class Workspace {
           return exe ? [exe] : undefined;
         },
         dataDir: path.join(this.dataDir, 'antigravity'),
+        home: cfg.paths.agyHome,
         log,
         version: d.version,
         quota: () => d.agents.list?.find((a) => a.id === 'antigravity')?.quota,
         onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
       }),
+      ...(cfg.geminiWeb ? { 'gemini-web': new GeminiWebAdapter() } : {}),
       'openai-api': new OpenAICompatAdapter(),
       'anthropic-api': new AnthropicAdapter(),
     };
@@ -154,6 +164,12 @@ export class Workspace {
       knownFolders: () => d.agents.folders().map((f) => f.path),
     });
     this.engine = engine;
+    this.local = new LocalImport({
+      repo: this.repo,
+      adapter: (id) => this.engine.adapter(id),
+      checkFolder: (dir) => this.engine.checkFolder(dir, { admin: true, name: 'import' }),
+      dataDir: this.dataDir,
+    });
     this.hosts = new HostManager({
       repo: this.repo,
       secrets: this.secrets,
@@ -302,7 +318,7 @@ export class Workspace {
   }
 
   private conversationView(conv: Conversation) {
-    const sessions = this.repo.listSessions(conv.id).map(({ seedContext, ...s }) => ({ ...s, seedChars: seedContext?.length ?? 0 }));
+    const sessions = this.repo.listSessions(conv.id).map(sessionView);
     const task = this.repo.getTask(conv.id);
     return {
       /** The last event this already contains: a client applies only later ones. */
@@ -317,12 +333,21 @@ export class Workspace {
     };
   }
 
+  /** The Gemini web app is hidden unless the config turns it on, also when it has a profile from before. */
+  private shown(id: ProviderId): boolean {
+    return !isWeb(id) || this.d.cfg.geminiWeb;
+  }
+
+  private profiles(): Profile[] {
+    return this.repo.listProfiles().filter((p) => this.shown(p.providerId));
+  }
+
   private usage() {
     const now = Date.now();
     const policy = getPolicy(this.repo);
     return {
       policy,
-      profiles: this.repo.listProfiles().map((p) => ({
+      profiles: this.profiles().map((p) => ({
         profileId: p.id,
         name: p.displayName,
         providerId: p.providerId,
@@ -376,11 +401,11 @@ export class Workspace {
         admin: c.admin,
         host: { id: this.identity.id, name: this.identity.name, version: this.d.version },
         hosts: mayUseHosts(c) ? this.hosts.list() : undefined,
-        providers: PROVIDER_IDS.map((id) => {
+        providers: PROVIDER_IDS.filter((id) => this.shown(id)).map((id) => {
           const def = PROVIDERS[id];
-          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, cli: isCli(id), isolatedLogin: !!def.isolatedLogin, isolationNote: def.isolationNote, approvals: def.approvals, available: !!this.engine.adapter(id) };
+          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, cli: isCli(id), web: isWeb(id), isolatedLogin: !!def.isolatedLogin, isolationNote: def.isolationNote, approvals: def.approvals, available: !!this.engine.adapter(id) };
         }),
-        profiles: this.repo.listProfiles().map((p) => this.publicProfile(p)),
+        profiles: this.profiles().map((p) => this.publicProfile(p)),
         projects: this.repo.listProjects(),
         programs: this.programs(),
         policy: getPolicy(this.repo),
@@ -444,6 +469,8 @@ export class Workspace {
         this.engine.decidePermission(c.params[0], c.params[1], c.body?.decision, who(c));
         return { ok: true };
       }),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/prompt$`), 'any', (c) => ({ text: this.engine.fullPrompt(c.params[0], c.params[1]) })),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/answer$`), 'any', (c) => this.engine.answerPrompt(c.params[0], c.params[1], str(c.body?.text, 200_000, 'Answer')!), { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/mode$`), 'any', (c) => {
         const b = c.body ?? {};
         if (b.mode !== 'chat' && b.mode !== 'agent') throw new HttpError(400, 'Mode must be chat or agent.');
@@ -522,7 +549,7 @@ export class Workspace {
       // ---------------------------------------------------------- profiles (status for all; changes on the PC only)
       r('GET', /^\/api\/ws\/profiles$/, 'any', async (c) => {
         const force = c.url.searchParams.get('refresh') === '1';
-        const list = this.repo.listProfiles();
+        const list = this.profiles();
         const out = await Promise.all(
           list.map(async (p) => {
             const status = p.enabled ? await this.engine.profileStatus(p, force) : { billing: 'unknown' as const, detail: 'Turned off.' };
@@ -544,7 +571,7 @@ export class Workspace {
       }),
       r('POST', /^\/api\/ws\/profiles$/, 'admin', (c) => {
         const b = c.body ?? {};
-        if (!PROVIDER_IDS.includes(b.providerId)) throw new HttpError(400, 'Unknown provider.');
+        if (!PROVIDER_IDS.includes(b.providerId) || !this.shown(b.providerId)) throw new HttpError(400, 'Unknown provider.');
         const def = PROVIDERS[b.providerId as ProviderId];
         if (b.isolated === true && isCli(b.providerId) && !def.isolatedLogin) throw new HttpError(400, def.isolationNote ?? 'This provider can’t have a second login.', 'no_isolation');
         const p = createProfile(this.repo, this.profilesDir, {
@@ -601,7 +628,7 @@ export class Workspace {
       }),
       r('PUT', new RegExp(`^/api/ws/profiles/${ID}/key$`), 'admin', async (c) => {
         const p = profile(c.params[0]);
-        if (p.authType !== 'api_key') throw new HttpError(400, 'This profile signs in through its own program, not with a key.');
+        if (p.authType !== 'api_key') throw new HttpError(400, p.authType === 'web' ? 'This profile has no key: you sign in on the website, in your own browser.' : 'This profile signs in through its own program, not with a key.');
         const key = str(c.body?.key, 500, 'Key')!.trim();
         if (/\s/.test(key) || key.length < 8) throw new HttpError(400, 'That does not look like an API key.');
         const ref = await this.secrets.put(key, p.credentialRef);
@@ -681,6 +708,15 @@ export class Workspace {
         this.engine.bus.publish('conversations.imported', { result: res });
         return res;
       }, { raw: IMPORT_LIMIT }),
+      // ---------------------------------------------------------- import (what the agents keep on this PC)
+      r('GET', /^\/api\/ws\/import\/local$/, 'admin', () => this.local.list(this.profiles())),
+      r('POST', /^\/api\/ws\/import\/local$/, 'admin', async (c) => {
+        const profile = this.profiles().find((p) => p.id === c.body?.profileId);
+        if (!profile) throw new HttpError(400, 'That profile no longer exists.');
+        const res = await this.local.import(profile, String(c.body.id ?? ''));
+        if (res.result === 'imported') this.engine.bus.publish('conversations.imported', { result: res });
+        return res;
+      }),
 
       // ---------------------------------------------------------- Claude Code permission prompts (this PC only)
       r('POST', /^\/api\/ws\/bridge\/permission$/, 'admin', async (c) => {
@@ -723,6 +759,7 @@ export class Workspace {
   /** Opens the provider's own sign-in in a console window, with this profile's config folder. */
   private async openLogin(p: Profile): Promise<{ ok: boolean; message: string }> {
     const { agentId: id, loginArgs: args } = PROVIDERS[p.providerId];
+    if (p.authType === 'web') throw new HttpError(400, 'You sign in on the website, in your own browser.');
     if (!id || !args) throw new HttpError(400, 'API profiles use a key: paste it in the profile instead.');
     const exe = this.d.agents.exe(id);
     if (!exe) throw new HttpError(400, `${PROVIDERS[p.providerId].name} is not installed on this PC.`);
@@ -756,6 +793,7 @@ export function exportMarkdown(conv: Conversation, messages: Message[], profileN
       else if (b.type === 'tool_call') lines.push(`> Tool: ${b.title} (${b.status})`, '');
       else if (b.type === 'permission') lines.push(`> Permission: ${b.title} — ${b.state}`, '');
       else if (b.type === 'error') lines.push(`> Error: ${b.message}`, '');
+      else if (b.type === 'web_prompt' && b.state === 'waiting') lines.push('> Waiting for the answer from the web app', '');
       else if (b.type === 'notice') lines.push(`> ${b.text}`, '');
       else if (b.type === 'handoff') lines.push(`> Switched from ${b.fromLabel ?? '?'} to ${b.toLabel} (${b.strategy})`, '');
       else if (b.type === 'image') lines.push(`> [image: ${b.name ?? b.attachmentId}]`, '');

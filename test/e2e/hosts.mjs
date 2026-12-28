@@ -136,11 +136,13 @@ try {
   tower = await open(browser, `http://127.0.0.1:${B.admin}/#hosts`, DESKTOP);
   await page.has('#ws-input');
   check('with one computer there is no host selector', !(await page.evaluate(`!!document.querySelector('#ws-host')`)));
+  await page.has('input[name=ws-new-profile]');
+  check('the Gemini web app is not offered unless the config turns it on', !(await page.evaluate(`/Gemini \\(web\\)/.test(document.body.innerText)`)));
 
   step('pair Tower from Laptop’s page');
   await tower.has('[data-w=host-code]');
   await tower.click('[data-w=host-code]');
-  await tower.has('.ws-code-big');
+  await tower.has('.ws-code-big', 40000); // the first time, Tower makes its key first: up to 30 s on a busy PC
   const code = (await tower.text('.ws-code-big')).replace(/\D/g, '');
   const printB = await tower.evaluate(`document.querySelector('.ws-callout .ws-print').innerText`);
   check('Tower shows a code and its fingerprint', /^\d{6}$/.test(code) && /^([0-9A-F]{4} ){7}[0-9A-F]{4}$/.test(printB), `${code} ${printB}`);
@@ -163,6 +165,19 @@ try {
   await page.until(`.ws-card[data-host="${idB}"]`, '/Online[^]*Antigravity/', 40000);
   check('Tower is listed as online with its system, version and agents', /Windows|Linux|macOS/.test(await page.text('#ws-main')) && /Antigravity/.test(await page.text(`.ws-card[data-host="${idB}"]`)), await page.text(`.ws-card[data-host="${idB}"]`));
   await page.shot('2-computers');
+  // The list was asked for, then something changes, then the older answer arrives: it must not undo the change.
+  await page.evaluate(`(() => { const f = window.fetch; window.fetch = async (...a) => { if (String(a[0]).includes('/api/admin/devices')) { window.fetch = f; window.asked = true; await new Promise((r) => (window.goOn = r)); } return f(...a); }; return true; })()`);
+  await page.click('[data-w=view][data-view=settings]');
+  await page.click('[data-w=view][data-view=hosts]');
+  await page.waitFor(`window.asked === true`);
+  await sleep(500);
+  await A.api('PATCH', `/api/hosts/${idB}`, { displayName: 'Tower B' });
+  await page.until('#ws-side', '/Tower B/');
+  await page.evaluate(`window.goOn(), true`);
+  await sleep(1000);
+  check('an older list of computers doesn’t undo a newer change', /Tower B/.test(await page.text(`.ws-card[data-host="${idB}"]`)), await page.text(`.ws-card[data-host="${idB}"]`));
+  await A.api('PATCH', `/api/hosts/${idB}`, { displayName: 'Tower' });
+  await page.waitFor(`!/Tower B/.test(document.body.innerText)`);
   await tower.click('[data-w=view][data-view=settings]');
   await tower.click('[data-w=view][data-view=hosts]');
   await tower.until('#ws-main', '/Laptop/');

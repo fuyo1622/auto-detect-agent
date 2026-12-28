@@ -4,7 +4,9 @@
   "dryRun": true,
   "tray": false,
   "paths": {
-    "data": "data-fake"
+    "data": "data-fake",
+    "claudeHome": "data-fake/claude-home",
+    "agyHome": "data-fake/gemini/antigravity-cli"
   },
   "agents": {
     "codex": {

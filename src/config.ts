@@ -51,6 +51,8 @@ export interface Config {
   updateRegistry: string;
   /** HTTPS port on the tailnet for opencode's web app (Agent Monitor itself uses 443). */
   opencodePhonePort: number;
+  /** Offer the Gemini web app in the workspace. Off: every question and answer has to be copied by hand. */
+  geminiWeb: boolean;
   paths: {
     data: string;
     web: string;
@@ -91,6 +93,7 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   checkUpdates: true,
   updateRegistry: 'https://registry.npmjs.org',
   opencodePhonePort: 8443,
+  geminiWeb: false,
 };
 
 /** AGENT_MONITOR_CONFIG points at another config file (`npm run dev` uses it to run a dry-run copy). */

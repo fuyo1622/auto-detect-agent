@@ -3,7 +3,7 @@
 // They are not synced with the web app: nothing here signs in to or reads from ChatGPT or claude.ai.
 import zlib from 'node:zlib';
 import type { Repo } from './repo.ts';
-import type { ContentBlock } from './types.ts';
+import type { ContentBlock, Conversation, Mode } from './types.ts';
 
 export type ExportKind = 'chatgpt' | 'claude';
 
@@ -224,10 +224,28 @@ export function parseExport(buf: Buffer): { kind: ExportKind; conversations: Imp
   return { kind, conversations: kind === 'chatgpt' ? parseChatGPT(all) : parseClaude(all) };
 }
 
+/** The copy that was made of a conversation earlier, if it is still here. */
+export function findImported(repo: Repo, source: string): string | undefined {
+  return (repo.db.prepare('select id from conversations where source = ? limit 1').get(source) as { id: string } | undefined)?.id;
+}
+
+/** Saves one conversation with the times it had. */
+export function saveCopy(repo: Repo, source: string, c: ImportedConversation, as: { mode: Mode; workingDir?: string; activeProfileId?: string } = { mode: 'chat' }): Conversation {
+  const conv = repo.createConversation({ title: c.title.slice(0, 200), source, ...as, createdAt: c.createdAt });
+  for (const m of c.messages) {
+    const content: ContentBlock[] = [{ type: 'text', text: m.text.slice(0, 500_000) }];
+    repo.addMessage({ conversationId: conv.id, role: m.role, content, status: 'complete', createdAt: m.createdAt });
+  }
+  return conv;
+}
+
+export function setUpdatedAt(repo: Repo, id: string, at: number | undefined): void {
+  if (at) repo.db.prepare('update conversations set updated_at = ? where id = ?').run(at, id);
+}
+
 /** Saves parsed conversations; ones already imported (same source and id) are skipped. */
 export function saveImport(repo: Repo, kind: ExportKind, conversations: ImportedConversation[]): ImportResult {
   const res: ImportResult = { kind, found: conversations.length, imported: 0, duplicates: 0, empty: 0 };
-  const exists = repo.db.prepare('select 1 from conversations where source = ? limit 1');
   repo.tx(() => {
     for (const c of conversations) {
       const source = `import:${kind}:${c.externalId}`.slice(0, 300);
@@ -235,16 +253,11 @@ export function saveImport(repo: Repo, kind: ExportKind, conversations: Imported
         res.empty++;
         continue;
       }
-      if (exists.get(source)) {
+      if (findImported(repo, source)) {
         res.duplicates++;
         continue;
       }
-      const conv = repo.createConversation({ title: c.title.slice(0, 200), source, mode: 'chat', createdAt: c.createdAt });
-      for (const m of c.messages) {
-        const content: ContentBlock[] = [{ type: 'text', text: m.text.slice(0, 500_000) }];
-        repo.addMessage({ conversationId: conv.id, role: m.role, content, status: 'complete', createdAt: m.createdAt });
-      }
-      if (c.updatedAt) repo.db.prepare('update conversations set updated_at = ? where id = ?').run(c.updatedAt, conv.id);
+      setUpdatedAt(repo, saveCopy(repo, source, c).id, c.updatedAt);
       res.imported++;
     }
   });

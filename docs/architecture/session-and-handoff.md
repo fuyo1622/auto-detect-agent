@@ -31,6 +31,8 @@ Switching profile closes it and opens a new one.
   left out, turns made to alternate).
 - **Mode bound to the session.** An Antigravity session keeps the mode it was started in. Switching between chat and
   agent mode therefore starts a new one with the conversation so far, and a notice says so.
+- **Copied session.** A conversation imported from an agent on this PC starts with the id of the original session. The
+  first message forks it (`thread/fork`, `--fork-session`, `session/fork`); from then on it has a session of its own.
 - **Lost session.** If the provider no longer knows the session (Codex forgot the thread, Claude Code says "No
   conversation found"), one new session is started on the same profile, seeded with the conversation so far, and
   the reply says so.

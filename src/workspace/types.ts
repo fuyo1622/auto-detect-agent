@@ -2,14 +2,17 @@
 // A conversation belongs to the workspace, not to any provider: one logical conversation can use several
 // native sessions (a Codex thread, a Claude Code session, plain API calls) over its life.
 
-/** How a profile authenticates. `external_cli`: the official CLI owns the login; the workspace never sees it. */
-export type AuthType = 'oauth' | 'api_key' | 'external_cli' | 'local';
+/**
+ * How a profile authenticates. `external_cli`: the official CLI owns the login; the workspace never sees it.
+ * `web`: the user is signed in on the provider's own site, in their own browser.
+ */
+export type AuthType = 'oauth' | 'api_key' | 'external_cli' | 'web' | 'local';
 
 /** Who pays. `subscription`: a plan's included usage. `api_credit` / `pay_as_you_go`: metered API billing. */
 export type BillingType = 'subscription' | 'api_credit' | 'pay_as_you_go' | 'local';
 
-export type ProviderId = 'codex' | 'claude-code' | 'antigravity' | 'openai-api' | 'anthropic-api';
-export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'antigravity', 'openai-api', 'anthropic-api'];
+export type ProviderId = 'codex' | 'claude-code' | 'antigravity' | 'gemini-web' | 'openai-api' | 'anthropic-api';
+export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'antigravity', 'gemini-web', 'openai-api', 'anthropic-api'];
 
 export type Mode = 'chat' | 'agent';
 
@@ -87,7 +90,10 @@ export interface Conversation {
   workingDir?: string;
   pinned: boolean;
   archived: boolean;
-  /** native, or where an imported copy came from ("import:chatgpt", "import:claude"). */
+  /**
+   * native, or what an imported copy was made of: "import:chatgpt:<id>" and "import:claude:<id>" from an export file,
+   * "import:<provider>:<its session id>" from an agent on this PC.
+   */
   source: string;
   createdAt: number;
   updatedAt: number;
@@ -141,6 +147,8 @@ export type ContentBlock =
       contextChars: number;
       note: string;
     }
+  /** A question for a provider's own web app: the user sends it there and pastes the answer, which follows as text. */
+  | { type: 'web_prompt'; prompt: string; state: 'waiting' | 'answered' }
   | { type: 'notice'; text: string };
 
 export interface Message {
@@ -253,6 +261,7 @@ export type AgentEvent =
   | { type: 'usage.updated'; usage: TokenUsage; model?: string; effort?: string }
   | { type: 'rate_limit.updated'; snapshot: RateLimitSnapshot }
   | { type: 'rate_limit.reached'; message: string; resetsAt?: number }
+  | { type: 'web.prompt'; text: string }
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string; code?: string; retryable?: boolean }
   | { type: 'runtime.disconnected'; message: string };

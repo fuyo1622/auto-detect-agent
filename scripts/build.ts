@@ -94,7 +94,18 @@ for (const vi of ResEdit.Resource.VersionInfo.fromEntries(res.entries)) {
   vi.outputToResourceEntries(res.entries);
 }
 res.outputResource(exe);
-fs.writeFileSync(OUT, Buffer.from(exe.generate()));
+const built = Buffer.from(exe.generate());
+// Antivirus or an open Explorer window may be reading the file that was just written: wait until they are done.
+for (let tries = 1; ; tries++) {
+  try {
+    fs.writeFileSync(OUT, built);
+    break;
+  } catch (e) {
+    if (tries === 20 || !['EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+    if (tries === 1) console.log('  (another program is reading the file: waiting for it)');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
 
 const mb = (fs.statSync(OUT).size / 1048576).toFixed(1);
 console.log(`\nBuilt ${path.relative(ROOT, OUT)} (${mb} MB, Agent Monitor ${version}).`);

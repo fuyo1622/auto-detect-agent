@@ -1,7 +1,7 @@
 // Browser test of the AI workspace: the real app from source in headless Edge, with stand-in programs for Codex and
 // Claude Code (test/fixtures), its own data folder and ports 17440/17441. Nothing reaches a real provider or account.
 // It checks a chat reply, agent mode with an approval and a file change, Stop, provider switching with consent,
-// updating a program (a stand-in registry and updater), the phone view, the monitor switch, starting Tailscale (a stand-in
+// a question for the Gemini web app (copying and opening are caught), updating a program (a stand-in registry and updater), the phone view, the monitor switch, starting Tailscale (a stand-in
 // too, the real one is not touched), and that the page logs no errors. About a minute. `npm run e2e:workspace` tests the
 // source, `npm run e2e:workspace:exe` the built dist\AgentMonitor.exe (it unpacks into a sandbox, not the installed copy).
 import { execFileSync, spawn } from 'node:child_process';
@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { CLAUDE_ID, writeLocal } from '../fixtures/local.mjs';
 import { connectBrowser, openPage, ownEdge, sleep, startEdge, stopEdge } from './cdp.mjs';
 
 ownEdge(17498);
@@ -34,6 +35,9 @@ fs.writeFileSync(path.join(PROJECT, 'README.md'), '# e2e\n');
 fs.copyFileSync(path.join(ROOT, 'test', 'fixtures', 'fake-codex.mjs'), path.join(HERE, 'fake-codex.mjs')); // a copy, so it can look updated
 git('add', '.');
 git('commit', '-qm', 'init');
+// Conversations the agents had on this PC before, to import.
+const CLAUDE_HOME = path.join(HERE, 'claude-home');
+writeLocal({ claudeHome: CLAUDE_HOME, agyHome: path.join(HERE, 'gemini', 'antigravity-cli'), folder: PROJECT });
 // A stand-in for Tailscale's two programs, compiled here. It is off until its app is opened.
 const TAILSCALE = path.join(HERE, 'tailscale');
 const ts = (name) => path.join(TAILSCALE, 'state', name);
@@ -59,14 +63,15 @@ fs.writeFileSync(
     dryRun: false, // the update really runs, on the stand-in; the real agents are off or replaced below
     updateRegistry: `http://127.0.0.1:${registry.address().port}`,
     tray: false,
-    paths: { data: DATA, claudeHome: path.join(HERE, 'claude-home'), claudeAppData: path.join(HERE, 'claude-appdata'), tailscale: TAILSCALE },
-    agents: { codex: { command: path.join(HERE, 'fake-codex.mjs') }, claude: { command: path.join(ROOT, 'test', 'fixtures', 'fake-claude.mjs') }, antigravity: { enabled: false }, opencode: { enabled: false } },
+    geminiWeb: true, // hidden by default
+    paths: { data: DATA, claudeHome: CLAUDE_HOME, agyHome: path.join(HERE, 'gemini', 'antigravity-cli'), claudeAppData: path.join(HERE, 'claude-appdata'), tailscale: TAILSCALE },
+    agents: { codex: { command: path.join(HERE, 'fake-codex.mjs') }, claude: { command: path.join(ROOT, 'test', 'fixtures', 'fake-claude.mjs') }, antigravity: { enabled: false, command: path.join(ROOT, 'test', 'fixtures', 'fake-agy.mjs') }, opencode: { enabled: false } },
   }),
 );
 
 step(EXE ? 'start the packaged app' : 'start the app from source');
 const logFile = path.join(HERE, 'console.txt');
-const env = { ...process.env, FAKE_CODEX_STATE: CODEX_STATE, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
+const env = { ...process.env, FAKE_CODEX_STATE: CODEX_STATE, FAKE_CODEX_FOLDER: PROJECT, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
 const startApp = () => {
   const p = EXE
     ? spawn(EXE, ['--foreground'], { cwd: path.dirname(EXE), env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -270,6 +275,84 @@ try {
   await click(`[data-w=open][data-id="${convId}"]`);
   await page.waitFor(`/Hi from fake Claude/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 10000);
 
+  step('Gemini web app, by hand');
+  await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.copied = t; }, window.open = (u) => { window.opened = u; return null; }, true`);
+  await click('[data-w=new]');
+  await page.waitFor(`!!document.querySelector('input[name=ws-new-profile][aria-label="Gemini (web)"]')`);
+  await click('input[name=ws-new-profile][aria-label="Gemini (web)"]');
+  await page.waitFor(`/choose the model there/.test(document.querySelector('#ws-composer-bar').innerText)`);
+  check('it has no model menu and no agent mode', await page.evaluate(`!document.querySelector('#ws-model') && document.querySelector('input[name=ws-new-mode][value=agent]').disabled`));
+  await sendText('Why is the sky blue?');
+  await page.waitFor(`!!document.querySelector('[data-w=web-open]')`, 10000);
+  check('a question waits as a card, and nothing is running', /Ask this in Gemini\s+Waiting for the answer/.test(await lastReply()) && (await api('GET', '/api/ws/bootstrap')).json.runs.length === 0, (await lastReply()).replace(/\s+/g, ' ').slice(0, 160));
+  await click('[data-w=web-open]');
+  await page.waitFor(`!!window.opened`);
+  check('one button copies it and opens Gemini', (await page.evaluate(`window.copied + ' > ' + window.opened`)) === 'Why is the sky blue? > https://gemini.google.com/app', await page.evaluate(`window.copied + ' > ' + window.opened`));
+  const paste = (text) => page.evaluate(`(() => { const d = new DataTransfer(); d.setData('text/plain', ${JSON.stringify('TEXT')}); document.querySelector('[data-web-answer]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); return true; })()`.replace('"TEXT"', JSON.stringify(text)));
+  await paste('Why is the sky blue?');
+  await page.waitFor(`/That is the question, not the answer/.test(document.querySelector('#ws-toast').innerText)`, 8000).catch(() => undefined);
+  check('pasting the question by mistake is noticed', /That is the question/.test(await $text('#ws-toast')) && (await page.evaluate(`document.querySelector('[data-web-answer]').value`)) === '', await $text('#ws-toast'));
+  await paste('Short waves **scatter** more. <img src=x onerror="window.hurt=1">');
+  await page.waitFor(`!document.querySelector('.ws-web')`, 8000).catch(() => undefined);
+  check('the pasted answer becomes the reply, as harmless Markdown', await page.evaluate(`[...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1).querySelector('.md strong')?.innerText === 'scatter' && !document.querySelector('#ws-msgs .md img') && !window.hurt`), (await lastReply()).replace(/\s+/g, ' ').slice(0, 160));
+  await sendText('And at sunset?');
+  await page.waitFor(`!!document.querySelector('[data-w=web-new]')`, 10000);
+  await click('[data-w=web-copy]');
+  await page.waitFor(`window.copied === 'And at sunset?'`, 5000).catch(() => undefined);
+  check('a follow-up copies only the new question', (await page.evaluate('window.copied')) === 'And at sunset?', await page.evaluate('window.copied'));
+  await click('[data-w=web-new]');
+  await page.waitFor(`window.copied.length > 60`, 5000).catch(() => undefined);
+  const whole = await page.evaluate('window.copied');
+  check('for a new Gemini chat the conversation comes along', /Why is the sky blue\?[^]*scatter[^]*And at sunset\?$/.test(whole), whole.replace(/\s+/g, ' ').slice(0, 200));
+  await click('[data-w=view][data-view=accounts]');
+  await page.waitFor(`[...document.querySelectorAll('.ws-card')].some((c) => /Gemini \\(web\\)/.test(c.innerText))`, 8000);
+  const webCard = await page.evaluate(`[...document.querySelectorAll('.ws-card')].find((c) => /Gemini \\(web\\)/.test(c.innerText)).innerText.replace(/\\s+/g, ' ')`);
+  check('its card asks for no key and says where the usage is', /Only Gemini shows it/.test(webCard) && !/Key|API usage|Sign in…/.test(webCard), webCard);
+  await click(`[data-w=open][data-id="${convId}"]`);
+  await page.waitFor(`/Hi from fake Claude/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 10000);
+
+  step('import conversations from this PC');
+  const original = path.join(CLAUDE_HOME, 'projects', PROJECT.replace(/[^a-zA-Z0-9]/g, '-'), `${CLAUDE_ID}.jsonl`);
+  const before2 = fs.readFileSync(original, 'utf8');
+  const rows = () => page.evaluate(`[...document.querySelectorAll('.ws-local-agent')].map((a) => a.querySelector('strong').innerText.split(' (')[0] + ': ' + [...a.querySelectorAll('.ws-local')].map((r) => (r.classList.contains('here') ? '+' : '') + r.querySelector('.ws-local-title').innerText).join(', ')).map((t) => t.trim()).join(' | ')`);
+  const tick = (sel) => page.evaluate(`(() => { const e = [...document.querySelectorAll('.ws-local-agent label')].find((l) => l.innerText.includes(${JSON.stringify('SEL')})); e.querySelector('input').click(); return true; })()`.replace('"SEL"', JSON.stringify(sel)));
+  await click('[data-w=view][data-view=import]');
+  await page.waitFor(`document.querySelectorAll('.ws-local').length === 6`, 15000).catch(() => undefined);
+  check('the conversations of each agent are listed', (await rows()) === 'Antigravity: Plan the database move | Claude Code: Dark theme and print view, What does this regex do? | Codex: Fix the login page, Which index does this query need?, Morning check', await rows());
+  await type('#ws-local-search', 'REGEX');
+  check('the search narrows them down', (await rows()) === 'Antigravity: | Claude Code: What does this regex do? | Codex:' && /Nothing found/.test(await $text('#ws-local-list')), await rows());
+  await type('#ws-local-search', '');
+  check('nothing is chosen at first', await page.evaluate(`document.querySelector('[data-w=local-import]').disabled`));
+  await tick('Claude Code');
+  await tick('Fix the login page');
+  check('an agent’s box takes all of its conversations', (await $text('#ws-local-bar')) === 'Import 3 selected', await $text('#ws-local-bar'));
+  await click('[data-w=local-import]');
+  await page.waitFor(`!!document.querySelector('#ws-local-result')`, 20000).catch(() => undefined);
+  check('they are imported and marked', /^3 conversation\(s\) imported\. Open the newest$/.test(await $text('#ws-local-result')) && (await rows()) === 'Antigravity: Plan the database move | Claude Code: +Dark theme and print view, +What does this regex do? | Codex: +Fix the login page, Which index does this query need?, Morning check', `${await $text('#ws-local-result')} ${await rows()}`);
+  const openCopy = async (title) => {
+    await page.evaluate(`[...document.querySelectorAll('#ws-side [data-w=open]')].find((e) => e.innerText.includes(${JSON.stringify(title)})).click(), true`);
+    await page.waitFor(`document.querySelector('#ws-title')?.value === ${JSON.stringify(title)} && [...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText.includes('This is a copy')`, 10000);
+  };
+  await openCopy('What does this regex do?');
+  check('without its folder a copy is text only, and nothing is sent before a profile is chosen', /choose a profile first/.test(await lastReply()) && /Review what to share/.test(await $text('#ws-composer')), (await $text('#ws-composer')).replace(/\s+/g, ' '));
+  await openCopy('Dark theme and print view');
+  const copy = await $text('#ws-msgs');
+  check('a copy has the text of both sides and none of what the agent was told besides', /Add a dark theme[^]*The theme is ready[^]*The print view works too/.test(copy) && !/HIDDEN/.test(copy) && copy.includes(PROJECT), copy.replace(/\s+/g, ' ').slice(0, 300));
+  await sendText('recall');
+  await page.waitFor(`[...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1).innerText.includes('copy of ${CLAUDE_ID}')`, 20000).catch(() => undefined);
+  check('the next message goes on from a copy of the agent’s session', (await lastReply()).includes(`copy of ${CLAUDE_ID}`), (await lastReply()).replace(/\s+/g, ' '));
+  await idle();
+  await page.evaluate(`document.body.classList.contains('ws-panel-open') || document.querySelector('[data-w=panel]').click(), true`);
+  await click('[data-w=panel-tab][data-tab=session]');
+  await sendText('where');
+  await page.waitFor(`((t) => /claude-fake/.test(t) && t.includes(${JSON.stringify(PROJECT)}))([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1).innerText)`, 20000).catch(() => undefined);
+  check('Claude Code works in the folder of the conversation', /claude-fake/.test(await lastReply()) && (await lastReply()).includes(PROJECT), (await lastReply()).replace(/\s+/g, ' '));
+  await idle();
+  const shownSession = await page.evaluate(`document.querySelector('#ws-panel .ws-break')?.innerText ?? ''`);
+  check('the side panel shows the new session, and the original is as it was', /^[0-9a-f-]{36}$/.test(shownSession) && shownSession !== CLAUDE_ID && fs.readFileSync(original, 'utf8') === before2, shownSession);
+  await click(`[data-w=open][data-id="${convId}"]`);
+  await page.waitFor(`/Hi from fake Claude/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 10000);
+
   step('update Codex from the app (stand-in updater)');
   const program = async () => (await api('GET', '/api/ws/bootstrap')).json.programs.find((p) => p.id === 'codex');
   const row = () => page.evaluate(`[...document.querySelectorAll('#ws-programs tbody tr')].find(r => /Codex/.test(r.innerText))?.innerText.replace(/\\s+/g, ' ') ?? ''`);
@@ -329,6 +412,11 @@ try {
   check('inputs use 16px text on a phone (no zoom on focus)', mobile.input === '16px', mobile.input);
   const line = await page.evaluate(`(() => { const e = document.querySelector('#ws-line-limits'); return e.offsetHeight ? e.innerText.replace(/\\s+/g, ' ') : ''; })()`);
   check('there the message box shows the plan that answers', /^5 hours \d+% Week \d+%$/.test(line), line);
+  await click('[data-w=view][data-view=import]');
+  await page.waitFor(`document.querySelectorAll('.ws-local').length === 6`, 15000).catch(() => undefined);
+  check('the list to import from fits too', await page.evaluate(`document.querySelector('.ws-page').scrollWidth <= innerWidth && ![...document.querySelectorAll('.ws-page *')].some((e) => e.getBoundingClientRect().right > innerWidth + 1)`));
+  await click(`[data-w=open][data-id="${convId}"]`);
+  await page.waitFor(`!!document.querySelector('#ws-msgs .ws-msg')`, 10000);
   await click('[data-w=drawer]');
   await sleep(400);
   check('the drawer opens', await page.evaluate(`(() => { const r = document.querySelector('#ws-side').getBoundingClientRect(); return r.left >= 0 && r.right > 100; })()`));

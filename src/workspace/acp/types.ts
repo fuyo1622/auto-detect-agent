@@ -32,6 +32,14 @@ export interface AcpSessionInfo {
   meta?: Record<string, unknown>;
 }
 
+/** One entry of session/list. */
+export interface AcpListedSession {
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  updatedAt?: number;
+}
+
 export type AcpStopReason = 'end_turn' | 'cancelled' | 'max_tokens' | 'max_turn_requests' | 'refusal' | string;
 
 export interface AcpPromptResult {

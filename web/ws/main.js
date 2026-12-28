@@ -5,6 +5,7 @@
 // belongs to another computer reaches this page through the PC, never directly.
 import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
+import { chosen as chosenLocal, keyOf as localKey, localBarHtml, localHtml, localListHtml, newLocal, pickable } from './import.js';
 import { shortLimits } from './limits.js';
 import { esc, renderMarkdown } from './markdown.js';
 import { chosenLevel, keepLevel, levelName, levelsOf } from '../efforts.js';
@@ -47,12 +48,18 @@ const W = {
   /** Why the viewed computer can't be shown at all. */
   down: null,
   load: 0,
+  /** Questions for a web app: answers being typed or pasted, answered ones that are open again, and questions with the whole conversation. */
+  webDrafts: new Map(),
+  webOpen: new Set(),
+  webFull: new Map(),
   /** Messages whose arrival is not certain: { key, requestId, conv, text } */
   unsure: [],
   sending: false,
   info: null,
   devices: null,
   pairing: null,
+  /** Counts the updates of `hosts` that the PC sent by itself. */
+  hostsNews: 0,
   audit: null,
   external: null,
   boot: null,
@@ -83,6 +90,8 @@ const W = {
   conn: 'connecting',
   newForm: { profileId: '', mode: 'chat', folder: '', model: '', effort: '' },
   importResult: null,
+  /** The conversations the agents keep on this PC, and which of them are chosen (see import.js). */
+  local: null,
 };
 
 const ICON = {
@@ -94,13 +103,15 @@ const ICON = {
   close: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   down: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>',
 };
-const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'openai-api': 'O', 'anthropic-api': 'A' };
-const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
+const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'gemini-web': '✦', 'openai-api': 'O', 'anthropic-api': 'A' };
+const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'gemini-web': tr('Gemini (web)'), 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
 const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 /** What a profile can do, by the names the PC uses. */
 const CAPS = { chat: tr('chat'), agent: tr('agent'), streaming: tr('streaming'), interrupt: tr('interrupt'), steer: tr('steer'), resume: tr('resume'), images: tr('images'), permissions: tr('permissions'), diff: tr('diff') };
 const SESSION_STATUS = { idle: tr('idle'), running: tr('running'), closed: tr('closed') };
 const BILLING = { subscription: tr('Subscription'), api_credit: tr('API credits'), pay_as_you_go: tr('API (pay as you go)'), local: tr('Local') };
+/** Web apps that answer by the user's own hands. The address is fixed here: it never comes from another computer. */
+const WEB_APP = { 'gemini-web': { name: 'Gemini', url: 'https://gemini.google.com/app' } };
 const OFFICIAL_APPS = [
   { name: 'ChatGPT', url: 'https://chatgpt.com/', note: tr('OpenAI’s web app, with your ChatGPT history and memory.') },
   { name: 'Claude', url: 'https://claude.ai/', note: tr('Anthropic’s web app, with your claude.ai projects and history.') },
@@ -364,6 +375,7 @@ function noteOther(key, e) {
 function hostsUpdated(hosts) {
   const before = new Map(W.hosts.map((h) => [keyOf(h), h.status]));
   W.hosts = hosts;
+  W.hostsNews++;
   for (const k of W.others.keys()) if (!hosts.some((h) => keyOf(h) === k)) W.others.delete(k); // a removed computer leaves nothing behind
   if (!multi()) W.all = false;
   const mine = hostOf();
@@ -625,12 +637,14 @@ function onEvent(e, again = false) {
         else if (!W.query && !W.archived && (!W.project || W.project === e.conversation.projectId)) W.list.unshift(e.conversation);
         W.list.sort((a, b) => b.pinned - a.pinned || b.updatedAt - a.updatedAt);
       }
+      if (mine && e.sessions) W.conv.sessions = e.sessions;
       if (mine && e.conversation) {
         const profileChanged = W.conv.conversation.activeProfileId !== e.conversation.activeProfileId;
         W.conv.conversation = e.conversation;
         if (profileChanged) void loadModels(e.conversation.activeProfileId);
         renderHeaderOnly();
         renderComposerBar();
+        if (e.sessions && W.panelOpen && W.panel === 'session') renderPanel();
       }
       renderSide();
       break;
@@ -648,11 +662,12 @@ function onEvent(e, again = false) {
       break;
     case 'message.updated':
       if (mine) {
+        W.webFull.clear(); // an answer that came in belongs in it
         const i = W.conv.messages.findIndex((m) => m.id === e.message.id);
         if (i >= 0) W.conv.messages[i] = e.message;
         else W.conv.messages.push(e.message);
         renderMessageInPlace(e.message);
-        if (e.message.status !== 'streaming' && e.message.role === 'assistant') announce(tr('Reply finished.'));
+        if (e.message.status !== 'streaming' && e.message.role === 'assistant') announce(e.message.content.some((b) => b.type === 'web_prompt' && b.state === 'waiting') ? tr('The question is ready to copy.') : tr('Reply finished.'));
       }
       break;
     case 'block.added':
@@ -764,12 +779,14 @@ function onEvent(e, again = false) {
     case 'usage.warning':
       toast(fromPC(e.message), 'warn');
       break;
-    case 'conversations.imported':
-      void loadList().then(renderSide);
+    case 'conversations.imported': // one event for each when a dozen are imported
+      clearTimeout(importedTimer);
+      importedTimer = setTimeout(() => void loadList().then(renderSide), 400);
       break;
   }
 }
 
+let importedTimer;
 let refreshing = false;
 async function refreshConv() {
   if (refreshing || !W.current) return;
@@ -961,8 +978,10 @@ function drawMain(el) {
   else if (W.view === 'usage') {
     el.innerHTML = topBar(tr('Usage')) + `<div class="ws-scroll"><div class="ws-page">${usageHtml()}</div></div>`;
     if (!W.usage) void loadUsage();
-  } else if (W.view === 'import') el.innerHTML = topBar(tr('Import conversations')) + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
-  else if (W.view === 'settings') el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
+  } else if (W.view === 'import') {
+    if (!W.local) void loadLocal();
+    el.innerHTML = topBar(tr('Import conversations')) + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
+  } else if (W.view === 'settings') el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
   else if (W.conv) {
     const prev = $('#ws-msgs');
     const keep = prev && W.current === prev.dataset.conv ? prev.scrollTop : null;
@@ -1002,6 +1021,12 @@ function profileLabel(p, model) {
   return `${logo(p.providerId)}<span class="ws-prof-name">${esc(p.displayName)}</span>${model ? `<span class="ws-muted">· ${esc(model)}</span>` : ''}${tag}`;
 }
 
+function importedFrom(source) {
+  const kind = source.split(':')[1];
+  if (kind === 'chatgpt' || kind === 'claude') return T`A local copy from your export file. It is not synced with ${kind === 'chatgpt' ? 'ChatGPT' : 'Claude'}.`;
+  return T`A copy of a ${PROVIDER_NAME[kind] ?? esc(kind)} conversation from the same computer. The original stays as it is.`;
+}
+
 function chatHeaderHtml() {
   const c = W.conv.conversation;
   const p = profileById(c.activeProfileId);
@@ -1010,7 +1035,7 @@ function chatHeaderHtml() {
   return T`
     <button class="ws-icon-btn ws-mobile-only" data-w="drawer" aria-label="Open menu">${ICON.menu}</button>
     <input class="ws-title" id="ws-title" value="${esc(convTitle(c.title))}" aria-label="Conversation title" maxlength="200">
-    ${imported ? T`<span class="ws-tag" title="A local copy from your export file. It is not synced with ${c.source.includes('chatgpt') ? 'ChatGPT' : 'Claude'}.">Imported copy</span>` : ''}
+    ${imported ? T`<span class="ws-tag" title="${importedFrom(c.source)}">Imported copy</span>` : ''}
     ${hostTag()}
     <button class="ws-mode ${c.mode === 'agent' ? 'agent' : 'chat'}" data-w="mode" title="${c.mode === 'agent' ? T`Agent mode in ${esc(c.workingDir ?? '')}. Click to go back to chat mode.` : tr('Chat mode: no commands, no file changes. Click to switch to agent mode.')}">
       ${c.mode === 'agent' ? T`Agent · ${esc(shortPath(c.workingDir))}` : tr('Chat')}</button>
@@ -1045,16 +1070,20 @@ function messageHtml(m) {
   else if (m.role === 'assistant') {
     const u = m.usage;
     const usage = u ? T`<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? tr(', cost reported by the provider') : tr(', cost estimated from your prices')) : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered ? tr(' (API-equivalent, not billed on a plan)') : ''}` : ''}</span>` : '';
-    meta = `${logo(m.providerId ?? p?.providerId)}<span>${esc(p?.displayName ?? PROVIDER_NAME[m.providerId] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}${m.effort ? ` · ${esc(levelName(m.effort))}` : ''}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
+    const from = W.conv.conversation.source?.split(':')[1]; // a copy knows whose conversation it was
+    const pid = m.providerId ?? p?.providerId ?? (PROVIDER_NAME[from] ? from : undefined);
+    meta = `${logo(pid)}<span>${esc(p?.displayName ?? PROVIDER_NAME[pid] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}${m.effort ? ` · ${esc(levelName(m.effort))}` : ''}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
   } else meta = '';
   const status = m.status === 'streaming' ? T`<span class="ws-typing" aria-label="Writing">●●●</span>` : m.status === 'interrupted' ? T`<span class="ws-tag">Interrupted</span>` : m.status === 'error' ? T`<span class="ws-tag bad">Failed</span>` : '';
   const body = m.content.map((b, i) => blockHtml(m, b, i)).join('');
   const canRetry = m.role === 'assistant' && m.id === lastAssistant?.id && (m.status === 'error' || m.status === 'interrupted') && !runOf(m.conversationId);
+  const web = m.content.find((b) => b.type === 'web_prompt');
   const actions =
-    m.role === 'event'
+    m.role === 'event' || web?.state === 'waiting'
       ? ''
       : T`<div class="ws-msg-actions">
           <button class="ws-mini" data-w="copy-msg" data-id="${esc(m.id)}">Copy</button>
+          ${web && !W.webOpen.has(m.id) ? T`<button class="ws-mini" data-w="web-again" data-id="${esc(m.id)}">Replace the answer</button>` : ''}
           ${m.role === 'user' ? T`<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
           ${canRetry ? T`<button class="ws-mini" data-w="retry">Retry</button>` : ''}
         </div>`;
@@ -1099,6 +1128,8 @@ function blockHtml(m, b, i) {
         ${b.state === 'pending' ? `<div class="ws-perm-actions">${b.options.map((o) => `<button class="ws-btn ${o === 'deny' ? '' : o === 'allow' ? 'primary' : ''}" data-w="perm" data-pid="${esc(b.id)}" data-d="${esc(o)}">${label[o] ?? esc(o)}</button>`).join('')}</div>` : ''}
       </div>`;
     }
+    case 'web_prompt':
+      return webPromptHtml(m, b, attrs);
     case 'error':
       return `<div class="ws-error" ${attrs} role="alert"><strong>${b.code === 'limit_reached' ? tr('Usage limit') : b.code === 'auth' ? tr('Sign-in problem') : tr('Error')}</strong> ${esc(fromPC(b.message))}</div>`;
     case 'notice':
@@ -1110,7 +1141,84 @@ function blockHtml(m, b, i) {
   }
 }
 
+/** The Gemini chat this question belongs to has had others from here already. */
+function webFollowUp(m) {
+  return W.conv.messages.some((x) => x.seq < m.seq && x.sessionId === m.sessionId && x.content.some((b) => b.type === 'web_prompt'));
+}
+
+/** A question the user sends in the provider's web app, and the place for the answer. */
+function webPromptHtml(m, b, attrs) {
+  const app = WEB_APP[m.providerId];
+  const waiting = b.state === 'waiting';
+  if (!app || (!waiting && !W.webOpen.has(m.id))) return '';
+  const id = esc(m.id);
+  const more = webFollowUp(m);
+  const open = `<a href="${app.url}" target="_blank" rel="noopener noreferrer">${T`Open ${app.name}`} ↗</a>`;
+  return T`<div class="ws-web ${waiting ? 'st-waiting' : ''}" ${attrs} role="group" aria-label="Question for ${app.name}">
+    <div class="ws-perm-head"><strong>Ask this in ${app.name}</strong><span class="ws-tag ${waiting ? 'warn' : ''}">${waiting ? tr('Waiting for the answer') : tr('Answered')}</span></div>
+    <ol>
+      <li>${more
+        ? T`<button type="button" class="ws-btn primary" data-w="web-copy" data-id="${id}">Copy the question</button> <span class="ws-small">and paste it into the ${app.name} chat you already have open. ${open}</span>
+          <div class="ws-small ws-web-alt"><button type="button" class="ws-link" data-w="web-new" data-id="${id}">Start a new ${app.name} chat instead</button> (copies the whole conversation so far)</div>`
+        : T`<button type="button" class="ws-btn primary" data-w="web-open" data-id="${id}">Copy the question and open ${app.name}</button> <span class="ws-small">${open}</span>`}</li>
+      <li>Send it there, then use the copy button below the answer.</li>
+      <li><label for="ws-web-${id}">Paste the answer here. It is saved right away.</label>
+        <textarea id="ws-web-${id}" class="ws-textarea" rows="3" data-web-answer="${id}">${esc(W.webDrafts.get(m.id) ?? '')}</textarea>
+        <div class="ws-perm-actions"><button type="button" class="ws-btn" data-w="web-save" data-id="${id}">Save the answer</button>${waiting ? '' : T`<button type="button" class="ws-btn" data-w="web-close" data-id="${id}">Cancel</button>`}</div></li>
+    </ol>
+    <details><summary>Show the question (${b.prompt.length.toLocaleString()} characters)</summary><pre>${esc(b.prompt)}</pre></details>
+  </div>`;
+}
+
+/** Copies a question; `open` also opens the web app, in the user's own browser. */
+async function webCopy(id, { full = false, open = false } = {}) {
+  const m = W.conv?.messages.find((x) => x.id === id);
+  const app = WEB_APP[m?.providerId];
+  const b = m?.content.find((x) => x.type === 'web_prompt');
+  if (!app || !b) return;
+  const text = full ? (W.webFull.get(id) ?? (await loadFull(id))) : b.prompt;
+  await copy(text);
+  if (open) window.open(app.url, '_blank', 'noopener,noreferrer');
+  toast(T`Copied. Paste it in ${app.name}.`);
+  // Back here, Ctrl+V is all that is left to do. On a phone this would only bring up the keyboard.
+  if (!isMobile()) $(`[data-web-answer="${id}"]`)?.focus({ preventScroll: true });
+}
+
+/** The question with the conversation before it. Fetched when the card shows: a browser copies only right after a click. */
+async function loadFull(id) {
+  const { text } = await hapi(`/api/ws/conversations/${W.conv.conversation.id}/messages/${id}/prompt`);
+  W.webFull.set(id, text);
+  return text;
+}
+
+async function webSave(id, el) {
+  const text = (W.webDrafts.get(id) ?? '').trim();
+  if (!text) return toast(tr('Paste the answer first.'), 'warn');
+  const cid = W.conv.conversation.id;
+  const saved = await act(async () => {
+    const m = await hapi(`/api/ws/conversations/${cid}/messages/${id}/answer`, { method: 'POST', body: { text } }).catch((e) => {
+      if (e.code === 'is_prompt') {
+        // The question was still in the clipboard: make room for the answer.
+        W.webDrafts.delete(id);
+        const box = $(`[data-web-answer="${id}"]`);
+        if (box) box.value = '';
+      }
+      throw e;
+    });
+    W.webDrafts.delete(id);
+    W.webOpen.delete(id);
+    return m;
+  }, el);
+  const i = saved && W.conv?.conversation.id === cid ? W.conv.messages.findIndex((x) => x.id === id) : -1;
+  if (i < 0) return;
+  W.conv.messages[i] = saved;
+  renderMessageInPlace(saved);
+  toast(tr('Answer saved.'));
+  if (!isMobile()) $('#ws-input')?.focus({ preventScroll: true });
+}
+
 function hydrate(root = document) {
+  for (const el of $$('[data-w="web-new"]', root)) if (!W.webFull.has(el.dataset.id)) loadFull(el.dataset.id).catch(() => {}); // asked for again on the click
   for (const img of $$('img[data-att]', root)) {
     if (img.src) continue;
     img.addEventListener('load', () => W.stick && scrollToEnd(), { once: true });
@@ -1244,12 +1352,12 @@ function composerBarHtml(isNew = false) {
           : '';
   return T`
     ${canImg ? T`<button type="button" class="ws-icon-btn" data-w="attach" aria-label="Attach an image">${ICON.clip}</button><input type="file" id="ws-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>` : ''}
-    <label class="ws-sr" for="ws-model">Model</label>
+    ${WEB_APP[p?.providerId] ? T`<span class="ws-muted ws-small ws-web-note">You send it in ${WEB_APP[p.providerId].name} and choose the model there.</span>` : T`<label class="ws-sr" for="ws-model">Model</label>
     <select id="ws-model" class="ws-select sm" data-w-change="${isNew ? 'new-model' : 'model'}" ${!p ? 'disabled' : ''}>
       <option value="">${p ? tr('Default model') : '—'}</option>
       ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === model ? 'selected' : ''}>${esc(fromPC(m.label) || m.id)}${m.isDefault ? tr(' (default)') : ''}</option>`).join('')}
       ${model && !models.some((m) => m.id === model) ? `<option value="${esc(model)}" selected>${esc(model)}</option>` : ''}
-    </select>
+    </select>`}
     ${levels.efforts.length || effort ? T`<label class="ws-sr" for="ws-effort">Thinking level</label>
     <select id="ws-effort" class="ws-select sm" data-w-change="${isNew ? 'new-effort' : 'effort'}" title="How long the model thinks before it answers. More thinking uses more of the plan.">${levelOptions(levels, effort, (x) => T`Thinking: ${x}`)}</select>` : ''}
     ${warn ? `<span class="ws-warn-text" title="${esc(warn)}">${esc(warn)}</span>` : T`<span class="ws-grow"></span>`}
@@ -1396,6 +1504,7 @@ function newConvHtml() {
           .join('')}
       </div>
     </div>
+    ${WEB_APP[p?.providerId] ? T`<div class="ws-callout">You ask ${WEB_APP[p.providerId].name} yourself: each question gets a button that copies it and opens ${WEB_APP[p.providerId].name} in your browser, and you paste the answer back here. It uses the limits of the ${WEB_APP[p.providerId].name} app.</div>` : ''}
     ${claudeOff ? T`<div class="ws-callout">Claude Code headless use is off for this profile. Turn it on in <button class="ws-link" data-w="view" data-view="accounts">Agents & accounts</button>, or open Claude Code in a terminal in a folder (with Remote Control, so it also shows up in Monitor).
       ${folders.length ? T`<div class="ws-row"><select class="ws-select" id="ws-term-folder">${folders.map((d) => `<option value="${esc(d.path)}">${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select><button class="ws-btn" data-w="claude-terminal">Open in Claude Code (terminal)</button></div>` : ''}</div>` : ''}
     <div class="ws-field">
@@ -1561,7 +1670,7 @@ function accountsHtml() {
   const byProvider = (W.boot.providers ?? []).map((prov) => {
     const list = profiles.filter((p) => p.providerId === prov.id);
     return T`<section class="ws-section">
-      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(prov.name)}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.billingType === 'subscription' ? tr('uses your plan through the official program') : tr('API key, billed per token')}</span></div>
+      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(profileName(prov.name))}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.web ? tr('you ask on its website and paste the answers') : prov.billingType === 'subscription' ? tr('uses your plan through the official program') : tr('API key, billed per token')}</span></div>
       <p class="ws-small">${esc(fromPC(prov.about))}</p>
       <details class="ws-limits"><summary>Limits of this integration</summary><ul>${prov.limits.map((l) => `<li>${esc(fromPC(l))}</li>`).join('')}</ul></details>
       ${list.map(profileCard).join('') || T`<p class="ws-muted">No profile.</p>`}
@@ -1653,22 +1762,25 @@ function projectsHtml() {
 
 function profileCard(p) {
   const st = W.statuses.get(p.id);
-  const login = !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
+  const prov = providerOf(p.providerId);
+  const login = prov?.web ? tr('In your own browser: the workspace can’t see it') : !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
   const mismatch = st && st.billing !== 'unknown' && st.billing !== p.billingType;
   const s = p.settings;
-  const prov = providerOf(p.providerId);
   const cli = !!prov?.cli;
+  const keyed = !cli && !prov?.web;
   return T`<article class="ws-card" data-pid="${esc(p.id)}">
     <header class="ws-card-h"><strong>${esc(p.displayName)}</strong>${p.isDefault ? T`<span class="ws-tag">Default</span>` : ''}${p.enabled ? '' : T`<span class="ws-tag bad">Off</span>`}<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span></header>
     <dl class="ws-dl">
       <dt>Login</dt><dd>${login}${st?.problem ? `<div class="ws-small ws-bad">${esc(fromPC(st.problem))}</div>` : ''}${st?.detail ? `<div class="ws-small ws-muted">${esc(fromPC(st.detail))}</div>` : ''}</dd>
       ${mismatch ? T`<dt>Billing</dt><dd class="ws-bad">This login bills ${esc(BILLING[st.billing] ?? st.billing)}, but the profile is set to ${esc(fromPC(p.billingLabel))}. Turns are refused until that matches or you allow API usage.</dd>` : ''}
-      ${cli ? T`<dt>Config</dt><dd>${p.isolated ? tr('Its own config folder and login (separate from your other profiles)') : T`Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(fromPC(prov.isolationNote))}</div>` : ''}</dd>` : T`<dt>Key</dt><dd>${p.hasKey ? tr('Saved (encrypted for your Windows account)') : tr('None')}</dd>`}
-      ${!cli ? T`<dt>API usage</dt><dd>${s.apiEnabled ? tr('On') : tr('Off: nothing is sent')}</dd>` : ''}
+      ${cli ? T`<dt>Config</dt><dd>${p.isolated ? tr('Its own config folder and login (separate from your other profiles)') : T`Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(fromPC(prov.isolationNote))}</div>` : ''}</dd>` : ''}
+      ${keyed ? T`<dt>Key</dt><dd>${p.hasKey ? tr('Saved (encrypted for your Windows account)') : tr('None')}</dd>` : ''}
+      ${keyed ? T`<dt>API usage</dt><dd>${s.apiEnabled ? tr('On') : tr('Off: nothing is sent')}</dd>` : ''}
       ${s.baseUrl ? T`<dt>Endpoint</dt><dd><code>${esc(s.baseUrl)}</code></dd>` : ''}
       ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? T`<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? T`${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? T`${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
       ${cli ? T`<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? fromPC(prov.approvals?.auto) : fromPC(prov.approvals?.ask)) ?? tr('Asks first'))}</dd>` : ''}
       ${p.providerId === 'claude-code' ? T`<dt>Headless</dt><dd>${s.allowHeadless ? tr('On: the workspace runs your Claude Code with claude -p') : tr('Off: use the terminal instead')}</dd>` : ''}
+      ${WEB_APP[p.providerId] ? T`<dt>Usage</dt><dd>${webUsageHtml(p.providerId)}</dd>` : ''}
       ${hasPlan(p) ? T`<dt>Usage</dt><dd data-limits="${esc(p.id)}">${cardLimitsHtml(p)}</dd>` : ''}
     </dl>
     ${W.admin ? T`<div class="ws-card-actions">
@@ -1759,6 +1871,12 @@ function lineLimitsHtml() {
   return `<button type="button" class="ws-lims" data-w="view" data-view="usage" title="${title}" aria-label="${title}">${limitCells(short)}${limitResets(short, snap)}</button>`;
 }
 
+/** Only the web app knows how much of its limits is used. */
+function webUsageHtml(pid) {
+  const app = WEB_APP[pid];
+  return T`Only ${app.name} shows it: open <a href="${app.url}" target="_blank" rel="noopener noreferrer">${app.name} ↗</a>, then Settings → Usage limits.`;
+}
+
 function cardLimitsHtml(p) {
   const windows = W.limits.get(p.id)?.windows ?? [];
   return windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('') || T`<span class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</span>`;
@@ -1779,6 +1897,12 @@ function paintLimits() {
 // ------------------------------------------------------------------ usage
 
 function usageCard(u) {
+  if (WEB_APP[u.providerId]) {
+    return T`<article class="ws-card">
+      <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag">Subscription</span></header>
+      <p class="ws-small">${webUsageHtml(u.providerId)}</p>
+    </article>`;
+  }
   const budget = (spent, limit, label) => (limit != null ? bar(T`${label} budget ${usd(limit)}`, limit > 0 ? (spent / limit) * 100 : 100) : '');
   const kind = u.usageKind;
   const costNote = u.metered
@@ -1822,9 +1946,73 @@ function usageHtml() {
 
 // ------------------------------------------------------------------ import and settings
 
+const localHelpers = { ago, shortPath, logo, name: profileName };
+
+async function loadLocal() {
+  const L = (W.local = newLocal());
+  try {
+    L.sources = await api('/api/ws/import/local');
+    for (const s of L.sources) if (s.problem) s.problem = fromPC(s.problem);
+  } catch (e) {
+    L.sources = [];
+    fail(e);
+  }
+  if (W.local === L && W.view === 'import') renderMain();
+}
+
+/** Only the list: the search box keeps its place. */
+function renderLocal() {
+  const list = $('#ws-local-list');
+  if (list) list.innerHTML = localListHtml(W.local, localHelpers);
+  renderLocalBar();
+}
+
+function renderLocalBar() {
+  const bar = $('#ws-local-bar');
+  if (bar) bar.innerHTML = localBarHtml(W.local);
+}
+
+/** One after the other: a long conversation takes a moment to read, and one that fails doesn't stop the rest. */
+async function importLocal() {
+  const L = W.local;
+  const list = chosenLocal(L);
+  if (!list.length || L.busy) return;
+  const r = { imported: 0, empty: 0, failed: [], last: '' };
+  let newest = -1;
+  L.busy = { done: 0, total: list.length };
+  L.result = null;
+  renderMain();
+  for (const { profileId, id, title } of list) {
+    try {
+      const one = await api('/api/ws/import/local', { method: 'POST', body: { profileId, id } });
+      if (one.result === 'empty') r.empty++;
+      else {
+        const c = L.sources.find((s) => s.profileId === profileId).conversations.find((x) => x.id === id);
+        c.conversationId = one.conversationId;
+        if (one.result === 'imported') r.imported++;
+        if ((c.updatedAt ?? 0) > newest) {
+          newest = c.updatedAt ?? 0;
+          r.last = one.conversationId;
+        }
+      }
+      L.picked.delete(`${profileId}|${id}`);
+    } catch (e) {
+      r.failed.push({ title, message: e.message });
+    }
+    L.busy.done++;
+    renderLocalBar();
+  }
+  L.busy = null;
+  L.result = r;
+  await loadList().catch(fail);
+  render();
+  if (W.view === 'import') $('#ws-local-result')?.scrollIntoView({ block: 'nearest' });
+}
+
 function importHtml() {
   const r = W.importResult;
-  return T`
+  return T`${localHtml(W.local, localHelpers)}
+    <section class="ws-section"><div class="ws-section-h"><h2>From ChatGPT or Claude</h2></div>
     <p>Bring in conversations from the data export that ChatGPT or Claude lets you download. They become <strong>local copies</strong> here: searchable, readable, and you can continue them with any profile. They are not synced with the web app, and nothing here signs in to it.</p>
     <ul class="ws-small">
       <li>ChatGPT: Settings → Data controls → Export data. You get an email with a .zip.</li>
@@ -1835,7 +2023,7 @@ function importHtml() {
       <input type="file" id="ws-import-file" accept=".zip,.json,application/zip,application/json" required>
       <div class="ws-row"><button class="ws-btn primary" type="submit">Import</button><span id="ws-import-progress" class="ws-muted ws-small"></span></div>
     </form>
-    ${r ? T`<div class="ws-callout">${r.imported} conversation(s) imported from ${r.kind === 'chatgpt' ? 'ChatGPT' : 'Claude'}${r.duplicates ? T`, ${r.duplicates} already here` : ''}${r.empty ? T`, ${r.empty} empty skipped` : ''}.</div>` : ''}`;
+    ${r ? T`<div class="ws-callout">${r.imported} conversation(s) imported from ${r.kind === 'chatgpt' ? 'ChatGPT' : 'Claude'}${r.duplicates ? T`, ${r.duplicates} already here` : ''}${r.empty ? T`, ${r.empty} empty skipped` : ''}.</div>` : ''}</section>`;
 }
 
 function settingsHtml() {
@@ -1979,8 +2167,8 @@ function switchModalHtml(m) {
       <select id="ws-sw-profile" class="ws-select" data-w-change="sw-profile">
         ${profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === m.toProfileId ? 'selected' : ''}>${esc(p.displayName)} — ${esc(PROVIDER_NAME[p.providerId])} · ${esc(fromPC(p.billingLabel))}</option>`).join('')}
       </select></div>
-    <div class="ws-field"><label class="ws-label" for="ws-sw-model">Model</label>
-      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === model ? 'selected' : ''}>${esc(fromPC(x.label) || x.id)}</option>`).join('')}</select></div>
+    ${WEB_APP[to?.providerId] ? '' : T`<div class="ws-field"><label class="ws-label" for="ws-sw-model">Model</label>
+      <select id="ws-sw-model" class="ws-select" data-w-change="sw-model"><option value="">Default model</option>${models.map((x) => `<option value="${esc(x.id)}" ${x.id === model ? 'selected' : ''}>${esc(fromPC(x.label) || x.id)}</option>`).join('')}</select></div>`}
     <div id="ws-sw-level">${switchLevelHtml(m)}</div>
     ${!pv ? T`<p class="ws-muted">Preparing what would be sent…</p>` : pv.strategy === 'native' ? T`<p>Same profile: the conversation continues in its own session. Only the model and the thinking level change.</p>` : T`
       <div class="ws-field"><span class="ws-label">What the new session gets</span>
@@ -2010,16 +2198,17 @@ function profileModalHtml(m) {
   const providerId = p?.providerId ?? m.providerId ?? 'codex';
   const prov = providerOf(providerId);
   const cli = !!prov?.cli;
+  const keyed = !cli && !prov?.web;
   const s = p?.settings ?? {};
   const prices = Object.entries(s.pricing ?? {}).map(([k, v]) => `${k} ${v.input} ${v.output}`).join('\n');
   return T`<h2 id="ws-modal-title">${p ? T`Edit ${esc(p.displayName)}` : tr('Add profile')}</h2>
     <form class="ws-form" data-w-form="profile">
-      ${p ? '' : T`<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${esc(x.id)}" ${x.id === providerId ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`}
+      ${p ? '' : T`<label class="ws-label" for="pf-provider">Provider</label><select id="pf-provider" name="providerId" class="ws-select" data-w-change="pf-provider">${(W.boot.providers ?? []).map((x) => `<option value="${esc(x.id)}" ${x.id === providerId ? 'selected' : ''}>${esc(profileName(x.name))}</option>`).join('')}</select>`}
       <label class="ws-label" for="pf-name">Name</label>
-      <input id="pf-name" name="displayName" class="ws-input" required maxlength="80" value="${esc(p?.displayName ?? '')}" placeholder="e.g. ${esc(PROVIDER_NAME[providerId] ?? tr('Profile'))} — ${cli ? tr('work account') : tr('personal key')}">
+      <input id="pf-name" name="displayName" class="ws-input" required maxlength="80" value="${esc(p?.displayName ?? '')}" placeholder="e.g. ${esc(PROVIDER_NAME[providerId] ?? tr('Profile'))} — ${keyed ? tr('personal key') : tr('work account')}">
       ${!p && cli && !prov.isolatedLogin ? `<div class="ws-callout">${esc(fromPC(prov.isolationNote) ?? '')}</div>` : ''}
       ${!p && cli && prov.isolatedLogin ? T`<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
-      ${!cli ? T`
+      ${keyed ? T`
         <label class="ws-label" for="pf-key">API key ${p?.hasKey ? tr('(saved — leave empty to keep it)') : ''}</label>
         <input id="pf-key" name="key" type="password" class="ws-input" autocomplete="off" spellcheck="false" placeholder="${providerId === 'anthropic-api' ? 'sk-ant-…' : 'sk-…'}">
         <p class="ws-muted ws-small">Stored encrypted for your Windows account (DPAPI), never in the database and never sent back to this page.</p>
@@ -2138,7 +2327,7 @@ async function saveProfile(form) {
   const providerId = p?.providerId ?? fd.get('providerId');
   const cli = !!providerOf(providerId)?.cli;
   const settings = {};
-  if (!cli) {
+  if (!cli && !providerOf(providerId)?.web) {
     settings.baseUrl = fd.get('baseUrl') || null;
     settings.defaultModel = fd.get('defaultModel') || null;
     settings.apiEnabled = fd.get('apiEnabled') === 'on';
@@ -2180,9 +2369,11 @@ async function saveProfile(form) {
 
 async function loadHosts() {
   const get = (p) => api(p).catch(() => undefined);
+  const news = W.hostsNews;
   const [info, devices, audit] = await Promise.all([get('/api/hosts'), W.localAdmin ? get('/api/admin/devices') : undefined, W.localAdmin ? get('/api/ws/audit?limit=100') : undefined]);
   W.info = info ?? { hosts: [] };
-  if (info?.hosts) W.hosts = info.hosts;
+  // An update that came in meanwhile is newer than this answer, and it isn't sent again.
+  if (info?.hosts && news === W.hostsNews) W.hosts = info.hosts;
   W.devices = devices ?? [];
   W.audit = audit?.entries ?? [];
   renderSide();
@@ -2361,6 +2552,7 @@ document.addEventListener('click', async (e) => {
       store.set('ws.view', d.view);
       W.drawer = false;
       if (d.view === 'usage') W.usage = null;
+      if (d.view === 'import' && !W.local?.busy) W.local = null;
       if (d.view === 'hosts') W.info = W.audit = W.pairing = null;
       if (d.view === 'active') W.external = null;
       render();
@@ -2405,6 +2597,29 @@ document.addEventListener('click', async (e) => {
       const m = W.conv?.messages.find((x) => x.id === d.id);
       if (m) await copy(m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n'));
       toast(tr('Copied.'));
+      break;
+    }
+    case 'web-open':
+      await act(() => webCopy(d.id, { open: true }));
+      break;
+    case 'web-copy':
+      await act(() => webCopy(d.id));
+      break;
+    case 'web-new':
+      await act(() => webCopy(d.id, { full: true, open: true }));
+      break;
+    case 'web-save':
+      await webSave(d.id, el);
+      break;
+    case 'web-again':
+    case 'web-close': {
+      if (d.w === 'web-again') W.webOpen.add(d.id);
+      else {
+        W.webOpen.delete(d.id);
+        W.webDrafts.delete(d.id);
+      }
+      const m = W.conv?.messages.find((x) => x.id === d.id);
+      if (m) renderMessageInPlace(m);
       break;
     }
     case 'retry':
@@ -2483,6 +2698,13 @@ document.addEventListener('click', async (e) => {
       } });
       break;
     }
+    case 'local-import':
+      await importLocal();
+      break;
+    case 'local-more':
+      W.local.all.add(d.id);
+      renderLocal();
+      break;
     case 'pin-remove':
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/pins/${d.id}`, { method: 'DELETE' }), el);
       break;
@@ -2655,6 +2877,18 @@ document.addEventListener('change', async (e) => {
   }
   if (!k) return;
   switch (k) {
+    case 'local-pick':
+      W.local.picked[el.checked ? 'add' : 'delete'](el.dataset.key);
+      renderLocal();
+      $(`[data-key="${CSS.escape(el.dataset.key)}"]`)?.focus();
+      break;
+    case 'local-all': {
+      const s = W.local.sources.find((x) => x.profileId === el.dataset.id);
+      for (const c of pickable(W.local, s)) W.local.picked[el.checked ? 'add' : 'delete'](localKey(s, c));
+      renderLocal();
+      $(`[data-w-change=local-all][data-id="${CSS.escape(el.dataset.id)}"]`)?.focus();
+      break;
+    }
     case 'host':
       W.all = el.value === 'all';
       store.set('ws.all', W.all ? '1' : null);
@@ -2773,6 +3007,8 @@ document.addEventListener('input', (e) => {
   if (el.id === 'ws-input') {
     autosize(el);
     store.set(draftKey(), el.value);
+  } else if (el.dataset?.webAnswer) {
+    W.webDrafts.set(el.dataset.webAnswer, el.value);
   } else if (el.id === 'ws-search') {
     W.query = el.value;
     clearTimeout(searchTimer);
@@ -2783,6 +3019,9 @@ document.addEventListener('input', (e) => {
       s?.focus();
       s?.setSelectionRange(s.value.length, s.value.length);
     }, 250);
+  } else if (el.id === 'ws-local-search') {
+    W.local.query = el.value;
+    renderLocal();
   } else if (el.id === 'ws-sw-text') {
     W.modal.text = el.value;
     const c = $('#ws-sw-count');
@@ -2903,6 +3142,16 @@ document.addEventListener('keydown', async (e) => {
 });
 
 document.addEventListener('paste', async (e) => {
+  const mid = e.target.dataset?.webAnswer;
+  if (mid) {
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (!text.trim() || e.target.value.trim()) return; // added to what is there: saved with the button
+    e.preventDefault();
+    e.target.value = text;
+    W.webDrafts.set(mid, text);
+    await webSave(mid, e.target.closest('li')?.querySelector('[data-w="web-save"]'));
+    return;
+  }
   if (e.target.id !== 'ws-input') return;
   if (needsImportProfile()) return;
   const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));

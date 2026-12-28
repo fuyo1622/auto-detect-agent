@@ -7,6 +7,8 @@
 // `--version`, `login status` and `update` answer like the real program: an update moves it from FAKE_CODEX_VERSION (0.1.0)
 // to 0.2.0, which offers one more model. FAKE_CODEX_STATE=<file> is where it remembers that; a file next to it named <file>.how
 // (fail | same) changes how the update goes.
+// It has threads of its own from elsewhere (thread/list, thread/read), one of them in FAKE_CODEX_FOLDER; a turn with "recall" in
+// it says which thread this one was copied from.
 // FAKE_CODEX_ACCOUNT=apikey|none changes the login it reports. FAKE_CODEX_LOG=<file> records every request.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,7 +44,14 @@ if (argv.includes('proxy')) {
   process.exit(1);
 }
 
-const threads = new Map(); // id -> { cwd }
+const threads = new Map(); // id -> { cwd, copyOf }
+const outside = [
+  { id: '0198c0de-0000-7000-8000-000000000001', name: 'Fix the login page', preview: 'The login page is blank', cwd: process.env.FAKE_CODEX_FOLDER ?? process.cwd(), originator: 'codex-tui', updatedAt: 1766900000 },
+  { id: '0198c0de-0000-7000-8000-000000000002', name: null, preview: 'Which index does this query need?\nIt is slow.', cwd: 'Z:\\no\\such\\folder', originator: 'Codex Desktop', updatedAt: 1766800000 },
+  { id: '0198c0de-0000-7000-8000-000000000003', name: 'Started here', preview: 'x', cwd: process.cwd(), originator: 'agent-monitor', updatedAt: 1766950000 },
+  { id: '0198c0de-0000-7000-8000-000000000004', name: 'Part of another', preview: 'x', cwd: process.cwd(), originator: 'codex-tui', parentThreadId: '0198c0de-0000-7000-8000-000000000001', updatedAt: 1766940000 },
+  { id: '0198c0de-0000-7000-8000-000000000005', name: 'Morning check', preview: 'Check the build every morning', cwd: process.cwd(), originator: 'Codex Desktop', scheduled: true, updatedAt: 1766700000 },
+].map((t) => ({ parentThreadId: null, createdAt: t.updatedAt - 600, ...t }));
 const waiting = new Map(); // our request id -> resolve
 const turns = new Map(); // turn id -> { interrupted }
 let nextId = 1000;
@@ -110,8 +119,37 @@ async function handle(id, method, p) {
     }
     case 'thread/resume':
       if (!threads.has(p.threadId) && process.env.FAKE_CODEX_FORGET === '1') return send({ id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
-      threads.set(p.threadId, { cwd: p.cwd });
+      threads.set(p.threadId, { ...threads.get(p.threadId), cwd: p.cwd });
       return ok({ thread: { id: p.threadId }, reasoningEffort: 'medium' });
+    case 'thread/list': {
+      const from = Number(p.cursor ?? 0); // two on a page
+      return ok({ data: outside.slice(from, from + 2), nextCursor: from + 2 < outside.length ? String(from + 2) : null });
+    }
+    case 'thread/read': {
+      const t = outside.find((x) => x.id === p.threadId);
+      if (!t) return send({ id, error: { code: -32600, message: `thread not found: ${p.threadId}` } });
+      const at = t.updatedAt - 300;
+      if (t.scheduled) return ok({ thread: { ...t, turns: [{ id: 't1', startedAt: at, completedAt: at + 60, items: [{ type: 'functionCallOutput', id: 'i1' }, { type: 'agentMessage', id: 'i2', text: 'All green.' }] }] } });
+      return ok({ thread: { ...t, turns: [
+        { id: 't1', startedAt: at, completedAt: at + 60, items: [
+          { type: 'userMessage', id: 'i1', content: [{ type: 'text', text: t.preview }, { type: 'localImage', path: 'C:\\secret\\shot.png' }] },
+          { type: 'reasoning', id: 'i2', summary: ['HIDDEN REASONING'], content: [] },
+          { type: 'agentMessage', id: 'i3', text: 'I will look at the code first.', phase: 'commentary' },
+          { type: 'commandExecution', id: 'i4', command: 'type secret.txt', aggregatedOutput: 'HIDDEN OUTPUT', status: 'completed' },
+          { type: 'agentMessage', id: 'i5', text: 'A script was **missing**. Fixed.', phase: 'final_answer' },
+        ] },
+        { id: 't2', startedAt: at + 100, completedAt: at + 120, items: [
+          { type: 'userMessage', id: 'i6', content: [{ type: 'text', text: 'Thanks' }] },
+          { type: 'agentMessage', id: 'i7', text: 'You are welcome.', phase: 'final_answer' },
+        ] },
+      ] } });
+    }
+    case 'thread/fork': {
+      if (!outside.some((x) => x.id === p.threadId) || process.env.FAKE_CODEX_FORGET === '1') return send({ id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
+      const tid = randomUUID();
+      threads.set(tid, { cwd: p.cwd, copyOf: p.threadId });
+      return ok({ thread: { id: tid }, reasoningEffort: 'medium' });
+    }
     case 'turn/steer':
       notify('item/agentMessage/delta', { threadId: p.threadId, itemId: 'steer', delta: ` [steered: ${p.input?.[0]?.text ?? ''}]` });
       return ok({});
@@ -178,6 +216,8 @@ async function turn(p, turnId) {
   n('item/started', { item: msg });
   const words = /\bslow\b/i.test(text)
     ? Array.from({ length: 60 }, (_, i) => `word${i} `)
+    : /\brecall\b/i.test(text)
+    ? [`copy of ${threads.get(threadId)?.copyOf ?? 'nothing'}`]
     : ['Hello ', 'from ', '**fake** ', 'Codex. ', `(got ${text.length} chars)`];
   let said = '';
   for (const w of words) {

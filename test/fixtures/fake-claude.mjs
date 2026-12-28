@@ -2,6 +2,8 @@
 // answers in Claude Code's stream-json format. In agent mode (--mcp-config) it starts the permission server named
 // in that config, exactly as Claude Code would, and asks it whether it may run a Bash command before "running" it.
 // FAKE_CLAUDE_KEY_SOURCE sets apiKeySource in the init message; FAKE_CLAUDE_LOST=1 reports a missing session.
+// "recall" in the prompt makes it say which session it goes on with, and whether as a copy.
+// "where" makes it say which folder it runs in.
 // "level" in the prompt makes it say which --model and --effort it was started with.
 // It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
 // ("100,15", "api-key", "unsupported", "old", "silent"). And initialize and get_settings: its models, and the one it uses by
@@ -100,7 +102,8 @@ function controlServer() {
 
 async function main() {
   if (opt('--resume') && process.env.FAKE_CLAUDE_LOST === '1') {
-    out({ type: 'result', subtype: 'error_during_execution', is_error: true, result: `No conversation found with session ID: ${opt('--resume')}` });
+    out({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, session_id: sessionId, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, errors: [`No conversation found with session ID: ${opt('--resume')}`], startup_failure_reason: 'resume_target_not_found' }); // as 2.1.358 says it
+    process.exitCode = 1;
     return;
   }
   out({ type: 'system', subtype: 'init', session_id: sessionId, apiKeySource: process.env.FAKE_CLAUDE_KEY_SOURCE ?? 'none', model: 'claude-fake', tools: args.includes('--tools') ? [] : ['Bash'] });
@@ -120,7 +123,7 @@ async function main() {
   }
 
   out({ type: 'stream_event', event: { type: 'message_start' } });
-  const words = /\blevel\b/i.test(prompt) ? [`model=${opt('--model') ?? 'none'} `, `effort=${opt('--effort') ?? 'none'} `, `env=${process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none'}`] : ['Hi ', 'from ', 'fake ', 'Claude.'];
+  const words = /\bwhere\b/i.test(prompt) ? [process.cwd()] : /\brecall\b/i.test(prompt) ? [`${args.includes('--fork-session') ? 'copy of' : 'session'} ${opt('--resume') ?? 'nothing'}`] : /\blevel\b/i.test(prompt) ? [`model=${opt('--model') ?? 'none'} `, `effort=${opt('--effort') ?? 'none'} `, `env=${process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none'}`] : ['Hi ', 'from ', 'fake ', 'Claude.'];
   for (const t of words) {
     out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } });
   }

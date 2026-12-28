@@ -5,6 +5,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ClaudeModelsReader } from '../../agents/claude-models.ts';
 import type { ClaudeUsageReader } from '../../agents/claude-usage.ts';
@@ -13,14 +14,18 @@ import { parseClaudeAuth } from '../../agents/parse.ts';
 import { runCli, type CliResult } from '../../launch.ts';
 import { NODE_FOR_SCRIPTS } from '../../config.ts';
 import type { Logger } from '../../log.ts';
+import type { ImportedConversation } from '../importers.ts';
+import { projectAutomation } from '../acp/guard.ts';
 import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import type { Capabilities, PermissionDecision, Profile, RateLimitSnapshot } from '../types.ts';
+import { listClaudeSessions, readClaudeSession } from './claude-local.ts';
+import type { LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type PermissionRequest, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
-type Spawner = (file: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcessWithoutNullStreams;
+type Spawner = (file: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => ChildProcessWithoutNullStreams;
 type Runner = (file: string, args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => Promise<CliResult>;
 
 /** "workspace" is a reserved MCP server name in Claude Code. */
@@ -30,6 +35,9 @@ export const PERMISSION_TOOL = `mcp__${MCP_SERVER}__approve`;
 const CHAT_PROMPT =
   'You are being used as a general-purpose chat assistant from the Agent Monitor workspace (chat mode). No tools are available. ' +
   'Answer conversationally in Markdown.';
+
+/** What a project brings along for Claude Code. */
+const PROJECT_SETTINGS = ['.claude/settings.json', '.claude/settings.local.json', '.mcp.json'];
 
 /** After a turn the limits are read again when the last reading is older than this. */
 const USAGE_AFTER_TURN_MS = 2 * 60_000;
@@ -78,6 +86,10 @@ export interface ClaudeOptions {
   /** Asks Claude Code which models it offers; shared with the monitor. */
   models?: Pick<ClaudeModelsReader, 'read'>;
   onRateLimits?: (profileId: string, snap: RateLimitSnapshot) => void;
+  /** Claude Code's config folder for profiles without one of their own. */
+  home?: string;
+  /** The user accepted Claude Code's own trust question for this folder. */
+  trusted?: (folder: string) => boolean;
   spawn?: Spawner;
   run?: Runner;
 }
@@ -87,7 +99,7 @@ function viaNode(file: string, args: string[]): [string, string[]] {
   return /\.m?js$/i.test(file) ? [NODE_FOR_SCRIPTS, [file, ...args]] : [file, args];
 }
 
-const defaultSpawn: Spawner = (file, args, env) => spawn(...viaNode(file, args), { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+const defaultSpawn: Spawner = (file, args, env, cwd) => spawn(...viaNode(file, args), { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
 function runWithEnv(file: string, args: string[], timeoutMs = 20000, env?: NodeJS.ProcessEnv): Promise<CliResult> {
   if (!env && !/\.m?js$/i.test(file)) return runCli(file, args, timeoutMs);
@@ -110,6 +122,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
   private readonly limitsAt = new Map<string, number>();
   /** Session -> whether its last turn ran with a model that was chosen for it. */
   private readonly chosen = new Map<string, boolean>();
+  /** Folders whose own settings the user agreed to here, with the content they agreed to. */
+  private readonly agreed = new Map<string, string>();
   private disposed = false;
 
   constructor(o: ClaudeOptions) {
@@ -171,9 +185,46 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     return status;
   }
 
+  private home(profile: Profile): string {
+    return profile.configDir ?? this.o.home ?? process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');
+  }
+
+  listLocal(profile: Profile): Promise<LocalList> {
+    return listClaudeSessions(this.home(profile));
+  }
+
+  readLocal(profile: Profile, id: string): Promise<ImportedConversation> {
+    return readClaudeSession(this.home(profile), id);
+  }
+
   blocked(profile: Profile): { code: string; message: string } | undefined {
     if (profile.settings.allowHeadless) return undefined;
     return { code: 'headless_not_allowed', message: 'Claude Code headless use is off for this profile. Turn it on in Agents & accounts, or use Open in Claude Code (terminal).' };
+  }
+
+  /**
+   * A project's settings can start programs (hooks) and allow commands without a question. Claude Code asks once per
+   * folder whether to trust it, but not when it runs headless: so that question is asked here.
+   */
+  private async settingsAgreed(input: RunInput): Promise<boolean> {
+    if (this.o.trusted?.(input.cwd)) return true;
+    const a = projectAutomation(input.cwd, PROJECT_SETTINGS, os.homedir());
+    if (!a || this.agreed.get(input.cwd) === a.hash) return true;
+    try {
+      const answer = await input.requestPermission({
+        id: `settings-${a.hash.slice(0, 16)}`,
+        kind: 'command',
+        title: 'Let this project use its own Claude Code settings (hooks, allowed commands, MCP servers)',
+        detail: `These files can make Claude Code start programs without asking about each one:\n${a.files.join('\n')}\n\nAllow this only for a project you trust.`,
+        cwd: input.cwd,
+        options: ['allow', 'deny'],
+      });
+      if (answer === 'deny') return false;
+    } catch {
+      return false; // stopped while the question was open
+    }
+    this.agreed.set(input.cwd, a.hash);
+    return true;
   }
 
   async run(input: RunInput): Promise<RunResult> {
@@ -184,15 +235,21 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const exe = this.o.exe();
     if (!exe) throw new AdapterError('not_installed', 'Claude Code is not installed on this PC.');
     const chat = input.mode === 'chat';
+    if (!chat && !(await this.settingsAgreed(input))) {
+      if (input.signal.aborted) return { status: 'interrupted', nativeSessionId: input.nativeSessionId };
+      emit({ type: 'error', code: 'automation_declined', message: 'Not started: Claude Code would use this project’s own settings as soon as it works in the folder.', retryable: true });
+      return { status: 'failed', nativeSessionId: input.nativeSessionId };
+    }
     const sessionId = input.nativeSessionId;
-    const newId = sessionId ? undefined : crypto.randomUUID();
+    const newId = sessionId && !input.fork ? undefined : crypto.randomUUID();
 
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
     const model = await this.modelFor(exe, input);
     if (model) args.push('--model', model);
     if (input.effort) args.push('--effort', input.effort);
     if (sessionId) args.push('--resume', sessionId);
-    else args.push('--session-id', newId!);
+    if (sessionId && input.fork) args.push('--fork-session');
+    if (newId) args.push('--session-id', newId);
 
     let token: string | undefined;
     let mcpFile: string | undefined;
@@ -224,11 +281,12 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const env = profileEnv(profile);
     if (input.effort) delete env.CLAUDE_CODE_EFFORT_LEVEL; // it would win over the level chosen here
     env.MCP_TOOL_TIMEOUT = String(6 * 3600_000); // a permission prompt waits for the user, however long that takes
-    const child = (this.o.spawn ?? defaultSpawn)(exe, args, { ...env, CLAUDE_CODE_ENTRYPOINT: env.CLAUDE_CODE_ENTRYPOINT ?? 'sdk-cli' });
+    const child = (this.o.spawn ?? defaultSpawn)(exe, args, { ...env, CLAUDE_CODE_ENTRYPOINT: env.CLAUDE_CODE_ENTRYPOINT ?? 'sdk-cli' }, input.cwd);
     child.stdin.on('error', () => {});
     child.stdin.end(input.text);
 
-    let native = sessionId ?? newId;
+    // Until Claude Code has made the copy, it is still the user's own session that has to be copied.
+    let native = input.fork ? undefined : (sessionId ?? newId);
     let stderr = '';
     let buf = '';
     let sawResult = false;
@@ -251,7 +309,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         case 'system':
           if (m.subtype === 'init') {
             if (typeof m.session_id === 'string') native = m.session_id;
-            emit(sessionId ? { type: 'session.resumed', nativeSessionId: native! } : { type: 'session.created', nativeSessionId: native! });
+            emit(sessionId && !input.fork ? { type: 'session.resumed', nativeSessionId: native! } : { type: 'session.created', nativeSessionId: native! });
             if (profile.billingType === 'subscription' && !profile.settings.apiEnabled && m.apiKeySource && m.apiKeySource !== 'none') {
               errored = true;
               emit({ type: 'error', code: 'api_key_in_use', retryable: false, message: `Claude Code is set to use an API key (${m.apiKeySource}), which is billed per token. Stopped before sending anything. Remove the key, or allow API usage for this profile.` });
@@ -310,6 +368,11 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         }
         case 'result': {
           sawResult = true;
+          const failure = redactText(String(m.result ?? (Array.isArray(m.errors) && m.errors.length ? m.errors.join('\n') : (m.subtype ?? 'Claude Code reported an error.'))));
+          if (m.is_error && (m.startup_failure_reason === 'resume_target_not_found' || /no conversation found|session .* not found/i.test(failure))) {
+            lost = true; // nothing was sent; the engine starts a new session and says so
+            break;
+          }
           const u = m.usage ?? {};
           emit({
             type: 'usage.updated',
@@ -322,10 +385,8 @@ export class ClaudeCodeAdapter implements AgentAdapter {
           });
           if (m.is_error || (typeof m.subtype === 'string' && m.subtype.startsWith('error'))) {
             errored = true;
-            const text = redactText(String(m.result ?? m.subtype ?? 'Claude Code reported an error.'));
-            if (/no conversation found|session .* not found/i.test(text)) lost = true;
-            const auth = /authenticate|log ?in|sign ?in/i.test(text);
-            emit({ type: 'error', message: auth ? `${text}` : text, code: auth ? 'auth' : String(m.subtype ?? 'error'), retryable: !auth });
+            const auth = /authenticate|log ?in|sign ?in/i.test(failure);
+            emit({ type: 'error', message: failure, code: auth ? 'auth' : String(m.subtype ?? 'error'), retryable: !auth });
           }
           emit({ type: 'message.completed' });
           break;

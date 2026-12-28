@@ -2,7 +2,9 @@
 // A run is one user turn: the adapter streams normalized AgentEvents and asks for permissions through callbacks.
 // Interrupting is aborting the signal; each adapter does it the way its provider supports.
 import type { ModelOption } from '../../types.ts';
+import type { ImportedConversation } from '../importers.ts';
 import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, RateLimitSnapshot } from '../types.ts';
+import type { LocalList } from './local.ts';
 
 export interface ModelInfo extends ModelOption {
   images?: boolean;
@@ -52,6 +54,8 @@ export interface RunInput {
   history: { role: 'user' | 'assistant'; text: string }[];
   /** The provider's session to continue, if there is one. */
   nativeSessionId?: string;
+  /** That session is the user's own, from outside the workspace: continue a copy of it and leave it as it is. */
+  fork?: boolean;
   signal: AbortSignal;
   emit: (e: AgentEvent) => void;
   requestPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
@@ -80,6 +84,10 @@ export interface AgentAdapter {
   blocked?(profile: Profile): { code: string; message: string } | undefined;
   /** Reads the plan limits again in the background (the usage page was opened, say), for a provider that doesn't report them by itself. */
   refreshLimits?(profile: Profile): void;
+  /** The conversations the provider's program keeps on this PC for this login. Reading them uses no turn. */
+  listLocal?(profile: Profile): Promise<LocalList>;
+  /** The text of one of them. A session with that id can then be continued with `fork`. */
+  readLocal?(profile: Profile, id: string): Promise<ImportedConversation>;
   /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
   reload?(): void;
   /** The profile was removed: close what runs for it and delete what the adapter kept for it. */

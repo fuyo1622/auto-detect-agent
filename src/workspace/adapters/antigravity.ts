@@ -5,6 +5,7 @@
 // - agent: Antigravity asks before every file access, command, web request and MCP tool. Reading inside the folder (and
 //   changing files there, if the profile allows it) is answered here after checking the real path; the user gets the rest.
 // One process per profile and mode, started on first use and closed after a while without turns.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { groupLevels, joinLevel, splitLevel } from '../../agents/efforts.ts';
@@ -18,12 +19,17 @@ import { allowedUnasked, projectAutomation } from '../acp/guard.ts';
 import { permissionOutcome, toPermissionRequest } from '../acp/permissions.ts';
 import type { Spawner } from '../acp/transport.ts';
 import type { AcpSessionInfo, AcpTimeouts } from '../acp/types.ts';
+import type { ImportedConversation } from '../importers.ts';
 import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import type { Capabilities, Mode, Profile, RateLimitSnapshot, RateLimitWindow } from '../types.ts';
+import { copyConversation, listConversations, readConversation } from './antigravity-local.ts';
+import type { LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
 const CHAT_AGENT = 'am-chat';
+/** Start of the names of folders that only exist while a conversation of the user's is being copied. */
+const COPIES = 'copy-';
 /** Antigravity starts what these project files say without asking, and has no switch for it under ACP. */
 const AUTOMATION = ['.agents/hooks.json', '.agents/mcp_config.json', '.agents/plugins', '.agents/plugins.json'];
 const TOOLS = ['command(*)', 'write_file(*)', 'read_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)'];
@@ -56,6 +62,14 @@ interface Runtime {
   lastUsed: number;
 }
 
+/** Plays back copies of the user's conversations, in a folder of its own. */
+interface Reader {
+  client: AcpClient;
+  dir: string;
+  opened: Set<string>;
+  timer?: NodeJS.Timeout;
+}
+
 interface Turn {
   rt: Runtime;
   /** Prompts sent for this turn that have no answer yet; steering adds one. */
@@ -68,6 +82,8 @@ export interface AntigravityOptions {
   command: () => string[] | undefined;
   /** Folder for the workspace's own Antigravity settings and conversations. */
   dataDir: string;
+  /** The user's own Antigravity CLI folder, whose conversations can be imported. */
+  home?: string;
   log: Logger;
   version?: string;
   /** Plan usage, as the monitor reads it with `agy usage`. */
@@ -87,6 +103,7 @@ export class AntigravityAdapter implements AgentAdapter {
   /** Finishing a turn with an older program or older settings; closed when the turn ends. */
   private readonly retired = new Set<Runtime>();
   private readonly turns = new Map<string, Turn>();
+  private readonly readers = new Map<string, Reader>();
   private readonly sweeper: NodeJS.Timeout;
   private models: { at: number; list: ModelInfo[] } | undefined;
   /** What a new session uses when no model is chosen (gemini-4-neon-high). `agy models` doesn't say it. */
@@ -98,6 +115,7 @@ export class AntigravityAdapter implements AgentAdapter {
   constructor(o: AntigravityOptions) {
     this.o = o;
     this.usual = readUsual(this.usualFile());
+    this.removeLeftCopies();
     this.sweeper = setInterval(() => this.sweep(), 30_000);
     this.sweeper.unref();
   }
@@ -113,8 +131,7 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 
   /** Writes the settings this mode runs with, before each start: whatever changed them, the rules are back in place. */
-  private prepare(profile: Profile, mode: Mode): string {
-    const dir = this.dir(profile, mode);
+  private prepare(profile: Profile, mode: Mode, dir = this.dir(profile, mode)): string {
     fs.mkdirSync(path.join(dir, 'antigravity-cli'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'antigravity-cli', 'settings.json'), JSON.stringify(antigravitySettings(mode), null, 2));
     if (mode === 'chat') {
@@ -124,6 +141,27 @@ export class AntigravityAdapter implements AgentAdapter {
     return dir;
   }
 
+  private connect(profile: Profile, what: string, cwd: string, args: string[], onExit?: () => void): AcpClient {
+    const cmd = this.o.command();
+    if (!cmd?.length) throw new AdapterError('not_installed', 'Antigravity is not installed on this PC.');
+    const client: AcpClient = new AcpClient({
+      name: 'Antigravity',
+      command: [...cmd, 'acp', ...args],
+      env: profileEnv(profile),
+      cwd,
+      clientInfo: { name: 'agent-monitor', title: 'Agent Monitor', version: this.o.version ?? '0' },
+      log: this.o.log,
+      timeouts: this.o.timeouts,
+      spawn: this.o.spawn,
+      onExit: (why) => {
+        this.o.log.info(`agy acp (${what}) for profile ${profile.displayName} ended: ${cleanLine(why)}`);
+        for (const line of client.diagnostics()) this.o.log.debug(`agy acp: ${line}`);
+        onExit?.();
+      },
+    });
+    return client;
+  }
+
   private runtime(profile: Profile, mode: Mode): Runtime {
     const key = `${profile.id}:${mode}`;
     const existing = this.runtimes.get(key);
@@ -131,24 +169,10 @@ export class AntigravityAdapter implements AgentAdapter {
       existing.lastUsed = Date.now();
       return existing;
     }
-    const cmd = this.o.command();
-    if (!cmd?.length) throw new AdapterError('not_installed', 'Antigravity is not installed on this PC.');
     const dir = this.prepare(profile, mode);
-    const args = ['acp', '--gemini-dir', dir, ...(mode === 'chat' ? ['--agent', CHAT_AGENT] : [])];
-    const client: AcpClient = new AcpClient({
-      name: 'Antigravity',
-      command: [...cmd, ...args],
-      env: profileEnv(profile),
-      cwd: dir,
-      clientInfo: { name: 'agent-monitor', title: 'Agent Monitor', version: this.o.version ?? '0' },
-      log: this.o.log,
-      timeouts: this.o.timeouts,
-      spawn: this.o.spawn,
-      onExit: (why) => {
-        this.o.log.info(`agy acp (${mode}) for profile ${profile.displayName} ended: ${cleanLine(why)}`);
-        for (const line of client.diagnostics()) this.o.log.debug(`agy acp: ${line}`);
-        if (this.runtimes.get(key)?.client === client) this.runtimes.delete(key);
-      },
+    const args = ['--gemini-dir', dir, ...(mode === 'chat' ? ['--agent', CHAT_AGENT] : [])];
+    const client = this.connect(profile, mode, dir, args, () => {
+      if (this.runtimes.get(key)?.client === client) this.runtimes.delete(key);
     });
     const rt: Runtime = { client, automation: new Map(), sessions: new Map(), active: 0, lastUsed: Date.now() };
     this.runtimes.set(key, rt);
@@ -165,6 +189,7 @@ export class AntigravityAdapter implements AgentAdapter {
   reload(): void {
     this.models = undefined;
     for (const [key, rt] of [...this.runtimes]) this.retire(key, rt);
+    for (const id of [...this.readers.keys()]) this.closeReader(id);
   }
 
   private sweep(): void {
@@ -174,6 +199,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
   dispose(): void {
     clearInterval(this.sweeper);
+    for (const id of [...this.readers.keys()]) this.closeReader(id);
     for (const rt of [...this.runtimes.values(), ...this.retired]) void rt.client.close();
     this.runtimes.clear();
     this.retired.clear();
@@ -181,6 +207,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
   /** The profile is gone: close its programs and delete the workspace's own Antigravity folder for it. */
   forgetProfile(profile: Profile): void {
+    this.closeReader(profile.id);
     const own = [...this.runtimes].filter(([k]) => k.startsWith(`${profile.id}:`));
     for (const [k] of own) this.runtimes.delete(k);
     void Promise.all(own.map(([, rt]) => rt.client.close())).then(() => {
@@ -268,6 +295,73 @@ export class AntigravityAdapter implements AgentAdapter {
     if (typeof tier === 'string') this.plan = tier.slice(0, 60);
   }
 
+  // ------------------------------------------------------------------ the user's own conversations
+
+  /** Asked in the user's own Antigravity folder. No session is opened there. */
+  async listLocal(profile: Profile): Promise<LocalList> {
+    if (!this.o.home || !fs.existsSync(path.join(this.o.home, 'conversations'))) return { conversations: [] };
+    fs.mkdirSync(this.o.dataDir, { recursive: true });
+    const client = this.connect(profile, 'list', this.o.dataDir, ['--gemini-dir', path.dirname(this.o.home)]);
+    try {
+      return await listConversations(client);
+    } finally {
+      void client.close();
+    }
+  }
+
+  /** Read from a copy, which is deleted soon after. Reading a dozen of them takes one process. */
+  async readLocal(profile: Profile, id: string): Promise<ImportedConversation> {
+    if (this.readers.get(profile.id)?.opened.has(id)) this.closeReader(profile.id); // it keeps the file of the last time open
+    let r = this.readers.get(profile.id);
+    if (!r || r.client.exited) this.readers.set(profile.id, (r = this.reader(profile)));
+    clearTimeout(r.timer);
+    r.timer = setTimeout(() => this.closeReader(profile.id), 15_000).unref();
+    this.copy(id, this.o.home, r.dir);
+    r.opened.add(id);
+    return readConversation(r.client, id, r.dir);
+  }
+
+  private copy(id: string, home: string | undefined, dir: string): void {
+    if (!home || !copyConversation(home, id, dir)) throw new AcpError('session_not_found', 'That conversation is no longer there.');
+  }
+
+  /** A process with an empty Antigravity folder of its own, for copies of the user's conversations. */
+  private reader(profile: Profile): Reader {
+    const dir = this.prepare(profile, 'chat', path.join(this.o.dataDir, profile.id, `${COPIES}${crypto.randomUUID()}`));
+    return { client: this.connect(profile, 'copy', dir, ['--gemini-dir', dir]), dir, opened: new Set() };
+  }
+
+  private closeReader(profileId: string, r = this.readers.get(profileId)): void {
+    if (!r) return;
+    if (this.readers.get(profileId) === r) this.readers.delete(profileId);
+    clearTimeout(r.timer);
+    void r.client.close().then(() => fs.rm(r.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }, () => {}));
+  }
+
+  /** Copies of conversations that were being read when the PC or the app stopped. */
+  private removeLeftCopies(): void {
+    try {
+      for (const p of fs.readdirSync(this.o.dataDir)) {
+        for (const f of fs.readdirSync(path.join(this.o.dataDir, p))) if (f.startsWith(COPIES)) fs.rmSync(path.join(this.o.dataDir, p, f), { recursive: true, force: true });
+      }
+    } catch {
+      /* nothing there yet, or still in use: next time */
+    }
+  }
+
+  /** Makes a session of the workspace that goes on from the user's own one, and returns its id. */
+  private async fork(input: RunInput, id: string): Promise<string> {
+    const r = this.reader(input.profile);
+    try {
+      this.copy(id, this.o.home, r.dir);
+      const { sessionId } = await r.client.forkSession(id, r.dir);
+      this.copy(sessionId, path.join(r.dir, 'antigravity-cli'), this.dir(input.profile, input.mode));
+      return sessionId;
+    } finally {
+      this.closeReader(input.profile.id, r);
+    }
+  }
+
   // ------------------------------------------------------------------ turns
 
   /** Adds to the running turn: Antigravity treats a second prompt during a turn as steering. */
@@ -313,20 +407,20 @@ export class AntigravityAdapter implements AgentAdapter {
 
   private async session(rt: Runtime, input: RunInput): Promise<{ id: string } | { lost: true }> {
     const known = input.nativeSessionId;
-    if (known && rt.sessions.has(known)) return { id: known };
+    if (known && !input.fork && rt.sessions.has(known)) return { id: known };
     let info: AcpSessionInfo;
     if (known) {
       try {
-        info = await rt.client.openSession(known, input.cwd);
+        info = await rt.client.openSession(input.fork ? await this.fork(input, known) : known, input.cwd);
       } catch (e) {
         const err = e as AcpError;
-        if (err.code === 'session_not_found' || err.code === 'unsupported') {
+        if (err.code === 'session_not_found' || err.code === 'unsupported' || (input.fork && err.code === 'agent_error')) {
           input.emit({ type: 'notice', text: `Antigravity could not reopen its session (${cleanLine(err.message)}).` });
           return { lost: true };
         }
         throw err;
       }
-      input.emit({ type: 'session.resumed', nativeSessionId: info.sessionId });
+      input.emit({ type: input.fork ? 'session.created' : 'session.resumed', nativeSessionId: info.sessionId });
     } else {
       info = await rt.client.newSession(input.cwd);
       input.emit({ type: 'session.created', nativeSessionId: info.sessionId });

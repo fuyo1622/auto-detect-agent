@@ -266,8 +266,9 @@ export function translator(dict) {
   };
   const action = whole(dict.actions, (s) => s);
   const known = matcher(dict.pc, (s) => sentences(s, false), false);
-  // Each agent starts with a profile named "Codex (your Codex login)". People see and can change that name.
-  const NAMES = new RegExp(String.raw`((Claude Code|Codex|Antigravity) \(your \2 login\))( (?=${HAN}))?`, 'gu');
+  // Each agent starts with a profile named "Codex (your Codex login)", the web app with "Gemini (web)". People see and
+  // can change that name.
+  const NAMES = new RegExp(String.raw`((Claude Code|Codex|Antigravity) \(your \2 login\)|Gemini \(web\))( (?=${HAN}))?`, 'gu');
   const named = (s) => s.replace(NAMES, (_, name) => known(name) ?? name);
   /** `strict`: remember what has no translation. A value that is filled in can be a name, which has none. */
   const sentences = (message, strict) => {

@@ -171,6 +171,12 @@ const MAX_TOOL_OUTPUT = 64_000;
 const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const HANDOFF_HEADER =
   'Context from earlier in this conversation (it was moved here from another session; this text is all that was carried over):\n\n';
+/** `source` of a conversation copied from an agent on this PC. */
+export const localSource = (providerId: ProviderId, nativeId: string): string => `import:${providerId}:${nativeId}`;
+
+/** A session as the interface gets it: how long the text it was started with is, not the text. */
+export const sessionView = ({ seedContext, ...s }: AgentSession) => ({ ...s, seedChars: seedContext?.length ?? 0 });
+
 const CHAT_DENY = 'Chat mode doesn’t run commands or change files. Switch this conversation to agent mode to allow that.';
 
 export class Engine {
@@ -250,7 +256,7 @@ export class Engine {
     const all = repo.listProfiles().filter(usable);
     const policy = getPolicy(repo);
     const order = (p: Profile) =>
-      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : p.providerId === 'antigravity' ? 2 : 3);
+      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : p.providerId === 'antigravity' ? 2 : p.providerId === 'gemini-web' ? 4 : 3);
     return all.sort((a, b) => order(a) - order(b))[0];
   }
 
@@ -557,6 +563,8 @@ export class Engine {
           images,
           history,
           nativeSessionId: session.nativeSessionId,
+          // Until the first turn, an imported conversation points at the user's own session, which stays as it is.
+          fork: !!session.nativeSessionId && conv.source === localSource(run.profile.providerId, session.nativeSessionId),
           signal: run.abort.signal,
           emit: (e) => this.apply(run, e),
           requestPermission: (req) => this.askPermission(run, conv, req),
@@ -635,7 +643,7 @@ export class Engine {
     repo.touchConversation(run.conversationId);
     this.runs.delete(run.conversationId);
     this.bus.publish('message.updated', { conversationId: run.conversationId, message: this.d.repo.getMessage(run.msg.id) });
-    this.bus.publish('conversation.updated', { conversationId: run.conversationId, conversation: repo.getConversation(run.conversationId) });
+    this.bus.publish('conversation.updated', { conversationId: run.conversationId, conversation: repo.getConversation(run.conversationId), sessions: repo.listSessions(run.conversationId).map(sessionView) });
     if (hasUsage) this.bus.publish('usage.updated', { profileId: run.profile.id });
     this.publishRuns();
 
@@ -780,6 +788,10 @@ export class Engine {
         changed();
         break;
       }
+      case 'web.prompt':
+        c.push({ type: 'web_prompt', prompt: e.text, state: 'waiting' });
+        changed();
+        break;
       case 'notice':
         c.push({ type: 'notice', text: redactText(e.text).slice(0, 4000) });
         run.newText = true;
@@ -903,6 +915,44 @@ export class Engine {
     p.resolve(decision);
     this.changed(run, true);
     this.publishRuns();
+  }
+
+  // ------------------------------------------------------------------ questions for a provider's own web app
+
+  private webPrompt(conversationId: string, messageId: string): { m: Message; b: Extract<ContentBlock, { type: 'web_prompt' }> } {
+    this.mustConv(conversationId);
+    const m = this.d.repo.getMessage(messageId);
+    const b = m?.conversationId === conversationId ? m.content.find((x) => x.type === 'web_prompt') : undefined;
+    if (!m || !b) throw new WorkspaceError(404, 'not_found', 'That question no longer exists.');
+    return { m, b };
+  }
+
+  /** The question with the conversation before it, for a chat in the web app that doesn't know it yet. */
+  fullPrompt(conversationId: string, messageId: string): string {
+    const { m, b } = this.webPrompt(conversationId, messageId);
+    if (b.prompt.startsWith(HANDOFF_HEADER)) return b.prompt; // it has the context already
+    const before = this.d.repo.listMessages(conversationId).filter((x) => x.seq < m.seq);
+    const asked = before.findLast((x) => x.role === 'user');
+    const seed = buildReplay(before.filter((x) => x.seq < (asked?.seq ?? m.seq)), this.pinTexts(conversationId));
+    return seed ? HANDOFF_HEADER + seed + '\n\n---\n\n' + b.prompt : b.prompt;
+  }
+
+  /** Keeps the answer the user brought back. A second one replaces the first (the wrong text was pasted, say). */
+  answerPrompt(conversationId: string, messageId: string, text: string): Message {
+    const { m, b } = this.webPrompt(conversationId, messageId);
+    if (this.runs.get(conversationId)?.msg.id === messageId) throw new WorkspaceError(409, 'busy', 'The question is still being prepared.');
+    const lines = (s: string) => s.replace(/\r\n?/g, '\n').trim();
+    const t = lines(String(text ?? ''));
+    if (!t) throw new WorkspaceError(400, 'empty', 'Paste the answer first.');
+    if (t.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That answer is too long.');
+    if (t === lines(b.prompt) || t.startsWith(HANDOFF_HEADER.trim())) throw new WorkspaceError(400, 'is_prompt', 'That is the question, not the answer. Copy the answer first.');
+    const content: ContentBlock[] = [...m.content.filter((x) => x.type !== 'text').map((x) => (x === b ? { ...b, state: 'answered' as const } : x)), { type: 'text', text: t }];
+    this.d.repo.updateMessage(m.id, { content });
+    this.d.repo.touchConversation(conversationId);
+    const out = this.d.repo.getMessage(m.id)!;
+    this.bus.publish('message.updated', { conversationId, message: out });
+    this.bus.publish('conversation.updated', { conversationId, conversation: this.d.repo.getConversation(conversationId) });
+    return out;
   }
 
   // ------------------------------------------------------------------ interrupt and steer

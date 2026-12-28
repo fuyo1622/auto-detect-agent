@@ -77,12 +77,16 @@ export interface ProjectAutomation {
   hash: string;
 }
 
-/** Files between the folder and its repository root through which a project runs programs of its own. */
-export function projectAutomation(cwd: string, names: string[]): ProjectAutomation | undefined {
+/**
+ * Files between the folder and its repository root through which a project runs programs of its own. `below`: a folder
+ * whose files are the user's own, not a project's.
+ */
+export function projectAutomation(cwd: string, names: string[], below?: string): ProjectAutomation | undefined {
   const files: string[] = [];
   const h = crypto.createHash('sha256');
   let dir = path.resolve(cwd);
   for (;;) {
+    if (below && path.relative(below, dir) === '') break;
     for (const n of names) {
       const f = path.join(dir, n);
       try {

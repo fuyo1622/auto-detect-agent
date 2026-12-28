@@ -47,6 +47,7 @@ fs.writeFileSync(
     dryRun: true,
     checkUpdates: false,
     tray: false,
+    geminiWeb: true, // hidden by default
     paths: { data: DATA, claudeHome: path.join(HERE, 'claude-home'), claudeAppData: path.join(HERE, 'claude-appdata') },
     agents: { codex: { command: path.join(ROOT, 'test', 'fixtures', 'fake-codex.mjs') }, claude: { enabled: false }, antigravity: { enabled: false }, opencode: { enabled: false } },
   }),
@@ -142,6 +143,18 @@ try {
   await page.evaluate(`document.querySelector('#e2e-link').remove(), window.open(${JSON.stringify(ELSEWHERE)}), location.href = ${JSON.stringify(ELSEWHERE)}, true`).catch(() => undefined);
   await sleep(700);
   check('other programs, local files and pages nobody clicked are not opened', links().length === 2 && (await pages()).length === 1 && (await pages())[0].startsWith(ADMIN), `${links().join(' ')} | ${(await pages()).join(' ')}`);
+
+  // A question for the Gemini web app: one click copies it and opens Gemini outside. (Nothing is sent there.)
+  await page.evaluate(`document.querySelector('[data-w=new]').click(), true`);
+  await page.waitFor(`!!document.querySelector('input[name=ws-new-profile][aria-label="Gemini (web)"]')`, 8000);
+  await page.evaluate(`document.querySelector('input[name=ws-new-profile][aria-label="Gemini (web)"]').click(), true`);
+  await page.evaluate(`(() => { const e = document.querySelector('#ws-input'); e.value = 'A question for Gemini'; e.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#ws-composer button[type=submit]').click(); return true; })()`);
+  await page.waitFor(`!!document.querySelector('[data-w=web-open]')`, 10000);
+  await page.evaluate(`navigator.clipboard.writeText = async (t) => { window.copied = t; }, true`); // the user's own clipboard stays as it is
+  await clickAt(`document.querySelector('[data-w=web-open]')`);
+  await until(() => links().length === 3);
+  check('the Gemini button opens Gemini in the default browser', links()[2] === 'https://gemini.google.com/app' && (await page.evaluate('window.copied')) === 'A question for Gemini', links().join(' '));
+  check('and the answer box is ready for the paste', await page.evaluate(`!!document.activeElement?.dataset.webAnswer`));
 
   const dialog = new Promise((resolve) => browser.on((m) => m.method === 'Page.javascriptDialogOpening' && resolve(m.params)));
   const answer = page.evaluate(`confirm('Really?')`);

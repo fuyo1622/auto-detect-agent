@@ -3,7 +3,7 @@
 What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0),
 the app's own window (0.8.0), Traditional Chinese (0.9.0), Claude Code's plan limits (0.10.0), the thinking
 level apart from the model (0.10.1), plan limits next to every conversation (0.10.2), every version of Claude
-Code's models (0.10.3), and starting Tailscale from the app (0.10.4).
+Code's models (0.10.3), starting Tailscale from the app (0.10.4), the Gemini web app by hand (0.10.5, hidden by default), and importing the conversations that the agents keep on this PC (0.10.6).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 
@@ -26,7 +26,7 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 - **opencode in the workspace** through its ACP server, with the same client as Antigravity.
 - **Pictures** when a conversation moves to another computer.
 - **Adding a folder on a paired computer** from there, after a yes on that computer.
-- **More providers:** Gemini, Ollama and other OpenAI-compatible servers. The adapter interface and the
+- **More providers:** the Gemini API (own key), Ollama and other OpenAI-compatible servers. The adapter interface and the
   OpenAI-compatible adapter are the starting point.
 - **Codex questions with options** (`requestUserInput`) and MCP forms: shown as a notice today.
 - **More languages.** One file like `web/i18n/zh-TW.js` each; the pages and the push messages take it from there.
@@ -34,7 +34,7 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 
 ## Not planned
 
-- Private web APIs, browser cookies or session tokens of ChatGPT or Claude.
+- Private web APIs, browser cookies or session tokens of ChatGPT, Claude or Gemini, or a browser that works those sites.
 - Switching accounts or providers automatically to get around a limit.
 - Falling back from a subscription to a paid API without asking.
 - A server in the middle, or passing one computer's access on to another.

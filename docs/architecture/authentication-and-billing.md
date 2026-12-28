@@ -22,6 +22,7 @@
 | Codex (your login) | `external_cli` | Codex's own store (`~/.codex`, or the profile's `CODEX_HOME`) | Subscription (ChatGPT plan's Codex limits) |
 | Claude Code (your login) | `external_cli` | Claude Code's own store (`~/.claude`, or the profile's `CLAUDE_CONFIG_DIR`) | Subscription (claude.ai plan limits) |
 | Antigravity (your login) | `external_cli` | Antigravity's own store. One login per Windows user, so no separate accounts | Subscription (your Google plan's Antigravity limits); paid AI credits are switched off |
+| Gemini (web), hidden unless `geminiWeb` is on | `web` | Only in the user's own browser. The workspace never sees it | Subscription (the Gemini app's limits, which only Gemini shows) |
 | OpenAI API | `api_key` | DPAPI-encrypted file in `data/secrets/` | Pay as you go, to that API account |
 | Anthropic API | `api_key` | DPAPI-encrypted file in `data/secrets/` | Pay as you go, to that Console organization (not a claude.ai plan) |
 

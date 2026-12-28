@@ -5,10 +5,12 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { CODEX_TERMINAL_ONLY, EFFORT_RE } from '../../agents/efforts.ts';
 import { windowLabel } from '../../agents/parse.ts';
 import type { Logger } from '../../log.ts';
+import type { ImportedConversation, ImportedMessage } from '../importers.ts';
 import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import type { AgentEvent, Capabilities, PermissionDecision, Profile, RateLimitSnapshot, ToolStatus } from '../types.ts';
+import { firstLine, isNativeId, LOCAL_LIMIT, mergeReplies, type LocalConversation, type LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
@@ -344,6 +346,55 @@ export class CodexAdapter implements AgentAdapter {
     return true;
   }
 
+  // ------------------------------------------------------------------ the user's own threads
+
+  async listLocal(profile: Profile): Promise<LocalList> {
+    const rt = this.runtime(profile);
+    return this.use(rt, async () => {
+      await rt.ready;
+      const conversations: LocalConversation[] = [];
+      let cursor: string | undefined;
+      do {
+        const r = await rt.rpc.request('thread/list', { limit: 100, sortKey: 'updated_at', cursor }, 30000);
+        for (const t of Array.isArray(r?.data) ? r.data : []) {
+          // Not what the workspace started itself, and not what another thread started for a part of its work.
+          if (!isNativeId(t?.id) || t.originator === CLIENT_INFO.name || t.parentThreadId) continue;
+          const title = firstLine(String(t.name || t.preview || ''));
+          if (!title) continue;
+          conversations.push({ id: t.id, title, folder: typeof t.cwd === 'string' ? t.cwd : undefined, updatedAt: ms(t.updatedAt) });
+        }
+        cursor = typeof r?.nextCursor === 'string' ? r.nextCursor : undefined;
+      } while (cursor && conversations.length < LOCAL_LIMIT);
+      return { conversations: conversations.slice(0, LOCAL_LIMIT), more: !!cursor || conversations.length > LOCAL_LIMIT };
+    });
+  }
+
+  async readLocal(profile: Profile, id: string): Promise<ImportedConversation> {
+    const rt = this.runtime(profile);
+    return this.use(rt, async () => {
+      await rt.ready;
+      const t = (await rt.rpc.request('thread/read', { threadId: id, includeTurns: true }, 60000)).thread;
+      const messages: ImportedMessage[] = [];
+      for (const turn of Array.isArray(t.turns) ? t.turns : []) {
+        for (const item of Array.isArray(turn?.items) ? turn.items : []) {
+          let role: ImportedMessage['role'] = 'assistant';
+          let text = '';
+          if (item?.type === 'userMessage') {
+            role = 'user';
+            text = (Array.isArray(item.content) ? item.content : [])
+              .map((c: Json) => (c?.type === 'text' ? c.text : c?.type === 'image' || c?.type === 'localImage' ? '[image]' : ''))
+              .filter(Boolean)
+              .join('\n\n');
+          } else if (item?.type === 'agentMessage') text = String(item.text ?? '');
+          if (text.trim()) messages.push({ role, text: text.trim(), createdAt: ms(role === 'user' ? turn.startedAt : (turn.completedAt ?? turn.startedAt)) });
+        }
+      }
+      // What a scheduled task started has no message of the user's in it; its preview is what Codex was told to do.
+      if (messages.length && !messages.some((m) => m.role === 'user') && t.preview) messages.unshift({ role: 'user', text: String(t.preview), createdAt: ms(t.createdAt) });
+      return { externalId: id, title: firstLine(String(t.name || t.preview || '')) || 'Untitled', createdAt: ms(t.createdAt), updatedAt: ms(t.updatedAt), messages: mergeReplies(messages) };
+    });
+  }
+
   async run(input: RunInput): Promise<RunResult> {
     const rt = this.runtime(input.profile);
     return this.use(rt, async () => {
@@ -383,7 +434,18 @@ export class CodexAdapter implements AgentAdapter {
     }
 
     let threadId = input.nativeSessionId;
-    if (threadId && !rt.loaded.has(threadId)) {
+    if (threadId && input.fork) {
+      try {
+        const r = await rt.rpc.request('thread/fork', { threadId, cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
+        threadId = String(r.thread.id);
+        rt.loaded.set(threadId, r.reasoningEffort ?? undefined);
+        emit({ type: 'session.created', nativeSessionId: threadId });
+      } catch (e) {
+        if ((e as AdapterError).code === 'runtime_exited') throw e;
+        emit({ type: 'notice', text: `Codex could not copy its thread (${cleanError((e as Error).message)}).` });
+        return { status: 'failed', sessionLost: true };
+      }
+    } else if (threadId && !rt.loaded.has(threadId)) {
       try {
         const r = await rt.rpc.request('thread/resume', { threadId, cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
         rt.loaded.set(threadId, r?.reasoningEffort ?? undefined);
@@ -657,6 +719,11 @@ function safeJson(v: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Codex gives times in seconds. */
+function ms(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1000) : undefined;
 }
 
 /** account/rateLimits/read (or the updated notification) to a snapshot. Returns undefined when there is nothing. */

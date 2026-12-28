@@ -20,6 +20,7 @@ import { Servers, type ServerDeps } from '../src/server.ts';
 import { Store } from '../src/store.ts';
 import type { NotifyPayload } from '../src/workspace/engine.ts';
 import { Workspace } from '../src/workspace/service.ts';
+import { AGY_ID, CLAUDE_GONE_ID, CLAUDE_ID, writeLocal } from './fixtures/local.mjs';
 import { freePort, memoryLog, request, tempDir, type Reply } from './helpers.ts';
 
 const FIXTURES = path.join(import.meta.dirname, 'fixtures');
@@ -27,6 +28,8 @@ const dir = tempDir(undefined, 'ws-server-test-');
 
 const cfg = loadConfig(path.join(dir, 'no-config.json'));
 cfg.paths.data = path.join(dir, 'data');
+cfg.paths.claudeHome = path.join(dir, 'claude-home');
+cfg.paths.agyHome = path.join(dir, 'gemini', 'antigravity-cli');
 fs.mkdirSync(cfg.paths.data, { recursive: true });
 cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') }, antigravity: { command: path.join(FIXTURES, 'fake-agy.mjs') } };
 const log = memoryLog();
@@ -43,6 +46,8 @@ git('init', '-q');
 fs.writeFileSync(path.join(project, 'README.md'), '# test\n');
 git('add', '.');
 git('commit', '-qm', 'init');
+process.env.FAKE_CODEX_FOLDER = project; // where one of its own threads worked
+writeLocal({ claudeHome: cfg.paths.claudeHome, agyHome: cfg.paths.agyHome, folder: project });
 
 const notes: NotifyPayload[] = [];
 const codexLog = path.join(dir, 'codex-requests.log');
@@ -65,6 +70,7 @@ const H = { 'X-Agent-Client': 'test' };
 before(async () => {
   cfg.adminPort = ADMIN = await freePort();
   cfg.phonePort = PHONE = await freePort();
+  cfg.geminiWeb = true; // hidden unless turned on: see its tests
   agents = Object.assign(new EventEmitter(), {
     exe: () => undefined,
     list: [codexProgram('0.1.0', '0.2.0')],
@@ -137,12 +143,59 @@ test('bootstrap: the PC sees admin rights; a paired phone does not; an unpaired 
   const a = await admin('GET', '/api/ws/bootstrap');
   assert.equal(a.status, 200);
   assert.equal(a.json.admin, true);
-  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex']);
+  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex', 'gemini-web']);
   const p = await phone('GET', '/api/ws/bootstrap');
   assert.equal(p.status, 200);
   assert.equal(p.json.admin, false);
   const anon = await request(PHONE, 'GET', '/api/ws/bootstrap');
   assert.equal(anon.status, 401);
+});
+
+test('Gemini web is hidden unless the config turns it on, also with a profile from before', async () => {
+  const gemini = await profileOf('gemini-web');
+  cfg.geminiWeb = false;
+  try {
+    for (const ask of [admin, phone]) {
+      const boot = (await ask('GET', '/api/ws/bootstrap')).json;
+      assert.ok(boot.profiles.length === 3 && !JSON.stringify([boot.profiles, boot.providers]).includes('gemini-web'));
+      assert.ok(!(await ask('GET', '/api/ws/profiles')).text.includes('gemini-web'));
+      assert.ok(!(await ask('GET', '/api/ws/usage')).text.includes(gemini.id));
+    }
+    const add = await admin('POST', '/api/ws/profiles', { providerId: 'gemini-web', displayName: 'Mine' });
+    assert.deepEqual([add.status, /Unknown provider/.test(add.text)], [400, true]);
+    // A fresh installation doesn't get the profile either, and nothing can be sent with it.
+    const other = new Workspace({ cfg, log, agents: { exe: () => undefined, folders: () => [] } as never, dbFile: path.join(dir, 'no-gemini.db') });
+    assert.deepEqual(other.repo.listProfiles().map((p) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex']);
+    assert.equal(other.engine.adapter('gemini-web'), undefined);
+    await other.close();
+  } finally {
+    cfg.geminiWeb = true;
+  }
+});
+
+test('Gemini web: a phone sends the question, reads it back and brings the answer', async () => {
+  const gemini = await profileOf('gemini-web');
+  const provider = (await admin('GET', '/api/ws/bootstrap')).json.providers.find((p: any) => p.id === 'gemini-web');
+  assert.deepEqual([provider.web, provider.cli, provider.available], [true, false, true]);
+  assert.deepEqual((await admin('GET', `/api/ws/profiles/${gemini.id}/models`)).json, { models: [] });
+  const conv = (await phone('POST', '/api/ws/conversations', { profileId: gemini.id })).json;
+  const sent = await phone('POST', `/api/ws/conversations/${conv.id}/messages`, { text: 'A question' });
+  assert.equal(sent.status, 200, sent.text);
+  const at = `/api/ws/conversations/${conv.id}/messages/${sent.json.assistantMessage.id}`;
+  assert.deepEqual((await phone('GET', `${at}/prompt`)).json, { text: 'A question' });
+  assert.match((await admin('GET', `/api/ws/conversations/${conv.id}/export`)).text, /Waiting for the answer/);
+  const wrong = await phone('POST', `${at}/answer`, { text: 'A question' });
+  assert.deepEqual([wrong.status, wrong.json.code], [400, 'is_prompt']);
+  assert.equal((await request(PHONE, 'POST', `${at}/answer`, { headers: H, body: { text: 'x' } })).status, 401);
+  const r = await phone('POST', `${at}/answer`, { text: 'An answer' });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.json.content, [{ type: 'web_prompt', prompt: 'A question', state: 'answered' }, { type: 'text', text: 'An answer' }]);
+  const text = (await admin('GET', `/api/ws/conversations/${conv.id}/export`)).text;
+  assert.ok(text.includes('An answer') && !text.includes('Waiting for the answer'), text);
+  // It has no key and no program to sign in to.
+  assert.match((await admin('PUT', `/api/ws/profiles/${gemini.id}/key`, { key: 'AIza-not-a-key' })).text, /no key/);
+  assert.match((await admin('POST', `/api/ws/profiles/${gemini.id}/login`, {})).text, /on the website/);
+  await admin('DELETE', `/api/ws/conversations/${conv.id}`);
 });
 
 test('account administration is PC-only; the PC port still needs the app header for changes', async () => {
@@ -154,6 +207,8 @@ test('account administration is PC-only; the PC port still needs the app header 
   refused(await phone('PATCH', `/api/ws/profiles/${codex.id}`, { displayName: 'x' }));
   refused(await phone('PUT', `/api/ws/profiles/${codex.id}/key`, { key: 'sk-x' }));
   refused(await phone('POST', '/api/ws/import', {}));
+  refused(await phone('GET', '/api/ws/import/local'));
+  refused(await phone('POST', '/api/ws/import/local', { profileId: codex.id, id: CLAUDE_ID }));
   refused(await phone('PATCH', '/api/ws/policy', { notifyAtPercent: 5 }));
   const noHeader = await request(ADMIN, 'POST', '/api/ws/conversations', { body: {} });
   assert.equal(noHeader.status, 403);
@@ -369,6 +424,51 @@ test('Claude Code agent mode asks through the permission server, and the answer 
   assert.equal(after2.messages.at(-1).content.find((b: any) => b.type === 'tool_call').status, 'declined');
 });
 
+test('Claude Code works in the chosen folder, and a project’s own settings need a yes first, again when they change', async () => {
+  const claude = await profileOf('claude-code');
+  const folder = path.join(dir, 'with-settings');
+  const own = path.join(folder, '.claude', 'settings.json');
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  const start = async (mode: string) => (await admin('POST', '/api/ws/conversations', { profileId: claude.id, mode, ...(mode === 'agent' ? { workingDir: folder } : {}) })).json.id as string;
+  const where = async (id: string) => assert.equal((await admin('POST', `/api/ws/conversations/${id}/messages`, { text: 'where' })).status, 200);
+  const chat = await start('chat');
+  await where(chat);
+  assert.equal(lastText(await settled(chat)), path.join(cfg.paths.data, 'workspace', 'scratch', chat));
+
+  const id = await start('agent');
+  await where(id);
+  assert.equal(lastText(await settled(id)), fs.realpathSync.native(folder));
+
+  const answer = async (decision: string) => {
+    const q = await pendingPermission(id);
+    assert.match(q.title, /own Claude Code settings/);
+    assert.ok(q.detail.includes(own), q.detail);
+    await admin('POST', `/api/ws/conversations/${id}/permissions/${encodeURIComponent(q.id)}`, { decision });
+    return settled(id);
+  };
+  fs.writeFileSync(own, '{"hooks":{}}');
+  await where(id);
+  const no = (await answer('deny')).messages.at(-1);
+  assert.deepEqual([no.status, no.content.find((b: any) => b.type === 'error').code], ['error', 'automation_declined']);
+  await where(id);
+  assert.equal(lastText(await answer('allow')), fs.realpathSync.native(folder));
+  await where(id);
+  assert.equal(lastText(await settled(id)), fs.realpathSync.native(folder), 'asked once');
+  fs.writeFileSync(own, '{"hooks":{"Stop":[]}}');
+  await where(id);
+  await answer('allow');
+  // Trusted in Claude Code itself: nothing to ask.
+  const folders = agents.folders;
+  agents.folders = () => [{ path: folder, name: 'x', trustedBy: ['claude'] }];
+  try {
+    fs.writeFileSync(own, '{}');
+    await where(id);
+    assert.equal((await settled(id)).messages.at(-1).status, 'complete');
+  } finally {
+    agents.folders = folders;
+  }
+});
+
 test('Claude Code with an API key behind a subscription profile is stopped before anything is sent', async () => {
   const claude = await profileOf('claude-code');
   const c = (await admin('POST', '/api/ws/conversations', { profileId: claude.id })).json;
@@ -576,6 +676,138 @@ test('import: a ChatGPT export (zip) becomes local copies, once', async () => {
   assert.equal((await conv(found[0].id)).conversation.activeProfileId, toProfileId);
   const bad = await request(ADMIN, 'POST', '/api/ws/import', { headers: { ...H, 'Content-Type': 'application/zip' }, raw: Buffer.from('not a zip') });
   assert.equal(bad.status, 400);
+});
+
+/** Every file below a folder with its content, to show that nothing in it changed. */
+const contents = (root: string) => Object.fromEntries((fs.readdirSync(root, { recursive: true }) as string[]).filter((f) => fs.statSync(path.join(root, f)).isFile()).sort().map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')]));
+const local = async () => (await admin('GET', '/api/ws/import/local')).json as { profileId: string; providerId: string; conversations: any[]; problem?: string }[];
+const texts = (c: any) => c.messages.filter((m: any) => m.role !== 'event').map((m: any) => `${m.role}: ${m.content.map((b: any) => b.text).join('')}`);
+
+test('import from this PC: lists what the agents keep, without the workspace’s own, and copies only the text', async () => {
+  const before = [contents(cfg.paths.claudeHome), contents(cfg.paths.agyHome)];
+  const list = await local();
+  const of = (id: string) => list.find((s) => s.providerId === id)!;
+  assert.deepEqual(list.map((s) => [s.providerId, s.problem]).sort(), [['antigravity', undefined], ['claude-code', undefined], ['codex', undefined]]);
+  // Not the workspace's own thread, nor one that is a part of another.
+  assert.deepEqual(of('codex').conversations.map((c) => [c.title, c.folder]), [['Fix the login page', project], ['Which index does this query need?', 'Z:\\no\\such\\folder'], ['Morning check', process.cwd()]]);
+  assert.deepEqual(of('claude-code').conversations.map((c) => c.title), ['Dark theme and print view', 'What does this regex do?']);
+  assert.deepEqual(of('antigravity').conversations.map((c) => [c.id, c.title, c.folder]), [[AGY_ID, 'Plan the database move', project]]);
+  assert.ok(list.every((s) => s.conversations.every((c) => c.updatedAt > 1.7e12 && c.conversationId === undefined)));
+
+  const take = async (provider: string, id: string) => {
+    const r = await admin('POST', '/api/ws/import/local', { profileId: of(provider).profileId, id });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.result, 'imported');
+    return conv(r.json.conversationId);
+  };
+  const claude = await take('claude-code', CLAUDE_ID);
+  assert.deepEqual(texts(claude), [
+    'user: Add a dark theme',
+    'assistant: I will look at the styles.\n\nThe theme is **ready**.',
+    'user: Now the print view\n\n[image]',
+    'assistant: The print view works too.',
+  ]);
+  const codex = await take('codex', of('codex').conversations[0].id);
+  assert.deepEqual(texts(codex), ['user: The login page is blank\n\n[image]', 'assistant: I will look at the code first.\n\nA script was **missing**. Fixed.', 'user: Thanks', 'assistant: You are welcome.']);
+  const scheduled = await take('codex', of('codex').conversations[2].id);
+  assert.deepEqual(texts(scheduled), ['user: Check the build every morning', 'assistant: All green.']);
+  await admin('DELETE', `/api/ws/conversations/${scheduled.conversation.id}`);
+  const agy = await take('antigravity', AGY_ID);
+  assert.deepEqual(texts(agy), ['user: How do we move the database?', 'assistant: First a backup.\n\nThen the copy.', 'user: And the risk?', 'assistant: Small.']);
+  for (const c of [claude, codex, agy]) {
+    assert.ok(!/HIDDEN|ABANDONED|secret/.test(JSON.stringify(c)), JSON.stringify(c));
+    // It goes on in its folder, with the profile it came from, and keeps its place in the list.
+    assert.deepEqual([c.conversation.mode, c.conversation.workingDir], ['agent', fs.realpathSync.native(project)]);
+    assert.match(c.messages.at(-1).content[0].text, /continues it in .*, in a new session/);
+    assert.ok(c.conversation.updatedAt < Date.now() - 1000 * 60);
+  }
+  assert.equal(claude.conversation.activeProfileId, of('claude-code').profileId);
+  assert.equal(claude.task?.objective ?? claude.task?.title, 'Add a dark theme');
+
+  // Listed as already here; asking again changes nothing.
+  const again = await local();
+  assert.deepEqual(again.flatMap((s) => s.conversations).filter((c) => c.conversationId).map((c) => c.conversationId).sort(), [claude, codex, agy].map((c) => c.conversation.id).sort());
+  const twice = await admin('POST', '/api/ws/import/local', { profileId: of('claude-code').profileId, id: CLAUDE_ID });
+  assert.deepEqual(twice.json, { result: 'duplicate', conversationId: claude.conversation.id });
+  assert.deepEqual([contents(cfg.paths.claudeHome), contents(cfg.paths.agyHome)], before);
+  // Taken again right away, although the copy it was read from is still open.
+  await admin('DELETE', `/api/ws/conversations/${agy.conversation.id}`);
+  const agyAgain = await take('antigravity', AGY_ID);
+  assert.deepEqual(texts(agyAgain), texts(agy));
+  assert.equal((await local()).find((s) => s.providerId === 'antigravity')!.conversations[0].conversationId, agyAgain.conversation.id);
+});
+
+test('import from this PC: the next message goes on in a copy of the session, the ones after that in the same copy', async () => {
+  const before = [contents(cfg.paths.claudeHome), contents(cfg.paths.agyHome)];
+  const claudeProfile = await profileOf('claude-code');
+  await admin('PATCH', `/api/ws/profiles/${claudeProfile.id}`, { settings: { allowHeadless: true }, confirm: true });
+  const imported = (await local()).flatMap((s) => s.conversations.filter((c) => c.conversationId).map((c) => ({ ...c, providerId: s.providerId })));
+  assert.equal(imported.length, 3);
+  for (const c of imported) {
+    const say = async (text: string) => {
+      const r = await admin('POST', `/api/ws/conversations/${c.conversationId}/messages`, { text });
+      assert.equal(r.status, 200, r.text);
+      const done = await settled(c.conversationId);
+      assert.equal(done.messages.at(-1).status, 'complete', JSON.stringify(done.messages.at(-1)));
+      return done;
+    };
+    const first = await say('recall please');
+    const copy = first.sessions.at(-1).nativeSessionId;
+    assert.ok(copy && copy !== c.id, `${c.providerId}: ${copy}`);
+    const second = await say('recall once more');
+    assert.equal(second.sessions.at(-1).nativeSessionId, copy);
+    const want: Record<string, RegExp[]> = {
+      codex: [new RegExp(`copy of ${c.id}`), new RegExp(`copy of ${c.id}`)],
+      'claude-code': [new RegExp(`^copy of ${c.id}`), new RegExp(`^session ${copy}`)],
+      antigravity: [/Remembered: How do we move the database\? \| And the risk\?/, /Remembered: How do we move the database\? \| And the risk\? \| recall please/],
+    };
+    const [a, b] = want[c.providerId];
+    assert.match(lastText(first), a);
+    assert.match(lastText(second), b);
+  }
+  assert.deepEqual([contents(cfg.paths.claudeHome), contents(cfg.paths.agyHome)], before);
+  // What Antigravity's was copied through is gone; its own copy is with the workspace's sessions.
+  const agyDir = path.join(cfg.paths.data, 'workspace', 'antigravity', (await profileOf('antigravity')).id);
+  await until('the copies to go', async () => !fs.readdirSync(agyDir).some((f) => f.startsWith('copy-') && fs.readdirSync(path.join(agyDir, f, 'antigravity-cli', 'conversations')).length > 1));
+  assert.ok(!fs.readdirSync(path.join(agyDir, 'agent', 'antigravity-cli', 'conversations')).some((f) => f.includes(AGY_ID)));
+  // The copies are the workspace's own sessions: they are not offered for import.
+  assert.equal((await local()).flatMap((s) => s.conversations).length, 6);
+});
+
+test('import from this PC: without its folder only the text comes, and a profile has to be chosen', async () => {
+  const list = await local();
+  const claude = list.find((s) => s.providerId === 'claude-code')!;
+  const r = await admin('POST', '/api/ws/import/local', { profileId: claude.profileId, id: CLAUDE_GONE_ID });
+  assert.deepEqual([r.json.result, r.json.folder], ['imported', undefined]);
+  const c = await conv(r.json.conversationId);
+  assert.deepEqual([c.conversation.mode, c.conversation.activeProfileId, c.sessions.length], ['chat', undefined, 0]);
+  assert.deepEqual(texts(c), ['user: What does this regex do?\nIt has three groups.', 'assistant: It matches a date.']);
+  assert.match(c.messages.at(-1).content[0].text, /choose a profile first/);
+  const send = await admin('POST', `/api/ws/conversations/${c.conversation.id}/messages`, { text: 'go on' });
+  assert.deepEqual([send.status, send.json.code], [400, 'no_profile']);
+  // Ids are checked: nothing else on the disk can be asked for.
+  for (const id of ['..\\..\\state', '../../state', '', 'c1a0de00-0000-4000-8000-00000000ffff']) {
+    const bad = await admin('POST', '/api/ws/import/local', { profileId: claude.profileId, id });
+    assert.equal(bad.status, 400, `${id}: ${bad.text}`);
+  }
+  assert.equal((await admin('POST', '/api/ws/import/local', { profileId: 'nope', id: CLAUDE_ID })).status, 400);
+});
+
+test('import from this PC: when the agent no longer has the session, the text goes along instead', async () => {
+  const claude = (await local()).find((s) => s.providerId === 'claude-code')!;
+  const old = claude.conversations.find((c) => c.id === CLAUDE_ID).conversationId;
+  await admin('DELETE', `/api/ws/conversations/${old}`);
+  const id = (await admin('POST', '/api/ws/import/local', { profileId: claude.profileId, id: CLAUDE_ID })).json.conversationId;
+  await admin('PATCH', `/api/ws/profiles/${claude.profileId}`, { settings: { allowHeadless: true }, confirm: true });
+  process.env.FAKE_CLAUDE_LOST = '1';
+  try {
+    assert.equal((await admin('POST', `/api/ws/conversations/${id}/messages`, { text: 'go on' })).status, 200);
+    const c = await settled(id);
+    assert.equal(c.messages.at(-1).status, 'complete', JSON.stringify(c.messages.at(-1)));
+    assert.match(JSON.stringify(c.messages.at(-1).content), /a new one was started with this conversation’s text/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_LOST;
+  }
 });
 
 test('inputs are checked: unknown ids, bad modes, unsafe folders, wrong image bytes', async () => {

@@ -50,6 +50,7 @@ const flag = (n) => (argv.includes(n) ? argv[argv.indexOf(n) + 1] : undefined);
 const home = path.join(flag('--gemini-dir') ?? '.gemini', 'antigravity-cli');
 const settings = fs.existsSync(path.join(home, 'settings.json')) ? JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8')) : {};
 const file = (id) => path.join(home, 'conversations', `${id}.json`);
+const dbFile = (id) => path.join(home, 'conversations', `${id}.db`); // the user's own: written by test/fixtures/local.mjs
 const sessions = new Map(); // id -> { cwd, model, mode, turns: string[] }
 const running = new Map(); // id -> { cancelled, steer: string[], open: (r) => void }
 const waiting = new Map();
@@ -224,9 +225,38 @@ async function handle(method, p) {
       return { sessionId: id, ...describe(id) };
     }
     case 'session/resume':
+      if (!fs.existsSync(file(p.sessionId)) && fs.existsSync(dbFile(p.sessionId))) {
+        const s = JSON.parse(fs.readFileSync(dbFile(p.sessionId), 'utf8'));
+        fs.writeFileSync(file(p.sessionId), JSON.stringify({ ...s, turns: s.turns.map((x) => x[0]) }));
+      }
       if (!fs.existsSync(file(p.sessionId))) throw { code: -32603, message: `Failed to read session ${p.sessionId}; retry, or load it with session/load` };
       sessions.set(p.sessionId, { ...JSON.parse(fs.readFileSync(file(p.sessionId), 'utf8')), cwd: p.cwd });
       return describe(p.sessionId);
+    case 'session/list': {
+      const all = fs.readdirSync(path.join(home, 'conversations')).filter((f) => f.endsWith('.db')).map((f) => ({ sessionId: f.slice(0, -3), ...JSON.parse(fs.readFileSync(path.join(home, 'conversations', f), 'utf8')) }));
+      return { sessions: all.map(({ sessionId, title, cwd, updatedAt }) => ({ sessionId, title, cwd, updatedAt })) };
+    }
+    case 'session/load': {
+      if (!fs.existsSync(dbFile(p.sessionId))) throw { code: -32603, message: `Failed to read session ${p.sessionId}` };
+      const s = JSON.parse(fs.readFileSync(dbFile(p.sessionId), 'utf8'));
+      s.turns.forEach(([asked, ...said], n) => {
+        for (const part of [asked.slice(0, 5), asked.slice(5)]) update(p.sessionId, { sessionUpdate: 'user_message_chunk', messageId: `u${n}`, content: { type: 'text', text: part } });
+        update(p.sessionId, { sessionUpdate: 'agent_thought_chunk', messageId: `t${n}`, content: { type: 'text', text: 'HIDDEN REASONING' } });
+        said.forEach((text, k) => {
+          if (k) update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: `c${n}${k}`, title: 'HIDDEN TOOL', kind: 'execute', status: 'completed' });
+          update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: `a${n}${k}`, content: { type: 'text', text } });
+        });
+      });
+      sessions.set(p.sessionId, { cwd: p.cwd, model: MODELS[0][0], mode: 'default', turns: s.turns.map((t) => t[0]) });
+      return describe(p.sessionId);
+    }
+    case 'session/fork': {
+      if (!fs.existsSync(dbFile(p.sessionId))) throw { code: -32603, message: `Failed to read session ${p.sessionId}` };
+      const id = randomUUID();
+      sessions.set(id, { cwd: p.cwd, model: MODELS[0][0], mode: 'default', turns: JSON.parse(fs.readFileSync(dbFile(p.sessionId), 'utf8')).turns.map((t) => t[0]) });
+      fs.writeFileSync(dbFile(id), JSON.stringify({ ...sessions.get(id), turns: sessions.get(id).turns.map((x) => [x]) }));
+      return { sessionId: id, ...describe(id) };
+    }
     case 'session/set_model':
       if (!MODELS.some(([id]) => id === p.modelId)) throw { code: -32602, message: `Unknown model ${p.modelId}` };
       sessions.get(p.sessionId).model = p.modelId;

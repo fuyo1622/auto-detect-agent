@@ -113,6 +113,26 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
       'One login per Windows user: separate accounts are not possible.',
     ],
   },
+  'gemini-web': {
+    id: 'gemini-web',
+    name: 'Gemini (web)',
+    vendor: 'Google',
+    serviceId: 'gemini-web-app',
+    authType: 'web',
+    billingType: 'subscription',
+    officialApp: { name: 'Gemini', url: 'https://gemini.google.com/app' },
+    capabilities: {
+      chat: true, agent: false, streaming: false, interrupt: false, steer: false, resume: true, fork: false,
+      images: false, permissions: false, diff: false, usage: 'none', models: 'manual',
+    },
+    about:
+      'Uses the Gemini app at gemini.google.com with your own hands: the workspace prepares each question, you send it in Gemini and paste the answer back. The conversation stays here, and you can move it to and from the other agents.',
+    limits: [
+      'Copying the question and pasting the answer is up to you: Google offers no way for other programs to use the Gemini app’s plan, and the workspace does not automate the site or touch your Google login.',
+      'It counts against the Gemini app’s own limits. Only Gemini shows them: gemini.google.com → Settings → Usage limits.',
+      'Chat only (no tools or file access). The model is chosen in Gemini, and images are attached there.',
+    ],
+  },
   'openai-api': {
     id: 'openai-api',
     name: 'OpenAI API',
@@ -146,6 +166,11 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
 /** Runs one of the vendors' own programs, with that program's login. */
 export function isCli(id: ProviderId): boolean {
   return PROVIDERS[id].authType === 'external_cli';
+}
+
+/** The vendor's own web app, used by hand: the user sends the questions there and pastes the answers back. */
+export function isWeb(id: ProviderId): boolean {
+  return PROVIDERS[id].authType === 'web';
 }
 
 /** Billing as a short label for the UI. */

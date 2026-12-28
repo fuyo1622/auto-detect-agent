@@ -245,6 +245,8 @@ test('the allowlist holds nothing that belongs to the computer’s own user', ()
     ['GET', `/api/hosts/${id}/api/ws/bootstrap`], ['POST', '/api/ws/bridge/permission'], ['POST', '/api/push/subscribe'], ['POST', '/api/pair'], ['PATCH', `/api/ws/projects/${id}`], ['DELETE', `/api/ws/projects/${id}`],
     ['GET', '/api/ws/conversations/../policy'], ['POST', `/api/ws/conversations/${id}/messages/`],
   ]) assert.equal(remoteOp(m, p), undefined, `${m} ${p}`);
+  assert.equal(remoteOp('GET', `/api/ws/conversations/${id}/messages/${id}/prompt`)?.action, 'prompt.read');
+  assert.equal(remoteOp('POST', `/api/ws/conversations/${id}/messages/${id}/answer`)?.write, true);
   assert.ok(REMOTE_OPS.every((o) => o.pattern.source.startsWith('^') && o.pattern.source.endsWith('$')));
 });
 

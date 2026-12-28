@@ -7,7 +7,7 @@ import type { Logger } from '../../log.ts';
 import { readCapabilities, readSession, SUPPORTED_PROTOCOL } from './capabilities.ts';
 import { AcpError, cleanLine, toAcpError } from './errors.ts';
 import { AcpTransport, type Spawner } from './transport.ts';
-import { DEFAULT_TIMEOUTS, type AcpCapabilities, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionHandler, type AcpSessionInfo, type AcpTimeouts } from './types.ts';
+import { DEFAULT_TIMEOUTS, type AcpCapabilities, type AcpListedSession, type AcpPermissionRequest, type AcpPromptResult, type AcpSessionHandler, type AcpSessionInfo, type AcpTimeouts } from './types.ts';
 
 export interface AcpClientOptions {
   /** What to call the agent in messages, e.g. "Antigravity". */
@@ -159,6 +159,32 @@ export class AcpClient {
     // session/load replays the old messages as updates; nothing is attached yet, so they are dropped.
     const method = caps.resumeSession ? 'session/resume' : 'session/load';
     return readSession(await this.request(method, { sessionId, cwd, mcpServers: [] }, this.timeouts.session), sessionId);
+  }
+
+  /** The sessions the agent keeps, one page at a time. */
+  async listSessions(cursor?: string): Promise<{ sessions: AcpListedSession[]; nextCursor?: string }> {
+    const caps = await this.ready;
+    if (!caps.listSessions) throw new AcpError('unsupported', `${this.o.name} can’t list its conversations. Update it and try again.`);
+    const r = await this.request('session/list', cursor ? { cursor } : {});
+    const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+    const sessions = (Array.isArray(r?.sessions) ? r.sessions : [])
+      .filter((s: any) => typeof s?.sessionId === 'string')
+      .map((s: any) => ({ sessionId: s.sessionId, title: text(s.title), cwd: text(s.cwd), updatedAt: Date.parse(s.updatedAt) || undefined }));
+    return { sessions, nextCursor: text(r?.nextCursor) };
+  }
+
+  /** Opens a session with its history played back as updates, to whoever is attached to it. */
+  async loadSession(sessionId: string, cwd: string): Promise<AcpSessionInfo> {
+    const caps = await this.ready;
+    if (!caps.loadSession) throw new AcpError('unsupported', `${this.o.name} can’t open earlier conversations. Update it and try again.`);
+    return readSession(await this.request('session/load', { sessionId, cwd, mcpServers: [] }, this.timeouts.session), sessionId);
+  }
+
+  /** Starts a new session that goes on from where another one is now. */
+  async forkSession(sessionId: string, cwd: string): Promise<AcpSessionInfo> {
+    const caps = await this.ready;
+    if (!caps.forkSession) throw new AcpError('unsupported', `${this.o.name} can’t copy a conversation. Update it and try again.`);
+    return readSession(await this.request('session/fork', { sessionId, cwd, mcpServers: [] }, this.timeouts.session));
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {

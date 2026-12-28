@@ -7,8 +7,8 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-27, version 0.10.4. `npm test`: 324/324. `npm run e2e:workspace:exe`: 66/66.
-`npm run e2e:hosts:exe`: 43/43. `npm run e2e:window:exe`: 33/33. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
+Last updated 2026-12-28, version 0.10.6. `npm test`: 343/343. `npm run e2e:workspace:exe`: 85/85.
+`npm run e2e:hosts:exe`: 45/45. `npm run e2e:window:exe`: 35/35. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
 another test that starts Edge, Microsoft's push service accepts the "Stopped unexpectedly" push but doesn't deliver it.
 
 ## Phase A — Foundation
@@ -96,6 +96,9 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Plan limits next to every conversation (sidebar, or message box on a phone) and on all account cards (0.10.2) | U, B, L 2026-12-26 with the real limits of Claude Code, Codex and Antigravity |
 | [x] | Every version of Claude Code's models, from its own list, and thinking levels for Antigravity's default model (0.10.3) | U, B, L 2026-12-27: Sonnet 5.5, Haiku 4.5, Haiku 5.5 and the default answered as chosen, Antigravity at low and at its default. Fable and Mythos not tried |
 | [~] | Starting Tailscale from the app, in the sidebar and on the Phone setup page, or by itself when the app starts (off by default) (0.10.4) | U, B with a stand-in Tailscale. The real one has not been started from the app yet: it was on, and stopping it cuts off the phone |
+| [~] | The Gemini web app as a profile: the workspace prepares the question, the user sends it on gemini.google.com and pastes the answer back (0.10.5). Hidden unless `geminiWeb` is on in the config | U, B. No real round trip with a signed-in Gemini yet, and not tried on a real iPhone |
+| [x] | Importing conversations that Codex, Claude Code and Antigravity keep on this PC, and going on with them in a new session (0.10.6) | U, B, L 2026-12-28: all of this PC's conversations listed and read (94 in 2.3 s) into a database that was deleted again; one short test conversation of each agent continued, the original unchanged |
+| [x] | Claude Code works in the conversation's folder, notices a lost session, and a project's own settings need a yes (0.10.6) | U, B, L 2026-12-28 for the folder and the lost session |
 
 ## Still to verify (needs the user)
 
