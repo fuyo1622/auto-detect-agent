@@ -10,6 +10,7 @@ import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import type { AgentEvent, Capabilities, PermissionDecision, Profile, RateLimitSnapshot, ToolStatus } from '../types.ts';
+import { form, messageQuestions, requestedInput, toolApproval } from './codex-ask.ts';
 import { firstLine, isNativeId, LOCAL_LIMIT, mergeReplies, type LocalConversation, type LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
@@ -468,6 +469,10 @@ export class CodexAdapter implements AgentAdapter {
 
     const fileChanges = new Map<string, string[]>();
     const pendingApprovals = new Map<number | string, string>();
+    /** Requests of Codex that wait for an answer here. */
+    const asked = new Map<number | string, AbortController>();
+    /** Messages that are shown as a question, not as text. */
+    const questionItems = new Set<string>();
     let turnId: string | undefined;
     let failed = false;
     let finish!: (s: RunResult['status']) => void;
@@ -487,10 +492,13 @@ export class CodexAdapter implements AgentAdapter {
             onItem(p.item, true);
             break;
           case 'item/agentMessage/delta':
-            if (typeof p.delta === 'string') emit({ type: 'message.delta', text: p.delta });
+            if (typeof p.delta === 'string' && !questionItems.has(p.itemId)) emit({ type: 'message.delta', text: p.delta });
             break;
           case 'item/commandExecution/outputDelta':
             if (typeof p.delta === 'string') emit({ type: 'tool.output', id: p.itemId, delta: p.delta });
+            break;
+          case 'serverRequest/resolved': // also after an answer from here: then nothing is left to withdraw
+            asked.get(p.requestId)?.abort();
             break;
           case 'turn/diff/updated':
             if (typeof p.diff === 'string') emit({ type: 'diff.updated', diff: p.diff });
@@ -542,7 +550,10 @@ export class CodexAdapter implements AgentAdapter {
       if (!item?.type) return;
       switch (item.type) {
         case 'agentMessage':
-          if (!completed) emit({ type: 'message.started', model, effort });
+          if (messageQuestions(item)) {
+            questionItems.add(item.id);
+            if (completed) emit({ type: 'question', questions: messageQuestions(item)! });
+          } else if (!completed) emit({ type: 'message.started', model, effort });
           else emit({ type: 'message.completed', text: typeof item.text === 'string' ? item.text : undefined });
           break;
         case 'commandExecution': {
@@ -577,6 +588,8 @@ export class CodexAdapter implements AgentAdapter {
     const handleRequest = async (id: number | string, method: string, p: Json) => {
       const reqId = `codex:${tid}:${String(id)}`;
       pendingApprovals.set(id, method);
+      const withdrawn = new AbortController();
+      asked.set(id, withdrawn);
       try {
         if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
           const command = Array.isArray(p.command) ? p.command.join(' ') : (p.command ?? 'a command');
@@ -612,22 +625,43 @@ export class CodexAdapter implements AgentAdapter {
           const granted = d === 'deny' ? {} : { ...(perms.network ? { network: perms.network } : {}), ...(perms.fileSystem ? { fileSystem: perms.fileSystem } : {}) };
           rt.rpc.respond(id, { permissions: granted, scope: d === 'allow-session' ? 'session' : 'turn' });
         } else if (method === 'mcpServer/elicitation/request') {
-          rt.rpc.respond(id, { action: 'decline', content: null, _meta: null });
-          emit({ type: 'notice', text: 'An MCP server asked for input, which the workspace can’t show yet. It was declined.' });
+          const tool = toolApproval(p);
+          const fields = p.mode === 'form' && !tool ? form(p.requestedSchema) : undefined;
+          if (tool) {
+            const d = await input.requestPermission({ id: reqId, kind: 'tool', title: tool.title, detail: tool.detail, options: tool.canKeep ? ['allow', 'allow-session', 'deny'] : ['allow', 'deny'] });
+            rt.rpc.respond(id, { action: d === 'deny' ? 'decline' : 'accept', content: d === 'deny' ? null : {}, _meta: d === 'allow-session' ? { persist: 'session' } : null });
+          } else if (fields) {
+            const from = String(p.serverName ?? 'MCP');
+            let ok = true;
+            let content = {};
+            if (fields.questions.length) {
+              const answers = await input.ask({ from, text: String(p.message ?? ''), questions: fields.questions, check: (a) => void fields.content(a), signal: withdrawn.signal });
+              ok = !!answers;
+              if (answers) content = fields.content(answers);
+            } else ok = (await input.requestPermission({ id: reqId, kind: 'tool', title: `${from}: ${String(p.message ?? '')}`, options: ['allow', 'deny'] })) !== 'deny';
+            rt.rpc.respond(id, { action: ok ? 'accept' : 'decline', content: ok ? content : null, _meta: null });
+          } else {
+            rt.rpc.respond(id, { action: 'decline', content: null, _meta: null });
+            emit({ type: 'notice', text: `The MCP server “${String(p.serverName ?? '?')}” asked for something the workspace can’t show. It was declined.` });
+          }
         } else if (method === 'item/tool/requestUserInput') {
-          rt.rpc.respond(id, { answers: {} });
-          emit({ type: 'notice', text: 'Codex asked a question with options the workspace can’t show yet. Answer it in your next message.' });
+          const { questions, result } = requestedInput(p);
+          const answers = questions.length ? await input.ask({ questions, signal: withdrawn.signal }) : undefined;
+          rt.rpc.respond(id, answers ? result(answers) : { answers: {} });
         } else {
           rt.rpc.respondError(id, -32601, `Agent Monitor does not support ${method}.`);
         }
       } catch {
+        if (withdrawn.signal.aborted) return; // Codex itself took it back
         // Aborted while waiting for the user: cancel the action.
         if (method.endsWith('requestApproval') || method === 'execCommandApproval' || method === 'applyPatchApproval') {
           if (method === 'item/permissions/requestApproval') rt.rpc.respond(id, { permissions: {}, scope: 'turn' });
           else rt.rpc.respond(id, { decision: 'cancel' });
-        }
+        } else if (method === 'mcpServer/elicitation/request') rt.rpc.respond(id, { action: 'cancel', content: null, _meta: null });
+        else if (method === 'item/tool/requestUserInput') rt.rpc.respond(id, { answers: {} });
       } finally {
         pendingApprovals.delete(id);
+        asked.delete(id);
       }
     };
 

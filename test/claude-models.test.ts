@@ -113,6 +113,7 @@ test('going back to the default model names it, since Claude Code continues a se
       conversationId: 'c1', profile, mode: 'chat', model, cwd, text: 'which level?', images: [], history: [], nativeSessionId, signal: new AbortController().signal,
       emit: (e) => void (e.type === 'message.delta' && (text += e.text)),
       requestPermission: async () => 'deny',
+      ask: async () => undefined,
     });
     return { id: r.nativeSessionId!, model: /model=(\S+)/.exec(text)![1] };
   };

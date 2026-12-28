@@ -3,6 +3,7 @@
 // a tool sandbox) moves with it, and the preview says so. The user sees and can edit the exact text before it is sent.
 import { collectConstraints } from './constraints.ts';
 import { gitState, gitSummary } from './git.ts';
+import { questionText } from './questions.ts';
 import { redactText } from './redact.ts';
 import type { Repo } from './repo.ts';
 import type { Checkpoint, ContentBlock, Conversation, HandoffStrategy, Message, Profile } from './types.ts';
@@ -12,7 +13,7 @@ const ITEM = 400;
 
 function textOf(m: Message): string {
   return m.content
-    .map((b) => (b.type === 'text' ? b.text : b.type === 'code' ? '```' + (b.language ?? '') + '\n' + b.code + '\n```' : ''))
+    .map((b) => (b.type === 'text' ? b.text : b.type === 'code' ? '```' + (b.language ?? '') + '\n' + b.code + '\n```' : b.type === 'question' ? questionText(b) : ''))
     .filter(Boolean)
     .join('\n\n')
     .trim();

@@ -12,8 +12,8 @@ What each integration can do, how it is done, and how sure we are. Status values
 - **Unknown**: not checked.
 
 Last updated 2026-12-24 (version 0.7.0; Codex checked with CLI 0.180.0, first with 0.157.0; Antigravity with CLI 1.6.4).
-Live checks used a ChatGPT Plus login for Codex and a Google AI Pro login for Antigravity. Claude Code could not be
-checked live because its login on this PC has expired. No API keys were used, so no paid API calls were made.
+Later checks have their own dates below. Live checks used a ChatGPT Plus login for Codex, a Google AI Pro login for
+Antigravity and, since 2026-12-25, a Claude Pro login for Claude Code. No API keys were used, so no paid API calls were made.
 
 ## Codex (`codex app-server`)
 
@@ -39,7 +39,11 @@ One app-server process per profile, started on demand.
 | Continue a thread after a restart | `thread/resume` | Experimentally verified 2026-12-21 (second turn after a service restart) |
 | Thread lost (Codex forgot it) | new thread seeded with the conversation so far | Stand-in only |
 | Stop | `turn/interrupt` | Experimentally verified 2026-12-24 (then continued the same conversation) |
-| Add to a running turn | `turn/steer` | Stand-in only |
+| Add to a running turn | `turn/steer` | Experimentally verified 2026-12-28 (as the answer to a question) |
+| Questions with options | an `agentMessage` with `delivery: "async"` and `questions`: Codex waits a while by itself, and the answer goes to the running turn with `turn/steer` (after the turn, as the next message) | Experimentally verified 2026-12-28 (two questions, answered in the page) |
+| Questions it stands still for | `item/tool/requestUserInput` → `answers`; a secret answer is passed on and not kept | Stand-in only (Codex 0.180 didn't ask this way in its default mode) |
+| Forms of MCP servers | `mcpServer/elicitation/request` with `mode: "form"`; other modes are declined with a notice | Message and answer experimentally verified 2026-12-28; the card: stand-in only |
+| A yes before an MCP tool runs | the same request with `codex_approval_kind`; "for this session" is `_meta.persist`. Declined in chat mode | Message and both answers experimentally verified 2026-12-28; the card: stand-in only |
 | Images | `localImage` input items | Stand-in only |
 | Plan limit reached | `error` with `usageLimitExceeded`, profile paused | Stand-in only |
 | Codex signed in with an API key | detected from `account/read`; refused on a subscription profile unless API usage is allowed | Stand-in only |
@@ -86,7 +90,7 @@ terminal with Remote Control.
 | Interface | headless mode, stream-json output: documented by Anthropic | Officially supported |
 | Use with a claude.ai plan login from a third-party app | Anthropic doesn't let third-party apps offer claude.ai login or route requests through plan credentials. This runs the user's own Claude Code on their PC, opt-in | Not offered by default; the user decides |
 | Sign-in state | `claude auth status` (expired logins detected) | Experimentally verified 2026-12-21 (reported "expired", correctly) |
-| Chat (no tools, no MCP servers) | `--tools "" --strict-mcp-config` | Stand-in only |
+| Chat (no tools, no MCP servers) | `--tools "" --strict-mcp-config` | Experimentally verified 2026-12-27 |
 | Streaming text | `stream_event` / `content_block_delta` | Stand-in only |
 | Cost per turn | `total_cost_usd` in the result (what the use would cost on the API) | Stand-in only |
 | Agent mode approvals | `--permission-prompt-tool mcp__agentmonitor__approve`: a stdio MCP server (`AgentMonitor.exe mcp-permission`) asks the workspace over a per-turn token | Stand-in only (the real MCP server and bridge are used in the tests) |

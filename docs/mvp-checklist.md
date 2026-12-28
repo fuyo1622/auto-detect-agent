@@ -7,7 +7,7 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-28, version 0.10.6. `npm test`: 343/343. `npm run e2e:workspace:exe`: 85/85.
+Last updated 2026-12-28, version 0.10.7. `npm test`: 349/349. `npm run e2e:workspace:exe`: 90/90.
 `npm run e2e:hosts:exe`: 45/45. `npm run e2e:window:exe`: 35/35. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
 another test that starts Edge, Microsoft's push service accepts the "Stopped unexpectedly" push but doesn't deliver it.
 
@@ -32,7 +32,7 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Streaming with reconnect and replay (SSE, epoch + sequence, reset after a restart) | U, B |
 | [x] | Provider, profile, model and billing labels on every reply | B, L 2026-12-21 |
 | [x] | Real subscription-backed integration: Codex with a ChatGPT login | L 2026-12-21 (Plus) |
-| [~] | Claude Code headless chat (opt-in) | U, B, S. Live check blocked: the Claude Code login on this PC has expired |
+| [x] | Claude Code headless chat (opt-in) | U, B, L 2026-12-27 |
 | [~] | Optional API integrations: OpenAI-compatible and Anthropic (official SDK, server-side fallback on by default) | U against local servers. No live call (needs a key and paid usage) |
 | [x] | Markdown, syntax highlighting, copy code, tables, math (MathML), collapsible tool output, timestamps | U (`ws-units`), B, L |
 | [x] | Stop, Retry, auto-scroll that respects manual scrolling, "Latest" button | B, L |
@@ -47,10 +47,10 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Codex agent mode: commands, streamed output, exit codes | L 2026-12-21, U, B |
 | [x] | Approvals: ask before anything not read-only by default; "auto inside the folder" opt-in with confirmation | L 2026-12-21 (Allow once), U |
 | [x] | Codex file-change approvals | L 2026-12-24 (Allow once, Codex 0.180.0), U, B |
-| [~] | Claude Code agent mode through the permission MCP server (Allow once / Deny) | U, B (real MCP server and bridge, stand-in CLI). Not live (login expired) |
+| [~] | Claude Code agent mode through the permission MCP server (Allow once / Deny) | U, B (real MCP server and bridge, stand-in CLI). No approval seen live yet |
 | [x] | Claude Code terminal fallback (Remote Control) | M (0.4.0 launcher), button in the new-conversation form |
 | [x] | Tool-execution UI: tool cards, permission cards, "Needs approval" in the sidebar, push to phones | U, B, L |
-| [~] | Interrupt (Stop) and steer ("Add to turn") | Stop: L 2026-12-24 (Codex, then continued the conversation), U, B. Steer: S, not live |
+| [x] | Interrupt (Stop) and steer ("Add to turn") | Stop: L 2026-12-24 (Codex, then continued the conversation), U, B. Steer: L 2026-12-28 (Codex, as the answer to its question), U |
 | [x] | Resume: native session resume after a service restart | L 2026-12-21 (Codex `thread/resume`), U |
 | [x] | Git status and diff, including new files | U, B |
 
@@ -99,10 +99,12 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [~] | The Gemini web app as a profile: the workspace prepares the question, the user sends it on gemini.google.com and pastes the answer back (0.10.5). Hidden unless `geminiWeb` is on in the config | U, B. No real round trip with a signed-in Gemini yet, and not tried on a real iPhone |
 | [x] | Importing conversations that Codex, Claude Code and Antigravity keep on this PC, and going on with them in a new session (0.10.6) | U, B, L 2026-12-28: all of this PC's conversations listed and read (94 in 2.3 s) into a database that was deleted again; one short test conversation of each agent continued, the original unchanged |
 | [x] | Claude Code works in the conversation's folder, notices a lost session, and a project's own settings need a yes (0.10.6) | U, B, L 2026-12-28 for the folder and the lost session |
+| [x] | Codex's questions with options, answered in the conversation, from the phone or another computer (0.10.7) | U, B, L 2026-12-28: two questions of Codex 0.180 answered by clicks, and it went on with them |
+| [~] | Forms of MCP servers, and a yes before an MCP tool runs in Codex (0.10.7) | U. The messages and answers were checked with the real Codex and a small MCP server (2026-12-28), not yet through the page |
 
 ## Still to verify (needs the user)
 
-1. Claude Code live: renew the login (`claude auth login`), then send one chat turn and one agent turn.
+1. Claude Code live: one agent turn with an approval.
 2. API providers live: put a key in a profile, allow API usage, send one short message (paid).
 3. A second Codex or Claude Code login in an isolated profile.
 4. Two physical computers over Tailscale: pair them, send a message, answer an approval.

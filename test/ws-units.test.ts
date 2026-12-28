@@ -239,7 +239,7 @@ function apiProfile(providerId: 'openai-api' | 'anthropic-api', baseUrl: string,
   return { id: `p-${providerId}`, providerId, displayName: 'Test', authType: 'api_key', billingType: 'pay_as_you_go', settings: { apiEnabled: true, baseUrl, ...extra }, isDefault: false, enabled: true, createdAt: 0, updatedAt: 0 } as Profile;
 }
 function runInput(profile: Profile, events: AgentEvent[], extra: Partial<RunInput> = {}): RunInput {
-  return { conversationId: 'c', profile, mode: 'chat', cwd: '.', text: 'Hi', images: [], history: [{ role: 'user', text: 'earlier' }, { role: 'assistant', text: 'reply' }], signal: new AbortController().signal, emit: (e) => events.push(e), requestPermission: async () => 'deny', apiKey: 'sk-test-key-1234567890abcdef', ...extra };
+  return { conversationId: 'c', profile, mode: 'chat', cwd: '.', text: 'Hi', images: [], history: [{ role: 'user', text: 'earlier' }, { role: 'assistant', text: 'reply' }], signal: new AbortController().signal, emit: (e) => events.push(e), requestPermission: async () => 'deny', ask: async () => undefined, apiKey: 'sk-test-key-1234567890abcdef', ...extra };
 }
 type Seen = { method: string; url: string; headers: http.IncomingHttpHeaders; body: any };
 async function fakeServer(handler: (req: Seen, res: http.ServerResponse) => void): Promise<{ url: string; seen: Seen[]; close: () => void }> {

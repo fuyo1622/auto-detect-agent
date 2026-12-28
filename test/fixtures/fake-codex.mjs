@@ -53,6 +53,7 @@ const outside = [
   { id: '0198c0de-0000-7000-8000-000000000005', name: 'Morning check', preview: 'Check the build every morning', cwd: process.cwd(), originator: 'Codex Desktop', scheduled: true, updatedAt: 1766700000 },
 ].map((t) => ({ parentThreadId: null, createdAt: t.updatedAt - 600, ...t }));
 const waiting = new Map(); // our request id -> resolve
+const steers = new Map(); // thread id -> resolve, while a question asked in passing is open
 const turns = new Map(); // turn id -> { interrupted }
 let nextId = 1000;
 let buf = '';
@@ -151,6 +152,11 @@ async function handle(id, method, p) {
       return ok({ thread: { id: tid }, reasoningEffort: 'medium' });
     }
     case 'turn/steer':
+      if (steers.has(p.threadId)) {
+        ok({});
+        steers.get(p.threadId)(p.input?.[0]?.text ?? '');
+        return;
+      }
       notify('item/agentMessage/delta', { threadId: p.threadId, itemId: 'steer', delta: ` [steered: ${p.input?.[0]?.text ?? ''}]` });
       return ok({});
     case 'turn/interrupt': {
@@ -210,6 +216,60 @@ async function turn(p, turnId) {
     } else {
       n('item/completed', { item: { ...item, status: 'declined' } });
     }
+  }
+
+  // Like Codex 0.180: the question is a message with the options, and the answer comes as input to the running turn.
+  if (/\bquiz\b/i.test(text)) {
+    const questions = [{ title: 'Which colour?', options: ['Red', 'Blue'] }, ...(/\bdouble\b/i.test(text) ? [{ title: 'Which size?', options: ['Small', 'Large'] }, { title: 'Anything else', options: null }] : [])];
+    const item = { id: 'ask-1', type: 'agentMessage', phase: 'final_answer', delivery: 'async', questions, text: questions.map((q) => [q.title, ...(q.options ?? []).map((o) => `- ${o}`)].join('\n')).join('\n\n') };
+    const answer = new Promise((resolve) => steers.set(threadId, resolve));
+    n('item/started', { item });
+    n('item/completed', { item });
+    if (/\blater\b/i.test(text)) {
+      steers.delete(threadId);
+      return done('completed');
+    }
+    if (/\bmeanwhile\b/i.test(text)) {
+      void (async () => { // it goes on working while the question is open
+        for (let i = 1; steers.has(threadId) && !state.interrupted; i++) {
+          const look = { id: `look-${i}`, type: 'commandExecution', command: `look ${i}`, cwd, status: 'inProgress' };
+          n('item/started', { item: look });
+          n('item/completed', { item: { ...look, status: 'completed', aggregatedOutput: '', exitCode: 0 } });
+          await sleep(300);
+        }
+      })();
+    }
+    const got = await Promise.race([answer, (async () => { while (!state.interrupted) await sleep(50); })()]);
+    steers.delete(threadId);
+    if (got === undefined) return done('interrupted');
+    n('item/agentMessage/delta', { itemId: 'heard', delta: `[heard: ${got}] ` });
+  }
+
+  if (/\bsurvey\b/i.test(text)) {
+    const request = ask('item/tool/requestUserInput', { threadId, turnId, itemId: 'ask-2', isBlocking: true, autoResolutionMs: null, questions: [
+      { id: 'db', header: 'Database', question: 'Which database?', isOther: true, isSecret: false, options: [{ label: 'SQLite', description: 'One file, no server' }, { label: 'Postgres', description: 'A server of its own' }] },
+      { id: 'pw', header: 'Password', question: 'Which password?', isOther: false, isSecret: true, options: null },
+    ] });
+    if (/\bwithdraw\b/i.test(text)) setTimeout(() => notify('serverRequest/resolved', { threadId, requestId: nextId - 1 }), 300);
+    const r = await Promise.race([request, sleep(/\bwithdraw\b/i.test(text) ? 600 : 600000)]);
+    n('item/agentMessage/delta', { itemId: 'heard', delta: `[heard: ${r?.answers?.db?.answers?.join('+') ?? 'nothing'}, password of ${r?.answers?.pw?.answers?.[0]?.length ?? 0}] ` });
+  }
+
+  if (/\bmcpform\b/i.test(text)) {
+    const r = await ask('mcpServer/elicitation/request', { threadId, turnId, serverName: 'mini', mode: 'form', _meta: null, message: 'Details of the booking', requestedSchema: { type: 'object', required: ['name', 'guests'], properties: {
+      name: { type: 'string', title: 'Your name', minLength: 2 },
+      guests: { type: 'integer', title: 'Guests', minimum: 1, maximum: 8 },
+      window: { type: 'boolean', title: 'Window seat', default: true },
+      day: { type: 'string', title: 'Day', enum: ['fri', 'sat'], enumNames: ['Friday', 'Saturday'] },
+      extras: { type: 'array', title: 'Extras', items: { type: 'string', enum: ['menu', 'cake', 'music'] } },
+    } } });
+    n('item/agentMessage/delta', { itemId: 'heard', delta: `[heard: ${JSON.stringify(r)}] ` });
+  }
+
+  if (/\bmcptool\b/i.test(text)) {
+    const r = await ask('mcpServer/elicitation/request', { threadId, turnId, serverName: 'mini', mode: 'form', message: 'Allow the mini MCP server to run tool "save_note"?', requestedSchema: { type: 'object', properties: {} },
+      _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'], tool_name: 'save_note', tool_description: 'Saves a note', tool_params: { text: 'hello' } } });
+    n('item/agentMessage/delta', { itemId: 'heard', delta: `[heard: ${JSON.stringify(r)}] ` });
   }
 
   const msg = { id: 'msg-1', type: 'agentMessage', text: '' };

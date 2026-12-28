@@ -32,6 +32,7 @@ import { ImportError, parseExport, saveImport } from './importers.ts';
 import { LocalImport } from './local-import.ts';
 import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
 import { billingLabel, isCli, isMetered, isWeb, PROVIDERS } from './providers.ts';
+import { questionText } from './questions.ts';
 import { cleanSettings, Repo } from './repo.ts';
 import { requestId, RequestLog } from './requests.ts';
 import { SecretStore } from './secrets.ts';
@@ -469,6 +470,10 @@ export class Workspace {
         this.engine.decidePermission(c.params[0], c.params[1], c.body?.decision, who(c));
         return { ok: true };
       }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/questions/([^/]{1,200})$`), 'any', async (c) => {
+        await this.engine.answerQuestion(c.params[0], c.params[1], { answers: c.body?.skip === true ? undefined : (c.body?.answers ?? null) }, who(c));
+        return { ok: true };
+      }),
       r('GET', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/prompt$`), 'any', (c) => ({ text: this.engine.fullPrompt(c.params[0], c.params[1]) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/answer$`), 'any', (c) => this.engine.answerPrompt(c.params[0], c.params[1], str(c.body?.text, 200_000, 'Answer')!), { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/mode$`), 'any', (c) => {
@@ -793,6 +798,7 @@ export function exportMarkdown(conv: Conversation, messages: Message[], profileN
       else if (b.type === 'tool_call') lines.push(`> Tool: ${b.title} (${b.status})`, '');
       else if (b.type === 'permission') lines.push(`> Permission: ${b.title} — ${b.state}`, '');
       else if (b.type === 'error') lines.push(`> Error: ${b.message}`, '');
+      else if (b.type === 'question') lines.push(...questionText(b).split('\n').map((l) => `> ${l}`), '');
       else if (b.type === 'web_prompt' && b.state === 'waiting') lines.push('> Waiting for the answer from the web app', '');
       else if (b.type === 'notice') lines.push(`> ${b.text}`, '');
       else if (b.type === 'handoff') lines.push(`> Switched from ${b.fromLabel ?? '?'} to ${b.toLabel} (${b.strategy})`, '');

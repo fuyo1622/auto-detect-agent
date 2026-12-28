@@ -461,7 +461,7 @@ export class Repo {
     for (const r of rows) {
       const m = toMessage(r);
       const content = m.content.map((b) =>
-        b.type === 'permission' && b.state === 'pending' ? { ...b, state: 'expired' as const } : b.type === 'tool_call' && b.status === 'running' ? { ...b, status: 'failed' as const } : b,
+        (b.type === 'permission' || b.type === 'question') && b.state === 'pending' ? { ...b, state: 'expired' as const } : b.type === 'tool_call' && b.status === 'running' ? { ...b, status: 'failed' as const } : b,
       );
       content.push({ type: 'notice', text: 'Agent Monitor stopped before this reply finished. What arrived before that is kept.' });
       this.db.prepare("update messages set status = 'interrupted', content = ?, updated_at = ? where id = ?").run(JSON.stringify(content), now, m.id);

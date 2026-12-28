@@ -4,6 +4,7 @@
 // One computer is viewed at a time (W.hostId, empty for the PC that serves this page). hapi() and at() address it; what
 // belongs to another computer reaches this page through the PC, never directly.
 import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
+import { answersOf, applyInput, askHtml, newDraft } from './ask.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
 import { chosen as chosenLocal, keyOf as localKey, localBarHtml, localHtml, localListHtml, newLocal, pickable } from './import.js';
 import { shortLimits } from './limits.js';
@@ -49,6 +50,8 @@ const W = {
   down: null,
   load: 0,
   /** Questions for a web app: answers being typed or pasted, answered ones that are open again, and questions with the whole conversation. */
+  /** Answers in the making, per question card. */
+  askDrafts: new Map(),
   webDrafts: new Map(),
   webOpen: new Set(),
   webFull: new Map(),
@@ -363,7 +366,7 @@ function noteOther(key, e) {
       if (!title()) await loadOthers(); // it was just started
       if (key !== W.hostId) toast(text(hostName(key), convTitle(title() ?? 'New conversation')), kind);
     };
-    for (const r of e.runs) if (r.waiting && !o.runs.find((x) => x.conversationId === r.conversationId)?.waiting) void say(r.conversationId, (host, title) => T`${host}: “${title}” needs your approval`, 'warn');
+    for (const r of e.runs) if (r.waiting && !o.runs.find((x) => x.conversationId === r.conversationId)?.waiting) void say(r.conversationId, (host, title) => (r.asking === r.waiting ? T`${host}: “${title}” has a question for you` : T`${host}: “${title}” needs your approval`), 'warn');
     for (const r of o.runs) if (!e.runs.some((x) => x.conversationId === r.conversationId)) void say(r.conversationId, (host, title) => T`${host}: “${title}” has finished`);
     W.others.set(key, { ...o, runs: e.runs });
     renderSide();
@@ -664,6 +667,8 @@ function onEvent(e, again = false) {
       if (mine) {
         W.webFull.clear(); // an answer that came in belongs in it
         const i = W.conv.messages.findIndex((m) => m.id === e.message.id);
+        const asks = (m) => (m?.content ?? []).filter((b) => b.type === 'question' && b.state === 'pending').length;
+        if (asks(e.message) > asks(W.conv.messages[i])) announce(tr('A question for you'));
         if (i >= 0) W.conv.messages[i] = e.message;
         else W.conv.messages.push(e.message);
         renderMessageInPlace(e.message);
@@ -842,7 +847,7 @@ function renderSide() {
     const sub = [all ? null : p ? p.displayName : tr('No profile'), c.mode === 'agent' ? tr('Agent') : all ? tr('Chat') : null, c.source.startsWith('import:') ? tr('Imported') : null, c.source.startsWith('handoff:') ? tr('Moved here') : null, all && hostOf(key)?.status !== 'online' ? tr('offline') : null].filter(Boolean).join(' · ');
     return `<li><button class="ws-conv ${c.id === W.current && W.view === 'chat' ? 'on' : ''}" data-w="open" data-id="${esc(c.id)}" data-host="${esc(key)}" ${c.id === W.current ? 'aria-current="true"' : ''}>
       <span class="ws-conv-title">${c.pinned ? T`<span class="ws-pin" aria-label="Pinned">•</span>` : ''}${esc(convTitle(c.title))}</span>
-      <span class="ws-conv-sub">${all ? hostTag(key) : ''}${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? tr('Needs approval') : tr('Working…')}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
+      <span class="ws-conv-sub">${all ? hostTag(key) : ''}${r ? `<span class="ws-dot ${r.waiting ? 'wait' : 'run'}"></span>${r.waiting ? waitsFor(r) : tr('Working…')}` : esc(sub)}<span class="ws-conv-time">${ago(c.updatedAt)}</span></span>
     </button></li>`;
   };
   const active = list.filter((c) => runs.has(c.id));
@@ -862,7 +867,7 @@ function renderSide() {
       <option value="all" ${all ? 'selected' : ''}>All computers</option>
       ${W.hosts.map((h) => `<option value="${esc(keyOf(h))}" ${!all && keyOf(h) === W.hostId ? 'selected' : ''}>${esc(h.displayName)}${h.type === 'local' ? tr(' (this PC)') : h.status === 'online' ? '' : ` (${STATUS[h.status]?.label.toLowerCase() ?? 'offline'})`}</option>`).join('')}
     </select></div>` : ''}
-    ${waiting.map(([k]) => T`<button class="ws-attn" data-w="host-open" data-id="${esc(k)}"><span class="ws-dot wait"></span>${esc(hostName(k))} needs your approval</button>`).join('')}
+    ${waiting.map(([k, o]) => `<button class="ws-attn" data-w="host-open" data-id="${esc(k)}"><span class="ws-dot wait"></span>${o.runs.every((r) => !r.waiting || r.asking === r.waiting) ? T`${esc(hostName(k))} has a question for you` : T`${esc(hostName(k))} needs your approval`}</button>`).join('')}
     <div class="ws-search"><input id="ws-search" type="search" placeholder="Search (Ctrl+K)" value="${esc(W.query)}" aria-label="Search conversations" autocomplete="off"></div>
     ${projects.length ? T`<div class="ws-chips" role="group" aria-label="Project filter">
       <button class="ws-chip ${!W.project ? 'on' : ''}" data-w="project" data-id="">All</button>
@@ -988,7 +993,7 @@ function drawMain(el) {
     el.innerHTML = T`<header class="ws-chat-hdr" id="ws-chat-hdr">${chatHeaderHtml()}</header>
       <div class="ws-host-note" id="ws-host-note" role="status" ${hostNoteHtml() ? '' : 'hidden'}>${hostNoteHtml()}</div>
       <div class="ws-msgs" id="ws-msgs" tabindex="-1" data-conv="${esc(W.conv.conversation.id)}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map(messageHtml).join('') || emptyConvHtml()}</div>
-        <button class="ws-jump" id="ws-jump" data-w="jump" hidden>${ICON.down} Latest</button></div>
+        <div class="ws-jumps"><button class="ws-jump" id="ws-ask-jump" data-w="ask-show" hidden><span class="ws-dot wait"></span> To the question</button><button class="ws-jump" id="ws-jump" data-w="jump" hidden>${ICON.down} Latest</button></div></div>
       ${composerHtml()}`;
     hydrate();
     bindScroll();
@@ -1128,6 +1133,8 @@ function blockHtml(m, b, i) {
         ${b.state === 'pending' ? `<div class="ws-perm-actions">${b.options.map((o) => `<button class="ws-btn ${o === 'deny' ? '' : o === 'allow' ? 'primary' : ''}" data-w="perm" data-pid="${esc(b.id)}" data-d="${esc(o)}">${label[o] ?? esc(o)}</button>`).join('')}</div>` : ''}
       </div>`;
     }
+    case 'question':
+      return askHtml(b, attrs, { draft: askDraft(b), ended: m.status !== 'streaming', who: PROVIDER_NAME[m.providerId] ?? tr('The agent'), by: (x) => (x === 'PC' ? tr('PC') : x) });
     case 'web_prompt':
       return webPromptHtml(m, b, attrs);
     case 'error':
@@ -1140,6 +1147,31 @@ function blockHtml(m, b, i) {
       return '';
   }
 }
+
+const findAsk = (id) => {
+  for (const m of W.conv?.messages ?? []) for (const b of m.content) if (b.type === 'question' && b.id === id) return b;
+  return undefined;
+};
+
+function askDraft(b) {
+  if (b.state !== 'pending') W.askDrafts.delete(b.id);
+  else if (!W.askDrafts.has(b.id)) W.askDrafts.set(b.id, newDraft(b));
+  return W.askDrafts.get(b.id);
+}
+
+async function askSend(id, body, el) {
+  const card = document.getElementById(id);
+  if (!card || card.classList.contains('busy')) return; // a second click while the first is on its way
+  card.classList.add('busy');
+  try {
+    await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/questions/${encodeURIComponent(id)}`, { method: 'POST', body }), el);
+  } finally {
+    card.classList.remove('busy');
+  }
+}
+
+/** What a waiting run waits for: an answer, or a yes to something it wants to do. */
+const waitsFor = (r) => (r.asking && r.asking === r.waiting ? tr('Has a question') : tr('Needs approval'));
 
 /** The Gemini chat this question belongs to has had others from here already. */
 function webFollowUp(m) {
@@ -1253,11 +1285,28 @@ function renderMessageInPlace(m) {
   if (!el) return appendMessage(m);
   // Keep open/closed state of tool cards the user toggled.
   const open = new Map($$('details[data-bi]', el).map((d) => [d.dataset.bi, d.open]));
-  el.outerHTML = messageHtml(m);
+  if (!renderAround(el, messageHtml(m))) el.outerHTML = messageHtml(m);
   const fresh = $(`[data-mid="${m.id}"]`);
   for (const d of $$('details[data-bi]', fresh)) if (open.has(d.dataset.bi) && m.content[d.dataset.bi]?.status !== 'running') d.open = open.get(d.dataset.bi);
   hydrate(fresh);
   afterContent();
+}
+
+/** Renews a message without touching the question card the user is just filling in, or typing would be cut off. */
+function renderAround(el, html) {
+  const card = document.activeElement?.closest?.('.ws-ask');
+  if (!card || !el.contains(card)) return false;
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  const next = t.content.firstElementChild;
+  const twin = card.id && next.querySelector(`.ws-ask#${CSS.escape(card.id)}`);
+  if (!twin) return false; // answered in the meantime
+  for (let old = card, fresh = twin; old !== el; old = old.parentElement, fresh = fresh.parentElement) {
+    for (const x of [...old.parentElement.childNodes]) if (x !== old) x.remove();
+    for (const x of [...fresh.parentElement.childNodes].slice(0, [...fresh.parentElement.childNodes].indexOf(fresh))) old.before(x);
+    old.after(...[...fresh.parentElement.childNodes].slice([...fresh.parentElement.childNodes].indexOf(fresh) + 1));
+  }
+  return true;
 }
 
 function renderBlockInPlace(key) {
@@ -1276,15 +1325,29 @@ function bindScroll() {
   box.addEventListener('scroll', () => {
     W.stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     $('#ws-jump').hidden = W.stick;
+    showAskJump();
   });
 }
 
 function afterContent() {
-  if (W.stick) scrollToEnd();
+  // An answer that is being typed stays where it is while the agent goes on below it.
+  if (W.stick && !document.activeElement?.closest?.('.ws-ask')) scrollToEnd();
   else {
     const j = $('#ws-jump');
     if (j) j.hidden = false;
   }
+  showAskJump();
+}
+
+/** An agent can go on working below its open question: then this leads back to it. */
+function showAskJump() {
+  const j = $('#ws-ask-jump');
+  const box = $('#ws-msgs');
+  if (!j || !box) return;
+  const card = $$('.ws-ask.st-pending', box).at(-1);
+  const at = card?.getBoundingClientRect();
+  const view = box.getBoundingClientRect();
+  j.hidden = !card || (at.bottom > view.top + 40 && at.top < view.bottom - 40);
 }
 
 function scrollToEnd(force = false) {
@@ -2398,7 +2461,7 @@ function activeRows() {
     const stale = h.status !== 'online';
     for (const r of o.runs) {
       const c = o.list.find((x) => x.id === r.conversationId);
-      rows.push({ managed: true, key, host: h.displayName, id: r.conversationId, title: convTitle(c?.title ?? 'New conversation'), folder: shortPath(c?.workingDir), waiting: r.waiting > 0, state: r.waiting ? tr('Needs approval') : tr('Working…'), stale });
+      rows.push({ managed: true, key, host: h.displayName, id: r.conversationId, title: convTitle(c?.title ?? 'New conversation'), folder: shortPath(c?.workingDir), waiting: r.waiting > 0, state: r.waiting ? waitsFor(r) : tr('Working…'), stale });
     }
     for (const x of (key ? h.overview?.sessions : W.external) ?? []) {
       rows.push({ managed: false, key, host: h.displayName, title: x.title || x.folder || tr('Session'), agent: AGENT_NAME[x.agent] ?? x.agent, folder: shortPath(x.cwd ?? x.folder), state: fromPC(x.detail || x.health), stale });
@@ -2644,6 +2707,24 @@ document.addEventListener('click', async (e) => {
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/permissions/${encodeURIComponent(d.pid)}`, { method: 'POST', body: { decision: d.d } }), el);
       break;
     }
+    case 'ask-show': {
+      const card = $$('.ws-ask.st-pending').at(-1);
+      card?.scrollIntoView({ block: 'center' });
+      card?.querySelector('button, input')?.focus({ preventScroll: true });
+      break;
+    }
+    case 'ask-pick':
+      await askSend(d.ask, { answers: [[findAsk(d.ask).questions[0].options[Number(d.o)].label]] }, el);
+      break;
+    case 'ask-send': {
+      const answers = answersOf(W.askDrafts.get(d.id) ?? []);
+      if (!answers.some((a) => a.length) && !findAsk(d.id)?.questions.some((q) => q.required !== undefined)) return toast(tr('Choose or type an answer first.'), 'warn');
+      await askSend(d.id, { answers }, el);
+      break;
+    }
+    case 'ask-skip':
+      await askSend(d.id, { skip: true }, el);
+      break;
     case 'attach':
       $('#ws-file')?.click();
       break;
@@ -3007,6 +3088,9 @@ document.addEventListener('input', (e) => {
   if (el.id === 'ws-input') {
     autosize(el);
     store.set(draftKey(), el.value);
+  } else if (el.dataset?.ask) {
+    const b = findAsk(el.dataset.ask);
+    if (b && W.askDrafts.has(b.id)) applyInput(b, W.askDrafts.get(b.id), el);
   } else if (el.dataset?.webAnswer) {
     W.webDrafts.set(el.dataset.webAnswer, el.value);
   } else if (el.id === 'ws-search') {
@@ -3094,6 +3178,10 @@ document.addEventListener('keydown', async (e) => {
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }));
     }
     return;
+  }
+  if (e.target.dataset?.own !== undefined && e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    return document.getElementById(e.target.dataset.ask)?.querySelector('[data-w="ask-send"]')?.click();
   }
   if (e.target.id === 'ws-input' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();

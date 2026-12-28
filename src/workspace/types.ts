@@ -114,6 +114,25 @@ export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error' | 'in
 export type ToolStatus = 'running' | 'completed' | 'failed' | 'declined';
 export type PermissionDecision = 'allow' | 'allow-session' | 'deny';
 
+export interface Question {
+  title: string;
+  detail?: string;
+  options?: { label: string; detail?: string }[];
+  /** Several options may be chosen. */
+  many?: boolean;
+  /** An answer in the user's own words is possible (always, without options). */
+  other?: boolean;
+  required?: boolean;
+  /** What the answer looks like, as an example. */
+  hint?: string;
+  /** Chosen or filled in at first. */
+  suggested?: string[];
+  /** The options are this app's own Yes and No, so a page can show them in its language. */
+  yesNo?: boolean;
+  /** The answer is passed on but never kept. */
+  secret?: boolean;
+}
+
 /** Structured message content. Never holds hidden model reasoning. */
 export type ContentBlock =
   | { type: 'text'; text: string }
@@ -149,6 +168,20 @@ export type ContentBlock =
     }
   /** A question for a provider's own web app: the user sends it there and pastes the answer, which follows as text. */
   | { type: 'web_prompt'; prompt: string; state: 'waiting' | 'answered' }
+  /** Something the agent, or an MCP server of its (`from`), asks the user. */
+  | {
+      type: 'question';
+      id: string;
+      from?: string;
+      text?: string;
+      questions: Question[];
+      state: 'pending' | 'answered' | 'skipped' | 'expired';
+      /** The agent stands still until the answer. Otherwise it may go on by itself, and an answer after its turn is a new message. */
+      waits: boolean;
+      /** One list per question. Missing in an answered block: the user replied with a message instead. */
+      answers?: string[][];
+      by?: string;
+    }
   | { type: 'notice'; text: string };
 
 export interface Message {
@@ -262,6 +295,8 @@ export type AgentEvent =
   | { type: 'rate_limit.updated'; snapshot: RateLimitSnapshot }
   | { type: 'rate_limit.reached'; message: string; resetsAt?: number }
   | { type: 'web.prompt'; text: string }
+  /** A question the agent doesn't stand still for (see RunInput.ask for the others). */
+  | { type: 'question'; questions: Question[] }
   | { type: 'notice'; text: string }
   | { type: 'error'; message: string; code?: string; retryable?: boolean }
   | { type: 'runtime.disconnected'; message: string };

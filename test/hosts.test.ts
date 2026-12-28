@@ -389,6 +389,18 @@ test('approvals: asked on B, answered from A, carried out on B once; the second 
   assert.ok(actions.includes('conversation.create') && actions.includes('message.send') && actions.includes('permission.answer'));
 });
 
+test('a question of Codex on B is answered from A', async () => {
+  const codex = await profileOn(B, 'codex');
+  const c = (await onB('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await onB('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'a quiz' });
+  const q = await until('the question', async () => (await onB('GET', `/api/ws/conversations/${c.id}`)).json.messages.at(-1).content.find((b: any) => b.type === 'question'));
+  assert.equal((await onB('POST', `/api/ws/conversations/${c.id}/questions/${q.id}`, { answers: [['Blue']] })).status, 200);
+  const done = await finished(c.id);
+  assert.match(textOf(done.messages.at(-1)), /heard: Blue/);
+  assert.equal(done.messages.at(-1).content.find((b: any) => b.type === 'question').by, 'Laptop');
+  assert.ok((await B.api('GET', '/api/ws/audit')).json.entries.some((x: any) => x.actorName === 'Laptop' && x.action === 'question.answer'));
+});
+
 test('stop, steering and folders: B’s own rules apply to a remote computer', async () => {
   process.env.FAKE_AGY_SLOW = '60';
   const agy = await profileOn(B, 'antigravity');

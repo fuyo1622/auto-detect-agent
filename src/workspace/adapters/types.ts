@@ -3,7 +3,7 @@
 // Interrupting is aborting the signal; each adapter does it the way its provider supports.
 import type { ModelOption } from '../../types.ts';
 import type { ImportedConversation } from '../importers.ts';
-import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, RateLimitSnapshot } from '../types.ts';
+import type { AgentEvent, BillingType, Capabilities, Mode, PermissionDecision, Profile, ProviderId, Question, RateLimitSnapshot } from '../types.ts';
 import type { LocalList } from './local.ts';
 
 export interface ModelInfo extends ModelOption {
@@ -33,6 +33,18 @@ export interface PermissionRequest {
   options: PermissionDecision[];
 }
 
+/** A question the agent stands still for. */
+export interface AskRequest {
+  questions: Question[];
+  /** The MCP server that asks, if it isn't the agent itself. */
+  from?: string;
+  text?: string;
+  /** Throws, with what is wrong, for answers the agent would not take: the user can correct them. */
+  check?: (answers: string[][]) => void;
+  /** The agent took the question back. */
+  signal?: AbortSignal;
+}
+
 export interface RunImage {
   path: string;
   mime: string;
@@ -59,6 +71,8 @@ export interface RunInput {
   signal: AbortSignal;
   emit: (e: AgentEvent) => void;
   requestPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
+  /** One list of answers per question. Undefined: the user would rather not answer. Rejects when the run is stopped. */
+  ask: (req: AskRequest) => Promise<string[][] | undefined>;
   /** Decrypted API key for api_key profiles (only ever held in memory). */
   apiKey?: string;
 }

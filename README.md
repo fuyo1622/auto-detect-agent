@@ -85,6 +85,9 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
   settings, which are never changed. For Claude Code the list is its own: *Opus 5.6 (latest)* moves on to the next Opus
   when there is one, *Opus 5.5* stays with that version. Codex's *Ultra* and *Persistent* run extra agents or keep going by themselves, so they
   are offered only for sessions in a terminal (New session, below).
+- **Questions.** When Codex asks something with options, a card shows them, on the PC and the phone. Choose one or type
+  your own answer, and Codex goes on with it. Forms of MCP servers come the same way, and in agent mode Codex asks
+  before it uses a tool of an MCP server.
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
 - **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets. The limits of every plan are

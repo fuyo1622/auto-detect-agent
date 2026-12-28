@@ -4,7 +4,7 @@
 // Nothing here reaches a real provider or spends anything.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -317,6 +317,152 @@ test('Codex agent mode: the phone approves a command, denies a file change; chan
   await ws.engine.settle();
   const withTask = await conv(c.id);
   assert.ok(withTask.checkpoint?.data.relevantFiles.includes('hello.txt'), 'the checkpoint lists the changed file');
+});
+
+const openQuestion = (id: string) => until('a question', async () => {
+  const c = await conv(id);
+  for (const m of c.messages) for (const b of m.content) if (b.type === 'question' && b.state === 'pending') return b;
+  return undefined;
+});
+const replyDone = (id: string, count = 1) => until('the reply', async () => {
+  const c = await conv(id);
+  const replies = c.messages.filter((m: any) => m.role === 'assistant' && m.status !== 'streaming');
+  return replies.length === count && replies.at(-1);
+});
+const startWith = async (text: string, mode = 'chat') => {
+  const codex = await profileOf('codex');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id, mode, ...(mode === 'agent' ? { workingDir: project } : {}) })).json;
+  assert.ok((await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text })).status < 300);
+  return c.id as string;
+};
+const questionOf = (m: any) => m.content.find((b: any) => b.type === 'question');
+const textOf = (m: any) => m.content.filter((b: any) => b.type === 'text').map((b: any) => b.text).join('');
+
+test('Codex asks in passing: the phone answers, Codex goes on at once, and a second answer is refused', async () => {
+  notes.length = 0;
+  const id = await startWith('a double quiz');
+  const q = await openQuestion(id);
+  assert.deepEqual(q.questions.map((x: any) => [x.title, x.options?.map((o: any) => o.label), x.other]), [['Which colour?', ['Red', 'Blue'], true], ['Which size?', ['Small', 'Large'], true], ['Anything else', undefined, true]]);
+  assert.equal(q.waits, false);
+  assert.ok(!textOf((await conv(id)).messages.at(-1)).includes('Which colour?'), 'not a second time as text');
+  const run = (await admin('GET', '/api/ws/bootstrap')).json.runs.find((r: any) => r.conversationId === id);
+  assert.deepEqual([run.waiting, run.asking], [1, 1]);
+  assert.ok(notes.some((n) => n.kind === 'approval' && JSON.stringify(n).includes('Which colour?')), 'the phone is told');
+
+  const url = `/api/ws/conversations/${id}/questions/${encodeURIComponent(q.id)}`;
+  for (const [answers, why] of [
+    [undefined, /Unknown/], ['Red', /Unknown/], [[['Red']], /Unknown/], [[['Red', 'Blue'], [], []], /Only one/], [[[], [' '], []], /Choose or type/], [[['x'.repeat(5000)], [], []], /too long/], [[[1], [], []], /Unknown/],
+  ] as [unknown, RegExp][]) {
+    const r = await phone('POST', url, { answers });
+    assert.equal(r.status, 400, JSON.stringify(answers)?.slice(0, 40));
+    assert.match(r.json.error, why);
+  }
+  assert.equal((await request(PHONE, 'POST', url, { headers: H, body: { answers: [['Red'], [], []] } })).status, 401);
+
+  const both = await Promise.all([phone('POST', url, { answers: [['Blue'], [], ['no hurry']] }), phone('POST', url, { answers: [['Red'], [], []] })]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  const m = await replyDone(id);
+  assert.equal(m.status, 'complete');
+  const b = questionOf(m);
+  assert.equal(b.state, 'answered');
+  assert.ok(b.by && b.by !== 'PC');
+  const said = textOf(m);
+  assert.ok(/\[heard: Which colour\? (Blue\nAnything else: no hurry|Red)\]/.test(said), said);
+  assert.equal((await phone('POST', url, { answers: [['Red'], [], []] })).status, 409);
+  const md = (await admin('GET', `/api/ws/conversations/${id}/export?format=md`)).text;
+  assert.match(md, /> Question: Which colour\? \(Red \/ Blue\)\n> Answer: /);
+});
+
+test('Codex asks in passing: skipping, answering in a message, stopping, and an answer after its turn', async () => {
+  const skip = await startWith('a quiz');
+  const q1 = await openQuestion(skip);
+  assert.equal((await phone('POST', `/api/ws/conversations/${skip}/questions/${q1.id}`, { skip: true })).status, 200);
+  const m1 = await replyDone(skip);
+  assert.equal(questionOf(m1).state, 'skipped');
+  assert.match(textOf(m1), /heard: I’d rather not answer/);
+
+  const typed = await startWith('a quiz');
+  await openQuestion(typed);
+  assert.ok((await phone('POST', `/api/ws/conversations/${typed}/steer`, { text: 'green, please' })).status < 300);
+  const m2 = await replyDone(typed);
+  assert.equal(questionOf(m2).state, 'answered');
+  assert.match(textOf(m2), /heard: green, please/);
+
+  const stop = await startWith('a quiz');
+  const q3 = await openQuestion(stop);
+  await admin('POST', `/api/ws/conversations/${stop}/interrupt`, {});
+  const m3 = await replyDone(stop);
+  assert.equal(questionOf(m3).state, 'expired');
+  assert.equal((await phone('POST', `/api/ws/conversations/${stop}/questions/${q3.id}`, { answers: [['Red']] })).status, 410);
+
+  // Codex ended its turn without waiting: the answer is the next message, in the same session.
+  const later = await startWith('a quiz for later');
+  await replyDone(later);
+  const q4 = await openQuestion(later);
+  assert.equal((await phone('POST', `/api/ws/conversations/${later}/questions/${q4.id}`, { answers: [['Blue']] })).status, 200);
+  await replyDone(later, 2);
+  const c = await conv(later);
+  assert.deepEqual(c.messages.map((m: any) => m.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.equal(questionOf(c.messages[1]).state, 'answered');
+  assert.equal(textOf(c.messages[2]), 'Blue');
+  assert.equal(c.messages[1].sessionId, c.messages[3].sessionId);
+});
+
+test('Codex stands still for a question: descriptions, own words, a password that is never kept, and taking it back', async () => {
+  const id = await startWith('a survey', 'agent');
+  const q = await openQuestion(id);
+  assert.equal(q.waits, true);
+  assert.deepEqual(q.questions[0].options[0], { label: 'SQLite', detail: 'One file, no server' });
+  assert.equal(q.questions[1].secret, true);
+  const url = `/api/ws/conversations/${id}/questions/${q.id}`;
+  assert.equal((await phone('POST', url, { answers: [['MariaDB'], ['correct-horse']] })).status, 200);
+  const m = await replyDone(id);
+  assert.match(textOf(m), /heard: MariaDB, password of 13/);
+  assert.deepEqual(questionOf(m).answers, [['MariaDB'], ['•••']]);
+  const everything = fs.readdirSync(cfg.paths.data, { recursive: true, withFileTypes: true }).filter((f) => f.isFile() && /\.(db|sqlite|db-wal|log|json|jsonl)$/.test(f.name));
+  assert.ok(everything.length);
+  for (const f of everything) assert.ok(!fs.readFileSync(path.join(f.parentPath, f.name)).includes('correct-horse'), f.name);
+
+  const back = await startWith('a survey to withdraw', 'agent');
+  const q2 = await openQuestion(back);
+  const m2 = await replyDone(back);
+  assert.equal(questionOf(m2).state, 'expired');
+  assert.equal((await phone('POST', `/api/ws/conversations/${back}/questions/${q2.id}`, { answers: [['SQLite'], []] })).status, 410);
+});
+
+test('Codex passes on an MCP server’s form, checked before it is sent, and asks before an MCP tool runs', async () => {
+  const id = await startWith('an mcpform', 'agent');
+  const q = await openQuestion(id);
+  assert.deepEqual([q.from, q.text], ['mini', 'Details of the booking']);
+  assert.deepEqual(q.questions.map((x: any) => [x.title, x.required, !!x.many, x.suggested]), [['Your name', true, false, undefined], ['Guests', true, false, undefined], ['Window seat', false, false, ['Yes']], ['Day', false, false, undefined], ['Extras', false, true, undefined]]);
+  const url = `/api/ws/conversations/${id}/questions/${q.id}`;
+  for (const [answers, why] of [
+    [[['Ann'], [], [], [], []], /“Guests” needs an answer/],
+    [[['A'], ['2'], [], [], []], /at least 2 characters/],
+    [[['Ann'], ['two'], [], [], []], /whole number/],
+    [[['Ann'], ['9'], [], [], []], /at most 8/],
+    [[['Ann'], ['2'], [], ['Monday'], []], /isn’t offered/],
+  ] as [string[][], RegExp][]) {
+    const r = await phone('POST', url, { answers });
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, why);
+  }
+  assert.equal((await phone('POST', url, { answers: [['Ann'], ['2'], ['No'], ['Saturday'], ['menu', 'music']] })).status, 200);
+  assert.ok(textOf(await replyDone(id)).includes('[heard: {"action":"accept","content":{"name":"Ann","guests":2,"window":false,"day":"sat","extras":["menu","music"]},"_meta":null}]'));
+
+  const no = await startWith('an mcpform', 'agent');
+  const q2 = await openQuestion(no);
+  await phone('POST', `/api/ws/conversations/${no}/questions/${q2.id}`, { skip: true });
+  assert.ok(textOf(await replyDone(no)).includes('{"action":"decline","content":null'));
+
+  const tool = await startWith('an mcptool', 'agent');
+  const p = await pendingPermission(tool);
+  assert.deepEqual([p.kind, p.title, p.options], ['tool', 'mini: save_note', ['allow', 'allow-session', 'deny']]);
+  assert.match(p.detail, /Saves a note[^]*"text": "hello"/);
+  await phone('POST', `/api/ws/conversations/${tool}/permissions/${encodeURIComponent(p.id)}`, { decision: 'allow-session' });
+  assert.ok(textOf(await replyDone(tool)).includes('{"action":"accept","content":{},"_meta":{"persist":"session"}}'));
+  // A chat only talks: no tool runs from there.
+  assert.ok(textOf(await replyDone(await startWith('an mcptool'))).includes('{"action":"decline"'));
 });
 
 test('Codex: reaching the plan limit pauses the profile once; resuming lets it run again', async () => {
@@ -873,6 +1019,29 @@ test('closing the workspace during a reply records it as interrupted, without er
   db.close();
   assert.equal(m.status, 'interrupted');
   assert.ok(codex);
+});
+
+test('a chat can be deleted while a program still uses its folder, which goes at the next start', async () => {
+  const id = (await admin('POST', '/api/ws/conversations', { profileId: (await profileOf('codex')).id })).json.id as string;
+  const scratch = path.join(cfg.paths.data, 'workspace', 'scratch');
+  const kept = path.join(scratch, 'not-empty');
+  fs.mkdirSync(path.join(scratch, id), { recursive: true });
+  fs.mkdirSync(kept, { recursive: true });
+  fs.writeFileSync(path.join(kept, 'a.txt'), 'a');
+  const user = spawn(process.execPath, ['-e', 'console.log(1); setTimeout(() => {}, 60000)'], { cwd: path.join(scratch, id) });
+  await new Promise((r) => user.stdout.once('data', r));
+  const del = await admin('DELETE', `/api/ws/conversations/${id}`);
+  assert.equal(del.status, 200, del.text);
+  assert.equal((await admin('GET', `/api/ws/conversations/${id}`)).status, 404);
+  await sleep(1000);
+  if (process.platform === 'win32') assert.ok(fs.existsSync(path.join(scratch, id)), 'in use');
+  user.kill();
+  await new Promise((r) => user.once('exit', r));
+  const next = new Workspace({ cfg, log, agents: { exe: () => undefined, folders: () => [] } as never });
+  await until('the folder to go', async () => !fs.existsSync(path.join(scratch, id)));
+  await next.close();
+  assert.ok(fs.existsSync(path.join(kept, 'a.txt')), 'a folder with files stays');
+  fs.rmSync(kept, { recursive: true });
 });
 
 test('a question that is still open when the workspace closes is refused, and is not an error', async () => {

@@ -179,6 +179,33 @@ try {
   const stopped = await lastReply();
   check('Stop keeps what arrived and marks it interrupted', /word3/.test(stopped) && !/word59/.test(stopped) && /Interrupted|Stopped/i.test(stopped), stopped.replace(/\s+/g, ' ').slice(-120));
 
+  step('Codex asks a question with options');
+  await sendText('a meanwhile quiz');
+  await page.waitFor(`!!document.querySelector('.ws-ask.st-pending')`, 15000);
+  const ask = await $text('.ws-ask.st-pending');
+  check('the question shows with its options and room for an own answer', /Codex asks/.test(ask) && /Which colour\?/.test(ask) && (await page.evaluate(`document.querySelectorAll('.ws-ask .ws-ask-opt').length === 2 && !!document.querySelector('.ws-ask [data-own]')`)), ask.replace(/\s+/g, ' '));
+  check('the sidebar says that it has a question', /Has a question/.test(await $text('#ws-side')));
+  await page.waitFor(`document.querySelector('#ws-ask-jump')?.hidden === false`, 15000).catch(() => undefined);
+  await click('#ws-ask-jump');
+  await page.evaluate(`(() => { const f = document.querySelector('.ws-ask [data-own]'); f.focus(); window.askField = f; return true; })()`);
+  await page.page('Input.insertText', { text: 'dark ' });
+  const steps = await page.evaluate(`document.querySelectorAll('.ws-tool').length`);
+  await page.waitFor(`document.querySelectorAll('.ws-tool').length > ${steps} + 1`, 10000).catch(() => undefined);
+  await page.page('Input.insertText', { text: 'green' });
+  const typing = await page.evaluate(`(() => { const f = document.querySelector('.ws-ask [data-own]'); const b = document.querySelector('#ws-msgs').getBoundingClientRect(); const r = f.getBoundingClientRect(); return { same: f === window.askField && f === document.activeElement, value: f.value, seen: r.top >= b.top && r.bottom <= b.bottom, steps: document.querySelectorAll('.ws-tool').length }; })()`);
+  check('typing goes on undisturbed while the agent works below it', typing.same && typing.value === 'dark green' && typing.seen && typing.steps > steps, JSON.stringify(typing));
+  await click('.ws-ask [data-w=ask-send]');
+  await idle();
+  await page.waitFor(`/heard: dark green/.test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 10000).catch(() => undefined);
+  check('the answer reaches the running turn, and Codex goes on', /heard: dark green/.test(await lastReply()) && /Answered by PC/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' ').slice(-200));
+  await sendText('a double quiz');
+  await page.waitFor(`!!document.querySelector('.ws-ask.st-pending')`, 15000);
+  await page.evaluate(`(() => { const o = [...document.querySelectorAll('.ws-ask.st-pending .ws-ask-opt')]; o[1].click(); o[2].click(); return true; })()`);
+  await click('.ws-ask.st-pending [data-w=ask-send]');
+  await idle();
+  await page.waitFor(`/heard:/.test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 10000).catch(() => undefined);
+  check('several questions are answered together', /heard: Which colour\? Blue\s+Which size\? Small\]/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' ').slice(-200));
+
   step('switch the conversation to Claude Code (stand-in) with consent');
   const claude = (await api('GET', '/api/ws/profiles')).json.profiles.find((p) => p.providerId === 'claude-code');
   await api('PATCH', `/api/ws/profiles/${claude.id}`, { settings: { allowHeadless: true }, confirm: true });

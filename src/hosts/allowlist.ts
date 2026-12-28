@@ -49,6 +49,7 @@ export const REMOTE_OPS: RemoteOp[] = [
   { method: 'POST', pattern: c('/interrupt'), action: 'turn.interrupt', write: true },
   { method: 'POST', pattern: c('/steer'), action: 'turn.steer', write: true },
   { method: 'POST', pattern: c('/permissions/[^/]{1,300}'), action: 'permission.answer', write: true },
+  { method: 'POST', pattern: c('/questions/[^/]{1,300}'), action: 'question.answer', write: true },
   { method: 'POST', pattern: c('/mode'), action: 'conversation.mode', write: true },
   { method: 'POST', pattern: c('/handoff/preview'), action: 'handoff.preview' },
   { method: 'POST', pattern: c('/handoff'), action: 'handoff.switch', write: true },

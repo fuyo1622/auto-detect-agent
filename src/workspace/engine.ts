@@ -8,11 +8,12 @@ import path from 'node:path';
 import { EFFORT_RE } from '../agents/efforts.ts';
 import type { Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
-import { AdapterError, type AccountStatus, type AgentAdapter, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
+import { AdapterError, type AccountStatus, type AgentAdapter, type AskRequest, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
 import { checkGate, estimateCost, getPolicy } from './budget.ts';
 import { validateWorkingDir } from './folders.ts';
 import { buildCheckpoint, buildReplay, previewHandoff, previewTransfer, type HandoffPreview, type TransferPreview } from './handoff.ts';
 import { isMetered, PROVIDERS } from './providers.ts';
+import { answerText, checkAnswers, NO_ANSWER, SECRET, type QuestionBlock } from './questions.ts';
 import { redactText } from './redact.ts';
 import type { Repo } from './repo.ts';
 import type { SecretStore } from './secrets.ts';
@@ -28,6 +29,7 @@ import type {
   PermissionDecision,
   Profile,
   ProviderId,
+  Question,
   RateLimitSnapshot,
   TokenUsage,
 } from './types.ts';
@@ -134,6 +136,13 @@ interface PendingPermission {
   index: number;
 }
 
+interface PendingQuestion {
+  resolve: (answers: string[][] | undefined) => void;
+  reject: (e: Error) => void;
+  block: QuestionBlock;
+  req: AskRequest;
+}
+
 interface ActiveRun {
   conversationId: string;
   profile: Profile;
@@ -142,6 +151,8 @@ interface ActiveRun {
   abort: AbortController;
   startedAt: number;
   permissions: Map<string, PendingPermission>;
+  /** Questions the agent stands still for. */
+  questions: Map<string, PendingQuestion>;
   usage: TokenUsage;
   model?: string;
   effort?: string;
@@ -193,6 +204,7 @@ export class Engine {
     this.bus = d.bus ?? new EventBus();
     const n = d.repo.recoverInterrupted();
     if (n) d.log.info(`workspace: ${n} reply(s) were cut off by the last shutdown and are marked interrupted`);
+    void this.cleanScratch();
   }
 
   // ------------------------------------------------------------------ queries
@@ -216,8 +228,11 @@ export class Engine {
     if (this.runs.has(id) || this.starting.has(id)) throw new WorkspaceError(409, 'busy', message);
   }
 
-  activeRuns(): { conversationId: string; profileId: string; startedAt: number; waiting: number }[] {
-    return [...this.runs.values()].map((r) => ({ conversationId: r.conversationId, profileId: r.profile.id, startedAt: r.startedAt, waiting: r.permissions.size }));
+  activeRuns(): { conversationId: string; profileId: string; startedAt: number; waiting: number; asking: number }[] {
+    return [...this.runs.values()].map((r) => {
+      const asking = openQuestions(r.msg).length;
+      return { conversationId: r.conversationId, profileId: r.profile.id, startedAt: r.startedAt, waiting: r.permissions.size + asking, asking };
+    });
   }
 
   adapter(providerId: ProviderId): AgentAdapter | undefined {
@@ -291,9 +306,17 @@ export class Engine {
   deleteConversation(id: string): boolean {
     this.mustBeIdle(id, 'Stop the reply that is running first.');
     const ok = this.d.repo.deleteConversation(id);
-    fs.rmSync(path.join(this.d.dataDir, 'scratch', safeName(id)), { recursive: true, force: true });
+    // An agent's program can keep the folder in use for as long as it runs. Then the next start removes it.
+    void fs.promises.rm(path.join(this.d.dataDir, 'scratch', safeName(id)), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => undefined);
     if (ok) this.bus.publish('conversation.deleted', { conversationId: id });
     return ok;
+  }
+
+  /** The folders of deleted chats that were still in use then. Only empty ones, as they always should be. */
+  private async cleanScratch(): Promise<void> {
+    const scratch = path.join(this.d.dataDir, 'scratch');
+    const names = await fs.promises.readdir(scratch).catch(() => []);
+    for (const name of names) if (!this.disposed && !this.d.repo.getConversation(name)) await fs.promises.rmdir(path.join(scratch, name)).catch(() => undefined);
   }
 
   updateConversation(id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; projectId?: string | null; model?: string | null; effort?: string | null; profileId?: string }): Conversation {
@@ -393,6 +416,8 @@ export class Engine {
     }
     if (images.length && !caps.images) throw new WorkspaceError(400, 'no_images', `${profile.displayName} can’t take images here.`);
 
+    const before = repo.listMessages(conv.id).findLast((m) => m.role === 'assistant');
+    if (before && this.closeQuestions(before, 'answered')) this.keep(before);
     const userMessage = repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text }, ...imageBlocks], status: 'complete', profileId: profile.id, providerId: profile.providerId });
     if (conv.title === 'New conversation') repo.updateConversation(conv.id, { title: titleFrom(text) });
     if (conv.mode === 'agent' && !repo.getTask(conv.id)) repo.upsertTask(conv.id, text.slice(0, 1000));
@@ -423,6 +448,8 @@ export class Engine {
       const a = repo.getAttachment(b.attachmentId);
       if (a) images.push({ path: a.path, mime: a.mime });
     }
+    const before = msgs.findLast((m) => m.role === 'assistant');
+    if (before && this.closeQuestions(before, 'expired')) this.keep(before);
     return this.startRun(conv, profile, adapter, { model, effort }, plainText(lastUser), images, lastUser.seq);
   }
 
@@ -493,6 +520,7 @@ export class Engine {
       abort: new AbortController(),
       startedAt: Date.now(),
       permissions: new Map(),
+      questions: new Map(),
       usage: {},
       model,
       effort,
@@ -568,6 +596,7 @@ export class Engine {
           signal: run.abort.signal,
           emit: (e) => this.apply(run, e),
           requestPermission: (req) => this.askPermission(run, conv, req),
+          ask: (req) => this.ask(run, req),
           apiKey,
         });
       } catch (e) {
@@ -617,6 +646,8 @@ export class Engine {
       p.reject(new Error('run ended'));
       run.permissions.delete(id);
     }
+    // One that was asked in passing stays open after a finished reply: the answer is then the next message.
+    this.dropQuestions(run, result.status !== 'completed');
     for (const b of run.msg.content) if (b.type === 'tool_call' && b.status === 'running') b.status = result.status === 'interrupted' ? 'failed' : 'completed';
     const status = result.status === 'completed' && !run.failed ? 'complete' : result.status === 'interrupted' ? 'interrupted' : 'error';
     if (status === 'interrupted') run.msg.content.push({ type: 'notice', text: 'Stopped.' });
@@ -792,6 +823,9 @@ export class Engine {
         c.push({ type: 'web_prompt', prompt: e.text, state: 'waiting' });
         changed();
         break;
+      case 'question':
+        this.showQuestion(run, { questions: e.questions }, false);
+        break;
       case 'notice':
         c.push({ type: 'notice', text: redactText(e.text).slice(0, 4000) });
         run.newText = true;
@@ -917,6 +951,124 @@ export class Engine {
     this.publishRuns();
   }
 
+  // ------------------------------------------------------------------ questions of the agent
+
+  private ask(run: ActiveRun, req: AskRequest): Promise<string[][] | undefined> {
+    if (run.abort.signal.aborted || req.signal?.aborted) return Promise.reject(new Error('stopped'));
+    const block = this.showQuestion(run, req, true);
+    return new Promise((resolve, reject) => {
+      run.questions.set(block.id, { resolve, reject, block, req });
+      req.signal?.addEventListener('abort', () => {
+        if (!run.questions.delete(block.id)) return;
+        block.state = 'expired';
+        reject(new Error('withdrawn'));
+        this.changed(run, true);
+        this.publishRuns();
+      });
+    });
+  }
+
+  private showQuestion(run: ActiveRun, req: Pick<AskRequest, 'questions' | 'from' | 'text'>, waits: boolean): QuestionBlock {
+    const text = (s: string | undefined, max: number) => (s ? redactText(s).slice(0, max) : undefined);
+    const block: QuestionBlock = {
+      type: 'question',
+      id: `ask~${crypto.randomBytes(8).toString('hex')}`,
+      from: text(req.from, 200),
+      text: text(req.text, 4000),
+      // As many as come: leaving one out would leave the agent without an answer it needs.
+      questions: req.questions.map((q) => ({ ...q, title: text(q.title, 2000)!, detail: text(q.detail, 2000), options: q.options?.map((o) => ({ label: text(o.label, 500)!, detail: text(o.detail, 1000) })) })),
+      state: 'pending',
+      waits,
+    };
+    run.msg.content.push(block);
+    run.newText = true;
+    this.changed(run, true);
+    this.publishRuns();
+    this.d.notify?.({
+      kind: 'approval',
+      title: 'A question for you',
+      body: { list: [{ name: block.questions[0].title.slice(0, 140) }, { name: this.d.repo.getConversation(run.conversationId)?.title ?? '' }] },
+      tag: `ask:${run.conversationId}`,
+      url: `/#c=${encodeURIComponent(run.conversationId)}`,
+    });
+    return block;
+  }
+
+  /** `all`: also the ones that were asked in passing. */
+  private dropQuestions(run: ActiveRun, all: boolean): void {
+    for (const q of run.questions.values()) q.reject(new Error('run ended'));
+    run.questions.clear();
+    for (const b of openQuestions(run.msg)) if (b.waits || all) b.state = 'expired';
+  }
+
+  /** Answers a question, or skips it without `answers`. */
+  async answerQuestion(conversationId: string, questionId: string, input: { answers?: unknown }, who: Who): Promise<void> {
+    this.mustConv(conversationId);
+    const run = this.runs.get(conversationId);
+    const msg = run?.msg ?? this.d.repo.listMessages(conversationId).findLast((m) => m.role === 'assistant');
+    const b = msg?.content.find((x): x is QuestionBlock => x.type === 'question' && x.id === questionId);
+    if (b?.state === 'answered' || b?.state === 'skipped') throw new WorkspaceError(409, 'already_answered', b.by ? `Already answered from ${b.by}.` : 'Already answered.');
+    const pending = run?.questions.get(questionId);
+    if (!msg || !b || b.state !== 'pending' || (b.waits && !pending)) throw new WorkspaceError(410, 'gone', 'This request is no longer waiting for an answer.');
+    let answers: string[][] | undefined;
+    if (input.answers !== undefined) {
+      try {
+        answers = checkAnswers(b.questions, input.answers);
+        pending?.req.check?.(asAsked(answers, b.questions, pending.req.questions));
+      } catch (e) {
+        throw new WorkspaceError(400, 'bad_answer', (e as Error).message);
+      }
+    }
+    // Marked before it is sent, so that a second device can't answer it too in the meantime.
+    b.state = answers ? 'answered' : 'skipped';
+    b.answers = answers?.map((a, i) => (b.questions[i].secret && a.length ? [SECRET] : a));
+    b.by = who.name.slice(0, 80);
+    if (run && pending) {
+      run.questions.delete(questionId);
+      pending.resolve(answers && asAsked(answers, b.questions, pending.req.questions));
+      this.changed(run, true);
+      this.publishRuns();
+      return;
+    }
+    const text = answers ? answerText(b.questions, answers) : NO_ANSWER;
+    const reopen = () => {
+      b.state = 'pending';
+      b.answers = b.by = undefined;
+    };
+    if (run) {
+      const adapter = this.adapter(run.profile.providerId);
+      const taken = run.session.nativeSessionId && (await adapter?.steer?.(run.profile, run.session.nativeSessionId, text).catch(() => false));
+      if (!taken) reopen();
+      if (this.runs.get(conversationId) === run) this.changed(run, true);
+      else this.keep(msg);
+      this.publishRuns();
+      if (!taken) throw new WorkspaceError(409, 'busy', 'The agent’s turn has just ended. Send the answer again.');
+      return;
+    }
+    this.keep(msg);
+    if (!answers) return; // nothing is running that waits for it
+    try {
+      await this.send(conversationId, { text }, who);
+    } catch (e) {
+      reopen();
+      this.keep(msg);
+      throw e;
+    }
+  }
+
+  /** Closes the questions asked in passing: a message of the user's own is an answer too, and a new reply leaves them behind. */
+  private closeQuestions(m: Message | undefined, state: 'answered' | 'expired'): boolean {
+    const open = m ? openQuestions(m).filter((b) => !b.waits) : [];
+    for (const b of open) b.state = state;
+    return open.length > 0;
+  }
+
+  /** Stores a finished message that changed. */
+  private keep(m: Message): void {
+    this.d.repo.updateMessage(m.id, { content: m.content });
+    this.bus.publish('message.updated', { conversationId: m.conversationId, message: this.d.repo.getMessage(m.id) });
+  }
+
   // ------------------------------------------------------------------ questions for a provider's own web app
 
   private webPrompt(conversationId: string, messageId: string): { m: Message; b: Extract<ContentBlock, { type: 'web_prompt' }> } {
@@ -969,6 +1121,7 @@ export class Engine {
       p.reject(new Error('stopped'));
       run.permissions.delete(id);
     }
+    this.dropQuestions(run, true);
     this.changed(run, true);
     return true;
   }
@@ -985,6 +1138,10 @@ export class Engine {
     }
     const ok = await adapter.steer(run.profile, run.session.nativeSessionId, t);
     if (!ok) throw new WorkspaceError(409, 'no_steer', 'The agent did not accept the extra input (its turn may have just ended).');
+    if (this.closeQuestions(run.msg, 'answered')) {
+      this.changed(run, true);
+      this.publishRuns();
+    }
     const m = this.d.repo.addMessage({ conversationId, role: 'user', content: [{ type: 'text', text: t }, { type: 'notice', text: 'Added while the agent was working.' }], status: 'complete', profileId: run.profile.id, providerId: run.profile.providerId });
     this.bus.publish('message.created', { conversationId, message: m });
     return m;
@@ -1183,6 +1340,13 @@ export class Engine {
     await this.settle(maxMs);
     for (const a of Object.values(this.d.adapters)) a?.dispose();
   }
+}
+
+const openQuestions = (m: Message): QuestionBlock[] => m.content.filter((b): b is QuestionBlock => b.type === 'question' && b.state === 'pending');
+
+/** The page shows cleaned-up options. The agent gets the ones it offered. */
+function asAsked(answers: string[][], shown: Question[], asked: Question[]): string[][] {
+  return answers.map((a, i) => a.map((t) => asked[i].options?.[shown[i].options?.findIndex((o) => o.label === t) ?? -1]?.label ?? t));
 }
 
 export function plainText(m: Message): string {

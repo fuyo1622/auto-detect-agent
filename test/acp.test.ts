@@ -243,6 +243,7 @@ function world(t: TestContext, o: { env?: Record<string, string>; settings?: Pro
           w.asked.push(q);
           return w.answer(q);
         },
+        ask: async () => undefined,
       });
       w.sid = r.nativeSessionId ?? w.sid;
       return r;

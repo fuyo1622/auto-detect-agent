@@ -77,7 +77,7 @@ profiles only, the decrypted key in memory). It reports progress as normalized `
 `session.created/resumed`, `message.started/delta/completed`, `tool.started/output/completed`,
 `file.changed`, `diff.updated`, `usage.updated`, `rate_limit.updated/reached`, `notice`, `error`.
 
-The engine turns those events into content blocks (`text`, `tool_call`, `permission`, `error`, `notice`, `handoff`,
+The engine turns those events into content blocks (`text`, `tool_call`, `permission`, `question`, `error`, `notice`, `handoff`,
 `image`) on one assistant message. It writes the message to SQLite at most every `flushMs` (and always at the end).
 It publishes each change on the event bus. Adding a provider means writing one adapter and one entry in
 `providers.ts`; the UI reads capabilities from the server and shows only what the provider can do.

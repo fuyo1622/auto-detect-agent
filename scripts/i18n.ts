@@ -136,7 +136,7 @@ const NOT_SHOWN_TEXT = [
   /^(could not unpack |HTTP \{0\}$|Publish opencode on|Remove opencode's|initialize failed|account\/rateLimits|updateRegistry must|the version list|run ended$|Unknown run$|sessionId is missing| \(its access could not)/, // log and code
   /^(keeping the PC awake|could not keep the PC|PC may sleep again|retry: |select 1 from )/, // log, events, SQL
   /^agent-monitor host identity$|^Sign in: \{0\}$|^Claude \{0\}$|^ChatGPT \{0\}$|^in \{0\}$/, // signed text, a window title, plan names, a folder
-  /^(The user declined this|The workspace run was stopped|Agent Monitor does not (handle|support) )/, // answers to the agents
+  /^(The user declined this|The workspace run was stopped|Agent Monitor does not (handle|support) |I’d rather not answer that|\nAnswer: |\nNo answer)/, // answers to the agents
 ];
 
 /** What the PC says to people. `{0}` stands for a value. */
