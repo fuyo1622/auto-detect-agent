@@ -437,7 +437,7 @@ export class CodexAdapter implements AgentAdapter {
     let threadId = input.nativeSessionId;
     if (threadId && input.fork) {
       try {
-        const r = await rt.rpc.request('thread/fork', { threadId, cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
+        const r = await rt.rpc.request('thread/fork', { threadId, ...(input.forkAt ? { lastTurnId: input.forkAt } : {}), cwd: input.cwd, sandbox, approvalPolicy, model, developerInstructions: DEVELOPER_INSTRUCTIONS, excludeTurns: true }, 90000);
         threadId = String(r.thread.id);
         rt.loaded.set(threadId, r.reasoningEffort ?? undefined);
         emit({ type: 'session.created', nativeSessionId: threadId });
@@ -683,7 +683,7 @@ export class CodexAdapter implements AgentAdapter {
       if (turnId) activeTurns.set(tid, turnId);
       if (input.signal.aborted) onAbort();
       const status = await done;
-      return { status, nativeSessionId: tid };
+      return { status, nativeSessionId: tid, nativeRef: status === 'completed' ? turnId : undefined };
     } catch (e) {
       const err = e as AdapterError;
       if (err.code === 'runtime_exited') emit({ type: 'runtime.disconnected', message: cleanError(err.message) });

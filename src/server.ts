@@ -19,7 +19,7 @@ import type { Workspace } from './workspace/service.ts';
 import { remoteOp } from './hosts/allowlist.ts';
 import { cleanName } from './hosts/identity.ts';
 import { HOST_CAPABILITIES } from './hosts/manager.ts';
-import { HttpError, readJson, readRaw, type Ctx, type Handler, type Route } from './http-util.ts';
+import { HttpError, readJson, readRaw, readToFile, type Ctx, type Handler, type Route } from './http-util.ts';
 import {
   AGENT_IDS,
   PROBLEM_HEALTHS,
@@ -204,7 +204,7 @@ export class Servers {
     if (route.scope === 'admin' && !admin) throw new HttpError(404, 'Not found');
     if (route.scope === 'device' && !device) throw new HttpError(400, 'Only a paired phone can do this.');
 
-    const body = method === 'GET' || method === 'HEAD' ? undefined : route.raw ? await readRaw(req, route.raw) : await readJson(req, route.json);
+    const body = method === 'GET' || method === 'HEAD' ? undefined : route.file ? await readToFile(req, route.file.limit, route.file.dir()) : route.raw ? await readRaw(req, route.raw) : await readJson(req, route.json);
     const ctx: Ctx = { req, res, url, admin, device, params, body, who: whoIs(req, device) };
     const handle = async () => route.handler(ctx);
     const out = this.d.workspace && route.scope !== 'public' ? await this.d.workspace.once(ctx, handle) : await handle();

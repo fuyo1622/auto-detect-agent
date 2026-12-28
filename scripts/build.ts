@@ -51,7 +51,7 @@ await esbuild.build({
 });
 
 step('packing the web app, window, tray script and helper');
-const assets: Record<string, string> = { 'tray.ps1': path.join(ROOT, 'scripts', 'tray.ps1'), 'proc-helper.exe': helperExe };
+const assets: Record<string, string> = { 'tray.ps1': path.join(ROOT, 'scripts', 'tray.ps1'), 'pdf-pages.ps1': path.join(ROOT, 'scripts', 'pdf-pages.ps1'), 'proc-helper.exe': helperExe };
 for (const f of windowFiles) assets[`window/${f}`] = path.join(windowDir, f);
 for (const f of fs.readdirSync(path.join(ROOT, 'web'), { recursive: true }) as string[]) {
   const full = path.join(ROOT, 'web', f);

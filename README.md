@@ -88,6 +88,22 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 - **Questions.** When Codex asks something with options, a card shows them, on the PC and the phone. Choose one or type
   your own answer, and Codex goes on with it. Forms of MCP servers come the same way, and in agent mode Codex asks
   before it uses a tool of an MCP server.
+- **Attach files** with the paper clip, by dropping them on the conversation, or by pasting: pictures (PNG, JPEG, GIF,
+  WebP), PDFs and text files such as code, logs and CSV, up to 8 per message and 10 MB each. Claude Code and the
+  Anthropic API read a PDF as it is; Codex, Antigravity and the OpenAI API get pictures of its first 40 pages, drawn on
+  your PC. Save Word and Excel files as PDF first.
+- **Edit** a message you sent, or let the last one be **answered again**. The agent goes on from just before it and does
+  not know what came after. Nothing is lost: **1 earlier version** under the message shows what was replaced and brings
+  it back. Changed files stay as they are, unless you put them back too.
+- **Put back what an agent changed.** Each reply in agent mode lists the files that changed while it worked. **Put
+  back…** shows the changes and restores the files you tick, for that reply or for it and everything after it, and can be
+  undone. It works without Git and never touches a repository's history. Copies are kept on your PC for 30 days, without
+  files that Git ignores or that are over 10 MB; Settings turns this off.
+- **Back up and restore** (Settings, on the PC). One file holds all conversations, attached files, projects and
+  profiles, never keys or logins. It is made on request and, by default, once a day when something changed; the newest
+  7 daily ones are kept. Restoring either adds the conversations that are missing or goes back to how everything was
+  then, after saving the present state. The backups are on the same disk, so download one now and then and keep it
+  somewhere else.
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
 - **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets. The limits of every plan are
@@ -279,6 +295,8 @@ node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone,
 | This PC's id and name for other computers | `%LOCALAPPDATA%\AgentMonitor\data\host.json` | `data\host.json` |
 | Conversations, profiles, usage | `%LOCALAPPDATA%\AgentMonitor\data\workspace.db` | `data\workspace.db` |
 | Attachments and working files | `%LOCALAPPDATA%\AgentMonitor\data\workspace\` | `data\workspace\` |
+| Copies of files in agents' folders, for putting them back | `%LOCALAPPDATA%\AgentMonitor\data\files\` | `data\files\` |
+| Backups | `%LOCALAPPDATA%\AgentMonitor\data\backups\` | `data\backups\` |
 | API keys and access to other computers (encrypted for your Windows user) | `%LOCALAPPDATA%\AgentMonitor\data\secrets\` | `data\secrets\` |
 | Separate Codex and Claude Code logins | `%LOCALAPPDATA%\AgentMonitor\data\profiles\` | `data\profiles\` |
 | Log | `%LOCALAPPDATA%\AgentMonitor\data\agent.log` | `data\agent.log` |

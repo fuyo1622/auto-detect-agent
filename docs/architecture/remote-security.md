@@ -13,6 +13,8 @@ serves nothing else to a paired computer, whatever a route's own rule says.
 | See agents, versions, sign-in state, usage, running sessions | yes | yes | yes |
 | Read, search, export conversations; git status and diff | yes | yes | yes |
 | Create, rename, archive, delete conversations; send, stop, add to a turn | yes | yes | yes |
+| Attach files, edit a message, answer again, go back to a version | yes | yes | yes |
+| Put back files that an agent changed, in the conversation's folder | yes | yes | yes |
 | Answer approvals | yes | yes | yes |
 | Agent mode in a folder the PC already knows | yes | yes | yes |
 | Agent mode in any other folder | yes | **no** | **no** |
@@ -21,6 +23,7 @@ serves nothing else to a paired computer, whatever a route's own rule says.
 | Close, resume or reconnect terminal sessions; restart the Claude app; official remote control | yes | **no** | yes |
 | Sign in, add profiles, API keys, budgets, paid usage | yes | **no** | **no** |
 | Change settings, install or update programs | yes | **no** | some settings |
+| Make, download, open or restore a backup | yes | **no** | **no** |
 | Pair or remove devices, see the audit log | yes | **no** | **no** |
 | Add, remove or rename other computers | yes | **no** | **no** |
 | Use the other computers of this PC | yes | **no**: no chains | only when allowed on the PC |
@@ -41,7 +44,7 @@ computers and phones you trust.
 | Right computer | an Ed25519 key per installation. The user compares its fingerprint at pairing; later it is checked before the token is sent |
 | Redirects | never followed |
 | Host's rights | decided by the host from the token. A client can't claim to be an administrator, and running the same app doesn't make it one |
-| No proxy | only paired hosts, only listed operations, only exact paths, only JSON, text and image answers |
+| No proxy | only paired hosts, only listed operations, only exact paths, only JSON, text, image and PDF answers |
 | No chains | a paired computer never gets the host's own list of computers, nor their events |
 | Folders | checked on the host, with links followed: only folders it already knows |
 | Revoking | takes effect at once; open event streams are closed |

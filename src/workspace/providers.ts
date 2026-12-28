@@ -47,7 +47,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     officialApp: { name: 'ChatGPT', url: 'https://chatgpt.com/codex' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: true,
-      images: true, permissions: true, diff: true, usage: 'quota', models: 'live',
+      images: true, pdf: 'pages', permissions: true, diff: true, usage: 'quota', models: 'live',
     },
     about:
       'Runs your own Codex (codex app-server, OpenAI’s documented protocol) with the login Codex already has. With a ChatGPT login, turns count against your plan’s Codex limits.',
@@ -73,7 +73,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     officialApp: { name: 'Claude', url: 'https://claude.ai/code' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: false, resume: true, fork: true,
-      images: false, permissions: true, diff: true, usage: 'quota', models: 'static',
+      images: true, pdf: 'native', permissions: true, diff: true, usage: 'quota', models: 'static',
     },
     about:
       'Runs your own unmodified Claude Code program (claude -p, stream-json) with its own login. The workspace never reads, stores or forwards Claude credentials.',
@@ -101,7 +101,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     officialApp: { name: 'Antigravity', url: 'https://antigravity.google/' },
     capabilities: {
       chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: false,
-      images: true, permissions: true, diff: true, usage: 'quota', models: 'live',
+      images: true, pdf: 'pages', permissions: true, diff: true, usage: 'quota', models: 'live',
     },
     about:
       'Runs your own Antigravity CLI through its official ACP server (agy acp) with the Google login it already has. Turns count against your plan’s Antigravity limits; AI credits are never spent from here.',
@@ -123,7 +123,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     officialApp: { name: 'Gemini', url: 'https://gemini.google.com/app' },
     capabilities: {
       chat: true, agent: false, streaming: false, interrupt: false, steer: false, resume: true, fork: false,
-      images: false, permissions: false, diff: false, usage: 'none', models: 'manual',
+      images: false, pdf: 'none', permissions: false, diff: false, usage: 'none', models: 'manual',
     },
     about:
       'Uses the Gemini app at gemini.google.com with your own hands: the workspace prepares each question, you send it in Gemini and paste the answer back. The conversation stays here, and you can move it to and from the other agents.',
@@ -142,7 +142,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     billingType: 'pay_as_you_go',
     capabilities: {
       chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
-      images: true, permissions: false, diff: false, usage: 'tokens', models: 'live',
+      images: true, pdf: 'pages', permissions: false, diff: false, usage: 'tokens', models: 'live',
     },
     about: 'Your own API key, billed per token by the API account. Also works with OpenAI-compatible endpoints (set the base URL).',
     limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],
@@ -156,7 +156,7 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     billingType: 'pay_as_you_go',
     capabilities: {
       chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
-      images: true, permissions: false, diff: false, usage: 'tokens', models: 'live',
+      images: true, pdf: 'native', permissions: false, diff: false, usage: 'tokens', models: 'live',
     },
     about: 'Your own Claude Console API key, billed per token to that Console organization (not to a claude.ai plan).',
     limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],

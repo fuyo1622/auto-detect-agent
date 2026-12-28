@@ -20,6 +20,7 @@ import { Servers, type ServerDeps } from '../src/server.ts';
 import { Store } from '../src/store.ts';
 import type { NotifyPayload } from '../src/workspace/engine.ts';
 import { Workspace } from '../src/workspace/service.ts';
+import { pdf } from './fixtures/pdf.mjs';
 import { AGY_ID, CLAUDE_GONE_ID, CLAUDE_ID, writeLocal } from './fixtures/local.mjs';
 import { freePort, memoryLog, request, tempDir, type Reply } from './helpers.ts';
 
@@ -1000,6 +1001,131 @@ test('an updated Codex: a running reply finishes on the old one, then its new mo
   assert.equal(seen.filter((t) => t === 'models.updated').length, 1);
   await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'and hello again' });
   assert.equal((await settled(c.id)).messages.at(-1).status, 'complete', 'the conversation goes on with the new program');
+});
+
+const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+const attach = async (name: string, type: string, data: Buffer, conversationId?: string) =>
+  request(PHONE, 'POST', `/api/ws/attachments?name=${encodeURIComponent(name)}${conversationId ? `&conversationId=${conversationId}` : ''}`, { headers: { ...H, Authorization: `Bearer ${phoneToken}`, 'Content-Type': type }, raw: data });
+const say = async (id: string, text: string, attachmentIds: string[] = []) => {
+  const r = await phone('POST', `/api/ws/conversations/${id}/messages`, { text, attachmentIds });
+  assert.equal(r.status, 200, r.text);
+  return settled(id);
+};
+
+test('attachments: Claude Code gets pictures and PDFs as they are, Codex gets pictures of the pages, text goes to both', { skip: process.platform !== 'win32' }, async () => {
+  const claude = await profileOf('claude-code');
+  assert.deepEqual([claude.capabilities.images, claude.capabilities.pdf], [true, 'native']);
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: claude.id })).json;
+  const paper = pdf(['One', 'Two']);
+  const ids = [];
+  for (const [name, type, data] of [['p.png', 'image/png', PNG], ['論文.pdf', 'application/pdf', paper], ['notes.md', 'text/markdown', Buffer.from('# note')]] as const) {
+    const r = await attach(name, type, data, c.id);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.name, name);
+    ids.push(r.json.id);
+  }
+  const done = await say(c.id, 'what is this', ids);
+  assert.equal(lastText(done), `files: document application/pdf 論文.pdf ${paper.length}, image image/png ${PNG.length}`);
+  assert.deepEqual(done.messages[0].content.map((b: any) => b.type), ['text', 'image', 'attachment', 'attachment']);
+  const back = await phone('GET', `/api/ws/attachments/${ids[2]}`);
+  assert.deepEqual([back.headers['content-type'], back.text], ['text/plain; charset=utf-8', '# note']);
+  assert.match((await admin('GET', `/api/ws/conversations/${c.id}/export`)).text, /\[file: 論文\.pdf\]/);
+  assert.equal((await attach('x.docx', 'application/octet-stream', Buffer.from('504b0304000000', 'hex'))).status, 415);
+
+  const codex = await profileOf('codex');
+  assert.equal(codex.capabilities.pdf, 'pages');
+  const d = (await phone('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  const p = (await attach('a.pdf', 'application/pdf', paper)).json;
+  assert.equal(lastText(await say(d.id, 'how many pictures', [p.id])), '2 pictures');
+  const locked = (await attach('locked.pdf', 'application/pdf', pdf(['x'], 'secret'), d.id)).json;
+  const no = await phone('POST', `/api/ws/conversations/${d.id}/messages`, { text: 'read', attachmentIds: [locked.id] });
+  assert.deepEqual([no.status, no.json.code], [415, 'bad_pdf']);
+  assert.equal((await conv(d.id)).messages.length, 2, 'nothing was sent');
+});
+
+test('editing and answering again: Codex and Claude Code go on in a copy of their session up to there', async () => {
+  const codex = await profileOf('codex');
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await say(c.id, 'alpha');
+  const before = await say(c.id, 'beta');
+  const e = await phone('POST', `/api/ws/conversations/${c.id}/messages/${before.messages[2].id}/edit`, { text: 'history please' });
+  assert.equal(e.status, 200, e.text);
+  let now = await settled(c.id);
+  assert.equal(lastText(now), 'I know: alpha | history please');
+  assert.equal(now.messages.length, 4);
+  const r = await phone('POST', `/api/ws/conversations/${c.id}/messages/${now.messages[3].id}/regenerate`);
+  assert.equal(r.status, 200, r.text);
+  now = await settled(c.id);
+  assert.equal(lastText(now), 'I know: alpha | history please', 'the first answer is not part of it');
+  assert.equal(now.messages[3].versions, 1);
+  const { versions } = (await phone('GET', `/api/ws/conversations/${c.id}/messages/${now.messages[2].id}/versions`)).json;
+  assert.equal(versions[0].messages[0].id, before.messages[2].id);
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/messages/${now.messages[2].id}/versions/${versions[0].id}`)).status, 200);
+  assert.deepEqual((await conv(c.id)).messages.map((m: any) => m.id), before.messages.map((m: any) => m.id));
+  assert.equal(lastText(await say(c.id, 'history now')), 'I know: alpha | beta | history now');
+
+  const claude = await profileOf('claude-code');
+  const d = (await phone('POST', '/api/ws/conversations', { profileId: claude.id })).json;
+  const first = await say(d.id, 'alpha');
+  const second = await say(d.id, 'beta');
+  await phone('POST', `/api/ws/conversations/${d.id}/messages/${second.messages[2].id}/edit`, { text: 'recall' });
+  const ref = ws.repo.getMessage(first.messages[1].id)!.nativeRef;
+  assert.match(ref!, /^[0-9a-f-]{36}$/);
+  assert.equal(lastText(await settled(d.id)), `copy of ${first.sessions.at(-1).nativeSessionId} at ${ref}`);
+});
+
+test('an agent’s file changes: the phone looks at them, puts them back, and can take that back too', async () => {
+  const codex = await profileOf('codex');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id, mode: 'agent', workingDir: project })).json;
+  const readme = path.join(project, 'README.md');
+  const start = fs.readFileSync(readme, 'utf8');
+  fs.writeFileSync(path.join(project, 'old.txt'), 'old\n');
+  const done = await say(c.id, 'rework it');
+  const b = done.messages.at(-1).content.find((x: any) => x.type === 'files');
+  assert.deepEqual(b.files, [{ path: 'README.md', change: 'changed' }, { path: 'made/new.txt', change: 'added' }, { path: 'old.txt', change: 'deleted' }]);
+  const look = (await phone('GET', `/api/ws/conversations/${c.id}/files/${b.id}`)).json;
+  assert.deepEqual(look.files.map((f: any) => f.state), ['ready', 'ready', 'ready']);
+  assert.match(look.diff, /\+reworked/);
+  const undo = (files: unknown) => phone('POST', `/api/ws/conversations/${c.id}/files/${b.id}/undo`, { files });
+  assert.equal((await undo([])).status, 400);
+  assert.equal((await undo([{ path: '..\\x', state: 'ready' }])).status, 409);
+  const r = await undo(look.files);
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([fs.readFileSync(readme, 'utf8'), fs.readFileSync(path.join(project, 'old.txt'), 'utf8'), fs.existsSync(path.join(project, 'made'))], [start, 'old\n', false]);
+  const undone = r.json.content[0];
+  const again = (await phone('GET', `/api/ws/conversations/${c.id}/files/${undone.id}`)).json;
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/files/${undone.id}/undo`, { files: again.files })).status, 200);
+  assert.match(fs.readFileSync(readme, 'utf8'), /reworked/);
+  assert.equal((await undo(look.files)).status, 200);
+  fs.rmSync(path.join(project, 'old.txt'));
+  assert.equal((await phone('PATCH', '/api/ws/settings', { keepFiles: false })).status, 404, 'the setting is the PC’s');
+});
+
+test('backups: made, downloaded, checked and brought back on the PC only', async () => {
+  for (const [m, p] of [['GET', ''], ['POST', ''], ['POST', '/upload'], ['GET', '/x.backup'], ['DELETE', '/x.backup'], ['GET', '/x.backup/preview'], ['POST', '/x.backup/restore']]) assert.equal((await phone(m, `/api/ws/backups${p}`, m === 'POST' ? {} : undefined)).status, 404, `${m} ${p}`);
+  const codex = await profileOf('codex');
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  await say(c.id, 'keep this');
+  const b = (await admin('POST', '/api/ws/backups')).json;
+  assert.match(b.name, /-manual\.backup$/);
+  const res = await fetch(`http://127.0.0.1:${ADMIN}/api/ws/backups/${b.name}`, { headers: H });
+  const data = Buffer.from(await res.arrayBuffer());
+  assert.equal(data.length, b.size);
+  assert.match(res.headers.get('content-disposition')!, /attachment; filename="agent-monitor-[\w-]+\.backup"/);
+  await admin('DELETE', `/api/ws/conversations/${c.id}`);
+
+  const send = (raw: Buffer) => request(ADMIN, 'POST', '/api/ws/backups/upload', { headers: { ...H, 'Content-Type': 'application/octet-stream' }, raw });
+  const bad = await send(Buffer.from('something else'));
+  assert.deepEqual([bad.status, bad.json.error], [400, 'This is not a backup made by Agent Monitor.']);
+  const up = (await send(data)).json;
+  assert.deepEqual([up.kind, up.missing], ['uploaded', 1]);
+  assert.equal((await admin('POST', `/api/ws/backups/${up.name}/restore`, { mode: 'add' })).json.code, 'needs_confirm');
+  assert.deepEqual((await admin('POST', `/api/ws/backups/${up.name}/restore`, { mode: 'add', confirm: true })).json, { conversations: 1 });
+  assert.equal((await conv(c.id)).messages.length, 2);
+  assert.equal(lastText(await say(c.id, 'history')), 'I know: keep this | history', 'its session goes on');
+  for (const x of (await admin('GET', '/api/ws/backups')).json.backups) assert.equal((await admin('DELETE', `/api/ws/backups/${x.name}`)).status, 200);
+  assert.deepEqual(fs.readdirSync(path.join(cfg.paths.data, 'backups')), []);
+  assert.equal((await admin('GET', `/api/ws/backups/${encodeURIComponent('../workspace.db')}`)).status, 404);
 });
 
 test('closing the workspace during a reply records it as interrupted, without errors', async () => {

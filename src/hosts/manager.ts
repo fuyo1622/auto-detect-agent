@@ -48,7 +48,7 @@ export interface PublicHost {
 /** What this version lets a paired computer do. Shown for information; the allowlist is what decides. */
 export const HOST_CAPABILITIES = ['workspace', 'events', 'approvals', 'diff', 'transfer', 'pins', 'requests', 'launch'];
 
-const SAFE_TYPES = /^(application\/json|text\/markdown|image\/(png|jpeg|gif|webp))\b/;
+const SAFE_TYPES = /^(application\/(json|pdf)|text\/(markdown|plain)|image\/(png|jpeg|gif|webp))\b/;
 
 export class HostManager {
   private readonly d: HostManagerDeps;

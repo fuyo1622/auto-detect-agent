@@ -3,8 +3,9 @@
 What is left after the workspace MVP (0.5.0), program updates (0.6.0), Antigravity and several computers (0.7.0),
 the app's own window (0.8.0), Traditional Chinese (0.9.0), Claude Code's plan limits (0.10.0), the thinking
 level apart from the model (0.10.1), plan limits next to every conversation (0.10.2), every version of Claude
-Code's models (0.10.3), starting Tailscale from the app (0.10.4), the Gemini web app by hand (0.10.5, hidden by default), importing the conversations that the agents keep on this PC (0.10.6), and answering
-Codex's questions (0.10.7).
+Code's models (0.10.3), starting Tailscale from the app (0.10.4), the Gemini web app by hand (0.10.5, hidden by default), importing the conversations that the agents keep on this PC (0.10.6), answering
+Codex's questions (0.10.7), and PDF and text attachments, editing and answering again, putting files back, and backups
+(0.10.8).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 
@@ -25,7 +26,8 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
   checked before it replaces the running copy.
 - **Push for approvals on another computer**, sent by the PC the phone is paired with.
 - **opencode in the workspace** through its ACP server, with the same client as Antigravity.
-- **Pictures** when a conversation moves to another computer.
+- **Attached files** when a conversation moves to another computer.
+- **Backups into a folder of your choice**, such as another disk or a synced folder.
 - **Adding a folder on a paired computer** from there, after a yes on that computer.
 - **More providers:** the Gemini API (own key), Ollama and other OpenAI-compatible servers. The adapter interface and the
   OpenAI-compatible adapter are the starting point.

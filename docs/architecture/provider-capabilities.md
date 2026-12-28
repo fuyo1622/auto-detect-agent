@@ -44,7 +44,9 @@ One app-server process per profile, started on demand.
 | Questions it stands still for | `item/tool/requestUserInput` → `answers`; a secret answer is passed on and not kept | Stand-in only (Codex 0.180 didn't ask this way in its default mode) |
 | Forms of MCP servers | `mcpServer/elicitation/request` with `mode: "form"`; other modes are declined with a notice | Message and answer experimentally verified 2026-12-28; the card: stand-in only |
 | A yes before an MCP tool runs | the same request with `codex_approval_kind`; "for this session" is `_meta.persist`. Declined in chat mode | Message and both answers experimentally verified 2026-12-28; the card: stand-in only |
-| Images | `localImage` input items | Stand-in only |
+| Images | `localImage` input items | Experimentally verified 2026-12-28 |
+| PDFs | no input type of its own: pictures of the first 40 pages, drawn on this PC | Experimentally verified 2026-12-28 |
+| Editing a message, answering again | `thread/fork` with `lastTurnId` | Experimentally verified 2026-12-28 (what was replaced is not known to it any more) |
 | Plan limit reached | `error` with `usageLimitExceeded`, profile paused | Stand-in only |
 | Codex signed in with an API key | detected from `account/read`; refused on a subscription profile unless API usage is allowed | Stand-in only |
 | Separate profiles (`CODEX_HOME` per profile) | its own config folder with `cli_auth_credentials_store = "file"` | Unknown (needs a second real login; environment handling is unit-tested) |
@@ -70,6 +72,8 @@ The full matrix, with what is documented and what was seen, is in [antigravity-a
 | Stop, also while an approval is open | `session/cancel` | Experimentally verified 2026-12-24 |
 | Add to a running turn | a second `session/prompt` | Experimentally verified 2026-12-24 |
 | Images | image blocks | Experimentally verified 2026-12-24 |
+| PDFs | pictures of the first 40 pages | Experimentally verified 2026-12-28 |
+| Editing a message, answering again | a new session with the conversation up to there as text (ACP can't fork at an earlier point) | Experimentally verified 2026-12-28 |
 | A project's own hooks | asked about first, since Antigravity runs them without asking | Experimentally verified 2026-12-24 |
 | Quota used up, signed out, crash | error with a clear reason; the profile is paused on a used-up quota | Stand-in only |
 | Paid AI credits | switched off in the workspace's own settings | Setting accepted; not provoked |
@@ -101,7 +105,8 @@ terminal with Remote Control.
 | Continue the session | `--resume <id>`; an unknown one is recognized by `startup_failure_reason` | Experimentally verified 2026-12-28 |
 | Stop | ends the process; the next message resumes | Stand-in only |
 | Add to a running turn | n/a in `-p` mode | Unsupported |
-| Images | not passed in this integration | Unsupported |
+| Images, PDFs | `--input-format stream-json` with image and document blocks, only for messages that have some | Experimentally verified 2026-12-28 |
+| Editing a message, answering again | `--resume <id> --fork-session --resume-session-at <message>` | Experimentally verified 2026-12-28 (what was replaced is not known to it any more) |
 | Plan limits | not reported to `-p` | Unsupported (unavailable) |
 | API key in use behind a subscription profile | `apiKeySource` in the init message: stopped before anything is sent | Stand-in only |
 | Separate profiles (`CLAUDE_CONFIG_DIR`) | its own config folder; API key variables removed from the environment | Unknown (needs a second real login) |
@@ -137,7 +142,8 @@ Hidden since 2026-12-28: copying by hand was too much work in practice. `"gemini
 | Key refused (401/403) | error, not retryable | Stand-in only |
 | Rate limited (429) | retryable error; the profile is **not** paused | Stand-in only |
 | Model list | `GET /v1/models` | Stand-in only |
-| Images | `image_url` data URLs | Unknown |
+| Images, PDFs as pictures of their pages | `image_url` data URLs | Stand-in only |
+| Editing a message, answering again | the messages are sent on every turn anyway | Stand-in only |
 | OpenAI-compatible endpoints | `baseUrl` setting; https only, plain http only on 127.0.0.1/localhost | Stand-in only |
 | Tools, file access | not in this integration | Unsupported (chat only) |
 
@@ -152,7 +158,8 @@ Hidden since 2026-12-28: copying by hand was too much work in practice. `"gemini
 | Streaming text, token usage including cache reads | SDK stream + `finalMessage()` | Stand-in only |
 | Key refused, rate limited | auth error / retryable error (not paused) | Stand-in only |
 | Model list | Models API (free), falls back to a built-in list | Stand-in only |
-| Images | base64 image blocks | Unknown |
+| Images, PDFs | base64 image and document blocks | Stand-in only |
+| Editing a message, answering again | the messages are sent on every turn anyway | Stand-in only |
 | Tools, file access | not in this integration | Unsupported (chat only) |
 
 ## Official web apps and imports

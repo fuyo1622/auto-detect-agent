@@ -213,6 +213,46 @@ kbd { padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px;
 .ws-notice { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--line); color: var(--text-2); font-size: 13px; }
 .ws-error { margin: 6px 0; padding: 8px 12px; border-radius: 8px; background: var(--danger-soft); color: var(--text); font-size: 13.5px; }
 .ws-error strong { color: var(--danger); margin-right: 4px; }
+/* Files: attached, and changed by an agent */
+.ws-file { display: flex; align-items: center; gap: 8px; max-width: 100%; margin: 6px 0; padding: 7px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text); font-size: 13px; text-align: left; }
+.ws-file:hover { background: var(--card-2); }
+.ws-file svg { flex: none; color: var(--text-2); }
+.ws-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-file .ws-small { flex: none; }
+.ws-msg.r-user .ws-file { margin-left: auto; }
+.ws-text-file { max-height: 60vh; margin: 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--ws-code-bg); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ws-changes { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0; padding: 6px 6px 6px 12px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.ws-changes details { flex: 1; min-width: 0; }
+.ws-changes summary { padding: 4px 0; cursor: pointer; }
+.ws-changes .ws-btn { flex: none; }
+.ws-undo { list-style: none; margin: 8px 0; padding: 0; }
+.ws-undo li { border-top: 1px solid var(--line); }
+.ws-undo label { padding: 7px 0; cursor: pointer; overflow-wrap: anywhere; }
+.ws-undo label:has(input:disabled) { cursor: default; color: var(--text-2); }
+.ws-undo-all { margin-top: 10px; }
+.ws-undo-diff summary { cursor: pointer; font-size: 13px; }
+.ws-undo-diff .ws-diff { max-height: 40vh; }
+.ws-main.drop::after { content: ""; position: absolute; inset: 6px; z-index: 5; border: 2px dashed var(--accent); border-radius: 12px; background: var(--accent-soft); pointer-events: none; }
+
+/* Changing an earlier message, and the versions it had */
+.ws-editing { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 6px; padding: 8px 8px 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 13px; }
+.ws-editing > div { flex: 1; min-width: 0; }
+.ws-editing .ws-btn { flex: none; }
+.ws-msg.editing .ws-user-text { outline: 2px solid var(--accent); }
+.ws-mini.on { color: var(--accent); }
+.ws-msgs.running .ws-idle { display: none; }
+.ws-version { max-height: 50vh; overflow-y: auto; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; }
+
+/* Backups */
+.ws-block { display: block; }
+.ws-backups { list-style: none; margin: 10px 0; padding: 0; }
+.ws-backups li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.ws-backup-text { display: grid; flex: 1 1 220px; min-width: 0; font-size: 13.5px; }
+.ws-backup-do { display: flex; flex-wrap: wrap; gap: 6px; }
+a.ws-btn { text-decoration: none; }
+.ws-restore-text { display: block; }
+.ws-radio:has(input:disabled) { cursor: default; color: var(--text-3); }
+
 .ws-handoff { margin: 2px 0; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 8px; font-size: 13px; }
 
 /* Tool cards */

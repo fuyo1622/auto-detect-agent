@@ -118,6 +118,13 @@ export async function upload(path, file, onProgress) {
   });
 }
 
+export async function fetchText(path) {
+  const r = await fetch(path, { headers: headers() }).catch(() => undefined);
+  if (!r) throw new ApiError(tr('Can’t reach the PC.'), 0, 'offline');
+  if (!r.ok) throw new ApiError(T`The PC answered ${r.status}.`, r.status);
+  return r.text();
+}
+
 const blobs = new Map();
 /** Images need the token too, so they are fetched and shown from a blob: URL. */
 export async function blobUrl(path) {

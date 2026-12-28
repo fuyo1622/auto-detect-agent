@@ -243,6 +243,7 @@ test('the allowlist holds nothing that belongs to the computer’s own user', ()
     ['POST', '/api/apps/claude-desktop/restart'], ['POST', '/api/ws/profiles'], ['PATCH', `/api/ws/profiles/${id}`], ['DELETE', `/api/ws/profiles/${id}`], ['PUT', `/api/ws/profiles/${id}/key`],
     ['POST', `/api/ws/profiles/${id}/login`], ['PATCH', '/api/ws/policy'], ['POST', '/api/ws/import'], ['GET', '/api/ws/audit'], ['GET', '/api/hosts'], ['POST', '/api/hosts/probe'],
     ['GET', `/api/hosts/${id}/api/ws/bootstrap`], ['POST', '/api/ws/bridge/permission'], ['POST', '/api/push/subscribe'], ['POST', '/api/pair'], ['PATCH', `/api/ws/projects/${id}`], ['DELETE', `/api/ws/projects/${id}`],
+    ['GET', '/api/ws/backups'], ['POST', '/api/ws/backups'], ['POST', '/api/ws/backups/upload'], ['GET', '/api/ws/backups/x.backup'], ['POST', '/api/ws/backups/x.backup/restore'], ['PATCH', '/api/ws/settings'],
     ['GET', '/api/ws/conversations/../policy'], ['POST', `/api/ws/conversations/${id}/messages/`],
   ]) assert.equal(remoteOp(m, p), undefined, `${m} ${p}`);
   assert.equal(remoteOp('GET', `/api/ws/conversations/${id}/messages/${id}/prompt`)?.action, 'prompt.read');
@@ -389,6 +390,31 @@ test('approvals: asked on B, answered from A, carried out on B once; the second 
   assert.ok(actions.includes('conversation.create') && actions.includes('message.send') && actions.includes('permission.answer'));
 });
 
+test('files, editing, answering again and putting files back work on B from A, and B writes down who did it', async () => {
+  const codex = await profileOn(B, 'codex');
+  const c = (await onB('POST', '/api/ws/conversations', { profileId: codex.id, mode: 'agent', workingDir: B.project })).json;
+  const up = await request(A.admin, 'POST', `/api/hosts/${bId}/api/ws/attachments?name=notes.txt&conversationId=${c.id}`, { headers: { 'X-Agent-Client': 'test', 'X-Request-Id': crypto.randomUUID(), 'Content-Type': 'text/plain' }, raw: Buffer.from('from A') });
+  assert.equal(up.status, 200, up.text);
+  assert.equal((await onB('GET', `/api/ws/attachments/${up.json.id}`)).text, 'from A');
+  const before = fs.readFileSync(path.join(B.project, 'README.md'), 'utf8');
+  const sent = await onB('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'rework', attachmentIds: [up.json.id] });
+  assert.equal(sent.status, 200, sent.text);
+  const done = await finished(c.id);
+  const change = done.messages.at(-1).content.find((b: any) => b.type === 'files');
+  const look = (await onB('GET', `/api/ws/conversations/${c.id}/files/${change.id}?since=1`)).json;
+  const undo = await onB('POST', `/api/ws/conversations/${c.id}/files/${change.id}/undo`, { files: look.files, since: true });
+  assert.equal(undo.status, 200, undo.text);
+  assert.equal(fs.readFileSync(path.join(B.project, 'README.md'), 'utf8'), before);
+  assert.equal((await onB('POST', `/api/ws/conversations/${c.id}/messages/${done.messages[0].id}/edit`, { text: 'history' })).status, 200);
+  const edited = await finished(c.id);
+  assert.equal(textOf(edited.messages.at(-1)), 'I know: history');
+  assert.equal((await onB('POST', `/api/ws/conversations/${c.id}/messages/${edited.messages.at(-1).id}/regenerate`)).status, 200);
+  await finished(c.id);
+  assert.equal((await onB('GET', `/api/ws/conversations/${c.id}/messages/${edited.messages[0].id}/versions`)).json.versions.length, 1);
+  const actions = (await B.api('GET', '/api/ws/audit')).json.entries.filter((x: any) => x.actorName === 'Laptop').map((x: any) => x.action);
+  for (const a of ['attachment.add', 'files.undo', 'message.edit', 'message.regenerate']) assert.ok(actions.includes(a), a);
+});
+
 test('a question of Codex on B is answered from A', async () => {
   const codex = await profileOn(B, 'codex');
   const c = (await onB('POST', '/api/ws/conversations', { profileId: codex.id })).json;
@@ -434,7 +460,7 @@ test('administration stays on B, also for someone who has the token and skips A'
   const forbidden: [string, string, unknown?][] = [
     ['POST', '/api/ws/profiles', { providerId: 'openai-api', displayName: 'x' }], ['PATCH', `/api/ws/profiles/${p.id}`, { settings: { apiEnabled: true }, confirm: true, admin: true }], ['PUT', `/api/ws/profiles/${p.id}/key`, { key: 'sk-12345678' }],
     ['POST', `/api/ws/profiles/${p.id}/login`], ['PATCH', '/api/ws/policy', {}], ['GET', '/api/ws/audit'], ['GET', '/api/admin/devices'], ['POST', '/api/admin/pairing'], ['POST', '/api/admin/shutdown'], ['PATCH', '/api/settings', { keepAwake: 'always' }], ['POST', '/api/language', { language: 'zh-TW' }],
-    ['POST', '/api/agents/codex/update'], ['POST', '/api/apps/claude-desktop/restart'], ['GET', '/api/hosts'], ['POST', '/api/hosts/probe', { endpoint: endpoint() }], ['GET', '/api/events'],
+    ['POST', '/api/agents/codex/update'], ['POST', '/api/apps/claude-desktop/restart'], ['GET', '/api/ws/backups'], ['POST', '/api/ws/backups', {}], ['PATCH', '/api/ws/settings', { keepFiles: false }], ['GET', '/api/hosts'], ['POST', '/api/hosts/probe', { endpoint: endpoint() }], ['GET', '/api/events'],
   ];
   for (const [m, path, body] of forbidden) {
     const direct = await B.remote(token, m, path, body ?? {}, { 'X-Admin': '1', 'X-Request-Id': crypto.randomUUID() });

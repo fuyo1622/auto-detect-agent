@@ -223,6 +223,33 @@ export const MIGRATIONS: { version: number; name: string; sql: string }[] = [
       alter table messages add column effort text;
     `,
   },
+  {
+    // A message that belongs to another version of its conversation ("aside" names it) is not shown.
+    version: 5,
+    name: 'versions of a conversation, and files that can be put back',
+    sql: `
+      alter table messages add column native_ref text;
+      alter table messages add column aside text;
+      create index messages_aside on messages(aside) where aside is not null;
+      create table versions (
+        id text primary key,
+        conversation_id text not null references conversations(id) on delete cascade,
+        anchor_id text not null,
+        created_at integer not null
+      );
+      create index versions_anchor on versions(anchor_id);
+      alter table agent_sessions add column fork_at text;
+      create table file_changes (
+        id text primary key,
+        conversation_id text not null references conversations(id) on delete cascade,
+        message_id text not null,
+        folder text not null,
+        files text not null,
+        created_at integer not null
+      );
+      create index file_changes_conv on file_changes(conversation_id, created_at);
+    `,
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
@@ -255,23 +282,32 @@ export function userVersion(db: Db): number {
   return Number((db.prepare('pragma user_version').get() as { user_version: number }).user_version);
 }
 
+/** For files that are thrown away if something goes wrong: SQLite then doesn't wait for the disk after each step. */
+export const SCRATCH = 'pragma journal_mode = memory; pragma synchronous = off;';
+
+/** Opens a database file as it is: no upgrade, and nothing is created next to it. */
+export function openFile(file: string, readOnly = false): Db {
+  return new (loadSqlite().DatabaseSync)(file, { readOnly });
+}
+
 /**
  * Opens (or creates) the database and brings it to the current schema. Before upgrading an existing file, a copy
- * is kept next to it (workspace.db.bak-v<old>), so an upgrade can never silently lose data.
+ * is kept next to it (workspace.db.bak-v<old>), so an upgrade can never silently lose data. `scratch`: the file is
+ * a copy itself.
  */
-export function openDb(file: string, migrations = MIGRATIONS): Db {
+export function openDb(file: string, migrations = MIGRATIONS, scratch = false): Db {
   const { DatabaseSync } = loadSqlite();
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const existed = file !== ':memory:' && fs.existsSync(file) && fs.statSync(file).size > 0;
   const db = new DatabaseSync(file);
-  db.exec('pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 3000;');
+  db.exec(`${scratch ? SCRATCH : 'pragma journal_mode = wal;'} pragma foreign_keys = on; pragma busy_timeout = 3000;`);
   const latest = migrations[migrations.length - 1]?.version ?? 0;
   const current = userVersion(db);
   if (current > latest) {
     db.close();
     throw new NewerDatabaseError(current);
   }
-  if (current < latest && existed) {
+  if (current < latest && existed && !scratch) {
     // Consistent copy of the live file, including what is still in the WAL.
     const backup = `${file}.bak-v${current}`;
     try {

@@ -3,8 +3,10 @@
 //
 // One computer is viewed at a time (W.hostId, empty for the PC that serves this page). hapi() and at() address it; what
 // belongs to another computer reaches this page through the PC, never directly.
-import { api, ApiError, blobUrl, download, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
+import { api, ApiError, blobUrl, download, fetchText, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { answersOf, applyInput, askHtml, newDraft } from './ask.js';
+import { backupsHtml, restoreModal } from './backups.js';
+import { accepted, attachmentHtml, changesHtml, diffHtml, MAX_FILES, readyFiles, refusal, takesAny, textFileModal, undoModal, undoProblemHtml } from './files.js';
 import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
 import { chosen as chosenLocal, keyOf as localKey, localBarHtml, localHtml, localListHtml, newLocal, pickable } from './import.js';
 import { shortLimits } from './limits.js';
@@ -89,6 +91,10 @@ const W = {
   drawer: false,
   modal: null,
   attachments: [],
+  /** The earlier message that is being changed: { id, text, before: attachments of the message that was being written }. */
+  editing: null,
+  /** Backups of this PC (Settings). */
+  backups: null,
   stick: true,
   conn: 'connecting',
   newForm: { profileId: '', mode: 'chat', folder: '', model: '', effort: '' },
@@ -110,7 +116,7 @@ const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'gemini-web': '
 const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'gemini-web': tr('Gemini (web)'), 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
 const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 /** What a profile can do, by the names the PC uses. */
-const CAPS = { chat: tr('chat'), agent: tr('agent'), streaming: tr('streaming'), interrupt: tr('interrupt'), steer: tr('steer'), resume: tr('resume'), images: tr('images'), permissions: tr('permissions'), diff: tr('diff') };
+const CAPS = { chat: tr('chat'), agent: tr('agent'), streaming: tr('streaming'), interrupt: tr('interrupt'), steer: tr('steer'), resume: tr('resume'), images: tr('images'), pdf: tr('PDFs'), permissions: tr('permissions'), diff: tr('diff') };
 const SESSION_STATUS = { idle: tr('idle'), running: tr('running'), closed: tr('closed') };
 const BILLING = { subscription: tr('Subscription'), api_credit: tr('API credits'), pay_as_you_go: tr('API (pay as you go)'), local: tr('Local') };
 /** Web apps that answer by the user's own hands. The address is fixed here: it never comes from another computer. */
@@ -262,7 +268,7 @@ async function openLast() {
 const currentKey = (key = W.hostId) => (key ? `ws.current@${key}` : 'ws.current');
 
 /** Events that change lists. Applying one twice does no harm. */
-const LIST_EVENTS = new Set(['conversation.updated', 'conversation.deleted', 'runs.updated']);
+const LIST_EVENTS = new Set(['conversation.updated', 'conversation.deleted', 'runs.updated', 'workspace.restored']);
 
 async function loadList() {
   const same = sameHost();
@@ -288,7 +294,7 @@ async function viewHost(key, then = {}) {
   if (then.conv) store.set(currentKey(key), then.conv); // also when it can only be opened later
   Object.assign(W, {
     hostId: key, down: null, admin: key ? false : W.localAdmin, list: [], runs: [], current: null, conv: null, folders: [], project: '', archived: false,
-    diff: null, liveDiff: null, usage: null, log: [], attachments: [], modal: null, drawer: false, stick: true,
+    diff: null, liveDiff: null, usage: null, log: [], attachments: [], editing: null, modal: null, drawer: false, stick: true,
   });
   W.statuses.clear();
   W.limits.clear();
@@ -502,6 +508,7 @@ async function openConv(id, push = true) {
   W.current = id;
   W.diff = null;
   W.attachments = [];
+  W.editing = null;
   W.stick = true;
   store.set(currentKey(), id);
   W.drawer = false;
@@ -535,6 +542,7 @@ function newConversation() {
   W.current = null;
   W.conv = null;
   W.attachments = [];
+  W.editing = null;
   store.set(currentKey(), null);
   W.drawer = false;
   const def = defaultProfile();
@@ -542,6 +550,13 @@ function newConversation() {
   render();
   void loadModels(W.newForm.profileId);
   $('#ws-input')?.focus();
+}
+
+/** The open conversation is no longer there. Settings, say, stay open. */
+function convGone() {
+  if (W.view === 'chat') return newConversation();
+  W.current = W.conv = W.editing = null;
+  store.set(currentKey(), null);
 }
 
 function defaultProfile() {
@@ -601,9 +616,16 @@ async function resync(everything = false) {
     await loadList();
     const id = W.current;
     if (id) {
-      const v = await hapi(`/api/ws/conversations/${id}`);
+      const v = await hapi(`/api/ws/conversations/${id}`).catch((e) => {
+        if (e.status !== 404) throw e;
+        return undefined; // deleted, or not in the backup that was restored
+      });
       if (!same() || W.current !== id) return;
-      showConv(v);
+      if (!v) convGone();
+      else {
+        showConv(v);
+        checkEditing();
+      }
     }
   } catch {
     /* the stream retries */
@@ -654,8 +676,14 @@ function onEvent(e, again = false) {
     }
     case 'conversation.deleted':
       W.list = W.list.filter((c) => c.id !== e.conversationId);
-      if (W.current === e.conversationId) newConversation();
+      if (W.current === e.conversationId) convGone();
       renderSide();
+      break;
+    case 'conversation.rewritten': // it went back: messages are gone, or others are there instead
+      if (mine) void refreshConv();
+      break;
+    case 'workspace.restored':
+      void resync();
       break;
     case 'message.created':
       if (mine && !W.conv.messages.some((m) => m.id === e.message.id)) {
@@ -716,6 +744,7 @@ function onEvent(e, again = false) {
       renderSide();
       if (W.conv) {
         W.conv.running = !!runOf(W.conv.conversation.id);
+        $('#ws-msgs')?.classList.toggle('running', W.conv.running);
         renderComposerBar();
       }
       break;
@@ -793,16 +822,28 @@ function onEvent(e, again = false) {
 
 let importedTimer;
 let refreshing = false;
+let refreshAgain = false;
 async function refreshConv() {
-  if (refreshing || !W.current) return;
+  if (!W.current) return;
+  refreshAgain = true; // also when one is on its way: that may have been read before the change
+  if (refreshing) return;
   refreshing = true;
-  const same = sameHost();
-  const id = W.current;
   try {
-    const v = await hapi(`/api/ws/conversations/${id}`);
-    if (!same() || W.current !== id) return;
-    showConv(v);
-    renderMessages();
+    while (refreshAgain) {
+      refreshAgain = false;
+      const same = sameHost();
+      const id = W.current;
+      const v = id && (await hapi(`/api/ws/conversations/${id}`));
+      if (!v || !same() || W.current !== id) continue;
+      showConv(v);
+      checkEditing();
+      renderMessages();
+      renderHeaderOnly();
+      renderComposerBar();
+      renderPanel();
+    }
+  } catch {
+    /* the stream brings it up to date once it is connected again */
   } finally {
     refreshing = false;
   }
@@ -986,13 +1027,15 @@ function drawMain(el) {
   } else if (W.view === 'import') {
     if (!W.local) void loadLocal();
     el.innerHTML = topBar(tr('Import conversations')) + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
-  } else if (W.view === 'settings') el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
-  else if (W.conv) {
+  } else if (W.view === 'settings') {
+    if (W.admin && !W.backups) void loadBackups();
+    el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
+  } else if (W.conv) {
     const prev = $('#ws-msgs');
     const keep = prev && W.current === prev.dataset.conv ? prev.scrollTop : null;
     el.innerHTML = T`<header class="ws-chat-hdr" id="ws-chat-hdr">${chatHeaderHtml()}</header>
       <div class="ws-host-note" id="ws-host-note" role="status" ${hostNoteHtml() ? '' : 'hidden'}>${hostNoteHtml()}</div>
-      <div class="ws-msgs" id="ws-msgs" tabindex="-1" data-conv="${esc(W.conv.conversation.id)}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map(messageHtml).join('') || emptyConvHtml()}</div>
+      <div class="ws-msgs ${runOf(W.conv.conversation.id) ? 'running' : ''}" id="ws-msgs" tabindex="-1" data-conv="${esc(W.conv.conversation.id)}"><div class="ws-msgs-inner" id="ws-msgs-inner">${W.conv.messages.map((m) => messageHtml(m)).join('') || emptyConvHtml()}</div>
         <div class="ws-jumps"><button class="ws-jump" id="ws-ask-jump" data-w="ask-show" hidden><span class="ws-dot wait"></span> To the question</button><button class="ws-jump" id="ws-jump" data-w="jump" hidden>${ICON.down} Latest</button></div></div>
       ${composerHtml()}`;
     hydrate();
@@ -1008,7 +1051,7 @@ function drawMain(el) {
   }
   const input = $('#ws-input');
   if (input) {
-    input.value = store.get(draftKey(), '');
+    input.value = W.editing?.text ?? store.get(draftKey(), '');
     autosize(input);
   }
 }
@@ -1067,7 +1110,8 @@ function emptyConvHtml() {
   return T`<div class="ws-empty"><p>Say something to start.</p></div>`;
 }
 
-function messageHtml(m) {
+/** `old`: from an earlier version, only to look at. */
+function messageHtml(m, old = false) {
   const p = profileById(m.profileId);
   const lastAssistant = [...W.conv.messages].reverse().find((x) => x.role === 'assistant');
   let meta;
@@ -1080,26 +1124,43 @@ function messageHtml(m) {
     meta = `${logo(pid)}<span>${esc(p?.displayName ?? PROVIDER_NAME[pid] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}${m.effort ? ` · ${esc(levelName(m.effort))}` : ''}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
   } else meta = '';
   const status = m.status === 'streaming' ? T`<span class="ws-typing" aria-label="Writing">●●●</span>` : m.status === 'interrupted' ? T`<span class="ws-tag">Interrupted</span>` : m.status === 'error' ? T`<span class="ws-tag bad">Failed</span>` : '';
-  const body = m.content.map((b, i) => blockHtml(m, b, i)).join('');
+  const body = m.content.map((b, i) => blockHtml(m, b, i, old)).join('');
   const canRetry = m.role === 'assistant' && m.id === lastAssistant?.id && (m.status === 'error' || m.status === 'interrupted') && !runOf(m.conversationId);
   const web = m.content.find((b) => b.type === 'web_prompt');
+  const canEdit = m.role === 'user' && canRewrite() && !wasAdded(m);
+  const canAnswer = m.role === 'assistant' && m.id === lastAssistant?.id && m.status === 'complete' && !web && canRewrite() && !W.conv.messages.some((x) => x.seq > m.seq && (x.role === 'user' ? !wasAdded(x) : x.content.some((b) => b.type === 'handoff')));
+  const versions = Number(m.versions) || 0;
   const actions =
-    m.role === 'event' || web?.state === 'waiting'
+    old || m.role === 'event' || web?.state === 'waiting'
       ? ''
       : T`<div class="ws-msg-actions">
           <button class="ws-mini" data-w="copy-msg" data-id="${esc(m.id)}">Copy</button>
           ${web && !W.webOpen.has(m.id) ? T`<button class="ws-mini" data-w="web-again" data-id="${esc(m.id)}">Replace the answer</button>` : ''}
           ${m.role === 'user' ? T`<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
+          ${canEdit ? T`<button class="ws-mini ws-idle" data-w="edit" data-id="${esc(m.id)}" title="Change this message and send it again">Edit</button>` : ''}
           ${canRetry ? T`<button class="ws-mini" data-w="retry">Retry</button>` : ''}
+          ${canAnswer ? T`<button class="ws-mini ws-idle" data-w="again" data-id="${esc(m.id)}" title="Ask for another answer to the same message">Answer again</button>` : ''}
+          ${versions ? `<button class="ws-mini on" data-w="versions" data-id="${esc(m.id)}">${versions === 1 ? tr('1 earlier version') : T`${versions} earlier versions`}</button>` : ''}
         </div>`;
-  return `<article class="ws-msg r-${esc(m.role)}" data-mid="${esc(m.id)}" aria-label="${m.role === 'user' ? tr('You') : m.role === 'assistant' ? tr('Reply') : tr('Event')}">
+  return `<article class="ws-msg r-${esc(m.role)} ${W.editing?.id === m.id ? 'editing' : ''}" data-mid="${esc(m.id)}" aria-label="${m.role === 'user' ? tr('You') : m.role === 'assistant' ? tr('Reply') : tr('Event')}">
     ${meta ? `<div class="ws-msg-meta">${meta}<span class="ws-time" title="${new Date(m.createdAt).toLocaleString(LOCALE)}">${clock(m.createdAt)}</span>${status}</div>` : ''}
     <div class="ws-msg-body">${body || (m.status === 'streaming' ? '' : '')}</div>
     ${actions}
   </article>`;
 }
 
-function blockHtml(m, b, i) {
+/** Is that computer's version new enough for going back in a conversation? While a reply runs, the styles hide the buttons. */
+const canRewrite = () => W.boot.keepFiles !== undefined && !needsImportProfile();
+/** Sent to a reply that was being written, so it belongs to the message before it. */
+const wasAdded = (m) => m.content.some((b) => b.type === 'notice' && b.text === 'Added while the agent was working.');
+
+/** The first change to files after a message, if nothing was put back since. */
+function filesAfter(seq) {
+  const blocks = W.conv.messages.filter((m) => m.seq >= seq).flatMap((m) => m.content.filter((b) => b.type === 'files'));
+  return blocks.some((b) => b.undid) ? undefined : blocks[0];
+}
+
+function blockHtml(m, b, i, old = false) {
   const attrs = `data-bi="${i}"`;
   switch (b.type) {
     case 'text':
@@ -1109,7 +1170,9 @@ function blockHtml(m, b, i) {
     case 'image':
       return `<figure class="ws-img" ${attrs}><img data-att="${esc(b.attachmentId)}" alt="${esc(b.name ?? tr('Attached image'))}"></figure>`;
     case 'attachment':
-      return T`<div class="ws-notice" ${attrs}>Attachment: ${esc(b.name)}</div>`;
+      return attachmentHtml(b, attrs);
+    case 'files':
+      return changesHtml(b, attrs, !old);
     case 'tool_call': {
       const st = { running: tr('Running'), completed: tr('Done'), failed: tr('Failed'), declined: tr('Declined') }[b.status] ?? esc(b.status);
       const open = b.status === 'running' ? 'open' : '';
@@ -1136,7 +1199,7 @@ function blockHtml(m, b, i) {
     case 'question':
       return askHtml(b, attrs, { draft: askDraft(b), ended: m.status !== 'streaming', who: PROVIDER_NAME[m.providerId] ?? tr('The agent'), by: (x) => (x === 'PC' ? tr('PC') : x) });
     case 'web_prompt':
-      return webPromptHtml(m, b, attrs);
+      return old ? '' : webPromptHtml(m, b, attrs);
     case 'error':
       return `<div class="ws-error" ${attrs} role="alert"><strong>${b.code === 'limit_reached' ? tr('Usage limit') : b.code === 'auth' ? tr('Sign-in problem') : tr('Error')}</strong> ${esc(fromPC(b.message))}</div>`;
     case 'notice':
@@ -1261,7 +1324,7 @@ function hydrate(root = document) {
 function renderMessages() {
   const inner = $('#ws-msgs-inner');
   if (!inner || !W.conv) return;
-  inner.innerHTML = W.conv.messages.map(messageHtml).join('') || emptyConvHtml();
+  inner.innerHTML = W.conv.messages.map((m) => messageHtml(m)).join('') || emptyConvHtml();
   hydrate(inner);
   afterContent();
 }
@@ -1376,6 +1439,7 @@ function composerHtml(isNew = false) {
   const name = p?.displayName ?? tr('the assistant');
   return T`<form class="ws-composer" id="ws-composer" data-w-form="send">
     <div id="ws-line-limits" class="ws-line-limits">${lineLimitsHtml()}</div>
+    <div id="ws-editing">${editingHtml()}</div>
     <div class="ws-attach-list" id="ws-attach-list">${attachHtml()}</div>
     <label class="ws-sr" for="ws-input">Message</label>
     <textarea id="ws-input" rows="1" placeholder="Message ${esc(name)}…" aria-describedby="ws-hint"></textarea>
@@ -1392,6 +1456,70 @@ function levelOptions(levels, effort, line = (x) => x) {
     .join('')}`;
 }
 
+/** Above the message box while an earlier message is being changed. */
+function editingHtml() {
+  const target = W.editing && W.conv?.messages.find((m) => m.id === W.editing.id);
+  if (!target) return '';
+  const later = W.conv.messages.filter((m) => m.seq > target.seq);
+  const moved = later.some((m) => m.content.some((b) => b.type === 'handoff')) && target.profileId !== W.conv.conversation.activeProfileId && profileById(target.profileId);
+  const files = filesAfter(target.seq);
+  return T`<div class="ws-editing"><div><div><strong>Changing an earlier message.</strong> What came after it is replaced by the new answer. You can go back to it later.</div>
+      ${moved ? T`<div>It goes to ${esc(moved.displayName)} again, as it did then.</div>` : ''}
+      ${files ? T`<div>The files that were changed after it stay as they are now. <button type="button" class="ws-link" data-w="undo" data-id="${esc(files.id)}" data-since="1">Put them back first…</button></div>` : ''}</div>
+    <button type="button" class="ws-btn sm" data-w="edit-cancel">Cancel</button></div>`;
+}
+
+function renderEditing() {
+  const el = $('#ws-editing');
+  if (el) el.innerHTML = editingHtml();
+  const list = $('#ws-attach-list');
+  if (list) list.innerHTML = attachHtml();
+  $$('.ws-msg.editing').forEach((x) => x.classList.remove('editing'));
+  if (W.editing) $(`[data-mid="${W.editing.id}"]`)?.classList.add('editing');
+}
+
+function startEdit(id) {
+  const m = W.conv.messages.find((x) => x.id === id);
+  if (!m) return;
+  const names = { image: tr('Image'), attachment: tr('File') };
+  W.editing = { id, text: m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n\n'), before: W.editing?.before ?? W.attachments };
+  W.attachments = m.content.filter((b) => b.type in names).map((b) => ({ id: b.attachmentId, name: b.name ?? names[b.type] }));
+  renderEditing();
+  renderComposerBar();
+  const input = $('#ws-input');
+  input.value = W.editing.text;
+  autosize(input);
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+/** Leaves the change of an earlier message; what was being written before is there again. */
+function endEdit() {
+  if (!W.editing) return;
+  W.attachments = W.editing.before.filter((a) => a.id || a.uploading);
+  W.editing = null;
+  renderEditing();
+  renderComposerBar();
+  const input = $('#ws-input');
+  if (!input) return;
+  input.value = store.get(draftKey(), '');
+  autosize(input);
+}
+
+/** The message that is being changed can disappear, when the conversation goes back on another device. */
+function checkEditing() {
+  if (!W.editing || W.sending) return;
+  if (W.conv.messages.some((m) => m.id === W.editing.id)) return renderEditing();
+  const { text } = W.editing;
+  endEdit();
+  if (!store.get(draftKey())) {
+    store.set(draftKey(), text); // what was typed is not lost
+    const input = $('#ws-input');
+    if (input) input.value = text;
+  }
+  toast(tr('That message is no longer here.'), 'warn');
+}
+
 function composerBarHtml(isNew = false) {
   if (needsImportProfile()) return T`<span class="ws-muted ws-small ws-grow">Review what to share before continuing.</span>
     <button type="button" class="ws-btn primary" data-w="switch">Choose a profile</button>`;
@@ -1402,7 +1530,6 @@ function composerBarHtml(isNew = false) {
   const models = W.models.get(pid) ?? [];
   const { model, effort } = chosenLevel(models, c ? c.model : W.newForm.model, c ? c.effort : W.newForm.effort);
   const levels = levelsOf(models, model);
-  const canImg = p?.capabilities?.images;
   const status = W.statuses.get(pid);
   const warn = !p
     ? tr('Add or choose a profile first.')
@@ -1414,7 +1541,7 @@ function composerBarHtml(isNew = false) {
           ? fromPC(status.problem)
           : '';
   return T`
-    ${canImg ? T`<button type="button" class="ws-icon-btn" data-w="attach" aria-label="Attach an image">${ICON.clip}</button><input type="file" id="ws-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>` : ''}
+    ${takesAny(p) ? T`<button type="button" class="ws-icon-btn" data-w="attach" title="Attach files" aria-label="Attach files">${ICON.clip}</button><input type="file" id="ws-file" accept="${accepted(p)}" multiple hidden>` : ''}
     ${WEB_APP[p?.providerId] ? T`<span class="ws-muted ws-small ws-web-note">You send it in ${WEB_APP[p.providerId].name} and choose the model there.</span>` : T`<label class="ws-sr" for="ws-model">Model</label>
     <select id="ws-model" class="ws-select sm" data-w-change="${isNew ? 'new-model' : 'model'}" ${!p ? 'disabled' : ''}>
       <option value="">${p ? tr('Default model') : '—'}</option>
@@ -1426,7 +1553,7 @@ function composerBarHtml(isNew = false) {
     ${warn ? `<span class="ws-warn-text" title="${esc(warn)}">${esc(warn)}</span>` : T`<span class="ws-grow"></span>`}
     ${running
       ? T`${p?.capabilities?.steer ? T`<button type="button" class="ws-btn" data-w="steer" title="Send this to the running turn">Add to turn</button>` : ''}<button type="button" class="ws-btn danger" data-w="stop" title="Stop (Esc)">Stop</button>`
-      : T`<button type="submit" class="ws-btn primary" ${!p ? 'disabled' : ''}>Send</button>`}`;
+      : `<button type="submit" class="ws-btn primary" ${!p ? 'disabled' : ''}>${W.editing ? tr('Send again') : tr('Send')}</button>`}`;
 }
 
 function renderComposerBar() {
@@ -1454,7 +1581,7 @@ async function send() {
   const input = $('#ws-input');
   const text = input.value.trim();
   if (!text) return;
-  if (W.attachments.some((a) => a.uploading)) return toast(tr('Wait for the image to finish uploading.'), 'warn');
+  if (W.attachments.some((a) => a.uploading)) return toast(tr('Wait for the file to finish uploading.'), 'warn');
   if (W.sending) return;
   if (W.unsure.some((u) => u.conv === W.current && u.text === text)) {
     await recheck();
@@ -1484,6 +1611,12 @@ async function send() {
         render();
       }
     }
+    if (W.editing) {
+      await api(at(`/api/ws/conversations/${id}/messages/${W.editing.id}/edit`, key), { method: 'POST', body: { text, attachmentIds } });
+      if (!same() || W.current !== id) return;
+      endEdit();
+      return scrollToEnd(true);
+    }
     try {
       await api(at(`/api/ws/conversations/${id}/messages`, key), { method: 'POST', body: { text, attachmentIds } });
     } catch (e) {
@@ -1510,18 +1643,18 @@ async function send() {
 }
 
 async function attachFiles(files) {
+  const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
+  const list = () => $('#ws-attach-list') && ($('#ws-attach-list').innerHTML = attachHtml());
   for (const file of files) {
-    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-      toast(T`${file.name}: attach PNG, JPEG, GIF or WebP images.`, 'error');
-      continue;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      toast(T`${file.name} is larger than 10 MB.`, 'error');
+    if (W.attachments.length >= MAX_FILES) return toast(T`At most ${MAX_FILES} files fit in one message.`, 'warn');
+    const no = refusal(p, file);
+    if (no) {
+      toast(no, 'error');
       continue;
     }
     const entry = { name: file.name, uploading: true };
     W.attachments.push(entry);
-    $('#ws-attach-list').innerHTML = attachHtml();
+    list();
     try {
       const cid = W.conv?.conversation.id;
       const r = await upload(at(`/api/ws/attachments?name=${encodeURIComponent(file.name)}${cid ? `&conversationId=${cid}` : ''}`), file);
@@ -1531,7 +1664,7 @@ async function attachFiles(files) {
       W.attachments = W.attachments.filter((a) => a !== entry);
       fail(e);
     }
-    $('#ws-attach-list').innerHTML = attachHtml();
+    list();
   }
 }
 
@@ -1628,7 +1761,7 @@ function panelBody() {
     const models = W.models.get(c.activeProfileId) ?? [];
     const sel = chosenLevel(models, c.model, c.effort);
     const levels = levelsOf(models, sel.model);
-    const capList = Object.entries(CAPS).map(([k, label]) => `<span class="ws-cap ${caps[k] ? 'yes' : 'no'}">${label}</span>`).join('');
+    const capList = Object.entries(CAPS).map(([k, label]) => `<span class="ws-cap ${caps[k] && caps[k] !== 'none' ? 'yes' : 'no'}">${label}</span>`).join('');
     return T`<dl class="ws-dl">
       ${multi() ? T`<dt>Runs on</dt><dd>${esc(hostName())}</dd>` : ''}
       <dt>Profile</dt><dd>${p ? `${logo(p.providerId)} ${esc(p.displayName)}` : '—'}</dd>
@@ -1651,8 +1784,9 @@ function panelBody() {
       void loadDiff();
       return T`<p class="ws-muted">Loading…</p>`;
     }
-    if (!d.repo) return T`<p class="ws-muted">${esc(c.workingDir)} is not a git repository, so changes can’t be listed.</p>${W.liveDiff ? diffHtml(W.liveDiff) : ''}`;
-    return T`<div class="ws-row"><span class="ws-muted ws-small">${esc(d.branch ?? '')} ${d.head ? `@ ${esc(d.head)}` : ''}</span><span class="ws-grow"></span><button class="ws-btn sm" data-w="diff-refresh">Refresh</button></div>
+    const cannot = undoProblemHtml(d.undoProblem);
+    if (!d.repo) return T`${cannot}<p class="ws-muted">${esc(c.workingDir)} is not a git repository, so changes can’t be listed.</p>${W.liveDiff ? diffHtml(W.liveDiff) : ''}`;
+    return T`${cannot}<div class="ws-row"><span class="ws-muted ws-small">${esc(d.branch ?? '')} ${d.head ? `@ ${esc(d.head)}` : ''}</span><span class="ws-grow"></span><button class="ws-btn sm" data-w="diff-refresh">Refresh</button></div>
       ${d.changes.length ? `<ul class="ws-files">${d.changes.map((f) => `<li><span class="ws-fst">${esc(f.status)}</span> <code>${esc(f.path)}</code></li>`).join('')}</ul>` : T`<p class="ws-muted">No uncommitted changes.</p>`}
       ${d.diff ? diffHtml(d.diff) : ''}${d.truncated ? T`<p class="ws-muted ws-small">The diff is too long to show in full.</p>` : ''}`;
   }
@@ -1682,16 +1816,6 @@ function pinsHtml() {
   return T`<div class="ws-task"><h4>Always keep in mind</h4>
     ${pins.length ? `<ul class="ws-pins">${pins.map((x) => T`<li><span>${esc(x.text)}</span><button class="ws-mini" data-w="pin-remove" data-id="${esc(x.id)}" aria-label="Remove: ${esc(x.text.slice(0, 60))}">Remove</button></li>`).join('')}</ul>` : T`<p class="ws-muted ws-small">Requirements you add here go along, word for word, whenever this conversation is handed to another model or computer.</p>`}
     <button class="ws-btn sm" data-w="pin-text">Add a requirement…</button></div>`;
-}
-
-function diffHtml(diff) {
-  const lines = diff.split('\n').slice(0, 4000);
-  return `<pre class="ws-diff">${lines
-    .map((l) => {
-      const cls = l.startsWith('+++') || l.startsWith('---') ? 'f' : l.startsWith('@@') ? 'h' : l.startsWith('+') ? 'a' : l.startsWith('-') ? 'd' : l.startsWith('diff ') ? 'f' : '';
-      return `<span class="${cls}">${esc(l)}</span>`;
-    })
-    .join('\n')}</pre>`;
 }
 
 async function loadDiff() {
@@ -2107,6 +2231,10 @@ function settingsHtml() {
     <section class="ws-section"><div class="ws-section-h"><h2>Notifications</h2></div>
       <p class="ws-small">On the iPhone app, approvals, finished replies and usage limits arrive as push notifications. Turn them on in <button class="ws-link" data-w="monitor">Monitor → Settings</button> (the “Workspace” category is on unless you turn it off).</p>
     </section>
+    ${W.admin ? T`<section class="ws-section"><div class="ws-section-h"><h2>Files that agents change</h2></div>
+      <label class="ws-check"><input type="checkbox" data-w-change="keep-files" ${W.boot.keepFiles ? 'checked' : ''}> <span>Keep a copy of the files as they were before each reply in agent mode, so you can put them back.<span class="ws-muted ws-small ws-block">The copies stay on this PC, next to the conversations, for 30 days. Files that Git ignores and files over 10 MB are left out.</span></span></label>
+    </section>
+    <section class="ws-section"><div class="ws-section-h"><h2>Backup and restore</h2></div><div id="ws-backups">${backupsHtml(W.backups)}</div></section>` : ''}
     <section class="ws-section"><div class="ws-section-h"><h2>Keyboard</h2></div>${shortcutsHtml()}</section>
     <section class="ws-section"><div class="ws-section-h"><h2>About</h2></div>
       <p class="ws-small">${W.hostId ? T`You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? T` <strong>This copy runs in dry-run mode.</strong>` : ''}</p>
@@ -2174,6 +2302,7 @@ function renderModal() {
   const el = $('#ws-modal');
   if (!el) return;
   const m = W.modal;
+  if (m?.type === 'undo') m.open = $('.ws-undo-diff', el)?.open ?? m.open;
   if (!m) {
     el.innerHTML = '';
     return;
@@ -2204,9 +2333,152 @@ function renderModal() {
       <form class="ws-form" data-w-form="text">${m.long ? `<textarea name="value" class="ws-textarea" rows="4" maxlength="2000" required autofocus aria-labelledby="ws-modal-title">${esc(m.value ?? '')}</textarea>` : `<input name="value" class="ws-input" maxlength="60" required autofocus aria-labelledby="ws-modal-title" value="${esc(m.value ?? '')}">`}
       <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${esc(m.ok ?? tr('Save'))}</button></div></form>`;
   }
+  else if (m.type === 'file') body = textFileModal(m);
+  else if (m.type === 'undo') body = undoModal(m);
+  else if (m.type === 'versions') body = versionsModal(m);
+  else if (m.type === 'backup') body = restoreModal(m);
+  else if (m.type === 'again') body = T`<h2 id="ws-modal-title">Answer again?</h2><p>This reply changed files. They stay as they are now, and the new answer starts from them. To begin where this reply began, put them back first.</p>
+      <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn" data-w="undo" data-id="${esc(m.files)}" data-since="1">Put back…</button><button class="ws-btn primary" data-w="again-go" data-id="${esc(m.id)}" autofocus>Answer again</button></div>`;
   else if (m.type === 'profile') body = profileModalHtml(m);
   else if (m.type === 'keys') body = T`<h2 id="ws-modal-title">Keyboard shortcuts</h2>${shortcutsHtml()}<div class="ws-modal-actions"><button class="ws-btn primary" data-w="modal-close">Close</button></div>`;
+  const top = el.dataset.type === m.type ? ($('.ws-modal', el)?.scrollTop ?? 0) : 0; // drawn again: it stays where it was scrolled to
+  el.dataset.type = m.type;
   el.innerHTML = `<div class="ws-backdrop" data-w="modal-close"></div><div class="ws-modal ${m.type === 'menu' ? 'menu' : ''}" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">${body}</div>`;
+  $('.ws-modal', el).scrollTop = top;
+  if (m.type === 'versions') hydrate(el);
+}
+
+// ------------------------------------------------------------------ files, earlier versions, backups
+
+async function openFile(id, name, isText) {
+  const path = at(`/api/ws/attachments/${id}`);
+  if (!isText) return act(() => download(path, name || tr('File')));
+  const m = { type: 'file', id, name };
+  openModal(m);
+  try {
+    m.text = await fetchText(path);
+  } catch (e) {
+    fail(e);
+    if (W.modal === m) closeModal();
+  }
+  if (W.modal === m) renderModal();
+}
+
+function openUndo(id, since) {
+  const m = { type: 'undo', conv: W.conv.conversation.id, id, since, data: null, picked: new Set(), open: false };
+  openModal(m);
+  return loadUndo(m);
+}
+
+async function loadUndo(m) {
+  m.data = m.error = null;
+  if (W.modal === m) renderModal();
+  const { since } = m;
+  try {
+    const data = await hapi(`/api/ws/conversations/${m.conv}/files/${m.id}${since ? '?since=1' : ''}`);
+    if (m.since !== since) return; // another choice in the meantime
+    m.data = data;
+    m.picked = readyFiles(data);
+  } catch (e) {
+    m.error = e.message;
+  }
+  if (W.modal === m) renderModal();
+}
+
+async function undoGo(m, el) {
+  const files = m.data.files.filter((f) => m.picked.has(f.path)).map(({ path, state }) => ({ path, state }));
+  await act(async () => {
+    try {
+      await hapi(`/api/ws/conversations/${m.conv}/files/${m.id}/undo`, { method: 'POST', body: { files, since: m.since } });
+    } catch (e) {
+      if (e.code === 'moved_on') void loadUndo(m);
+      throw e;
+    }
+    if (W.modal === m) closeModal();
+    W.diff = null;
+    if (W.panelOpen && W.panel === 'changes') renderPanel();
+    if (W.editing) renderEditing();
+    toast(files.length === 1 ? tr('1 file put back.') : T`${files.length} files put back.`);
+  }, el);
+}
+
+async function answerAgain(id, el) {
+  await act(async () => {
+    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/messages/${id}/regenerate`, { method: 'POST', body: {} });
+    if (W.modal?.type === 'again') closeModal();
+    scrollToEnd(true);
+  }, el);
+}
+
+async function openVersions(id) {
+  const m = { type: 'versions', conv: W.conv.conversation.id, id, list: null, at: 0 };
+  openModal(m);
+  try {
+    m.list = (await hapi(`/api/ws/conversations/${m.conv}/messages/${id}/versions`)).versions.reverse();
+  } catch (e) {
+    fail(e);
+    if (W.modal === m) closeModal();
+  }
+  if (W.modal === m) renderModal();
+}
+
+function versionsModal(m) {
+  const v = m.list?.[m.at];
+  return T`<h2 id="ws-modal-title">Earlier versions</h2>
+    ${!m.list ? T`<p class="ws-muted">Loading…</p>` : v ? T`${m.list.length > 1 ? T`<div class="ws-field"><label class="ws-label" for="ws-version">Replaced</label><select id="ws-version" class="ws-select" data-w-change="version">${m.list.map((x, i) => `<option value="${i}" ${i === m.at ? 'selected' : ''}>${esc(clock(x.createdAt))}</option>`).join('')}</select></div>` : T`<p class="ws-muted ws-small">Replaced ${esc(clock(v.createdAt))}</p>`}
+      <div class="ws-version">${v.messages.map((x) => messageHtml(x, true)).join('')}</div>
+      <p class="ws-muted ws-small">The conversation goes on from the end of the version you choose. What is there now is kept as a version too. Files are not changed.</p>` : T`<p>That version is no longer here.</p>`}
+    <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Close</button>${v ? T`<button class="ws-btn primary" data-w="version-go" ${runOf(m.conv) ? 'disabled title="' + esc(tr('A reply is still running. Stop it first.')) + '"' : ''}>Go back to this version</button>` : ''}</div>`;
+}
+
+async function loadBackups() {
+  let B;
+  try {
+    const r = await api('/api/ws/backups');
+    B = { list: r.backups, folder: r.folder, auto: r.auto };
+  } catch (e) {
+    B = { list: [], error: e.message };
+  }
+  W.backups = { ...B, busy: W.backups?.busy };
+  paintBackups();
+}
+
+function paintBackups() {
+  const el = $('#ws-backups');
+  if (el) el.innerHTML = backupsHtml(W.backups);
+}
+
+async function busyWithBackup(text, fn) {
+  if (W.backups?.busy) return;
+  W.backups = { ...W.backups, busy: text };
+  paintBackups();
+  await act(fn);
+  if (W.backups) W.backups.busy = '';
+  await loadBackups();
+}
+
+function openRestore(name, preview) {
+  const m = { type: 'backup', name, preview: null, mode: '' };
+  const show = (p) => {
+    m.preview = p;
+    m.mode = p.missing ? 'add' : '';
+    if (W.modal === m) renderModal();
+  };
+  openModal(m);
+  if (preview) return show(preview);
+  return api(`/api/ws/backups/${name}/preview`).then(show, (e) => {
+    fail(e);
+    if (W.modal === m) closeModal();
+  });
+}
+
+async function restoreGo(m, el) {
+  await act(async () => {
+    const r = await api(`/api/ws/backups/${m.name}/restore`, { method: 'POST', body: { mode: m.mode, confirm: true } });
+    if (W.modal === m) closeModal();
+    toast(m.mode === 'replace' ? tr('The conversations are as they were in the backup.') : r.conversations === 1 ? tr('1 conversation came back.') : T`${r.conversations} conversations came back.`);
+    await loadBackups();
+  }, el);
 }
 
 function switchLevelHtml(m) {
@@ -2685,6 +2957,65 @@ document.addEventListener('click', async (e) => {
       if (m) renderMessageInPlace(m);
       break;
     }
+    case 'edit':
+      startEdit(d.id);
+      break;
+    case 'edit-cancel':
+      endEdit();
+      break;
+    case 'again': {
+      const files = filesAfter(W.conv.messages.find((x) => x.id === d.id)?.seq ?? Infinity);
+      if (files) openModal({ type: 'again', id: d.id, files: files.id });
+      else await answerAgain(d.id, el);
+      break;
+    }
+    case 'again-go':
+      await answerAgain(d.id, el);
+      break;
+    case 'versions':
+      await openVersions(d.id);
+      break;
+    case 'version-go': {
+      const m = W.modal;
+      await act(async () => {
+        await hapi(`/api/ws/conversations/${m.conv}/messages/${m.id}/versions/${m.list[m.at].id}`, { method: 'POST', body: {} });
+        if (W.modal === m) closeModal();
+      }, el);
+      break;
+    }
+    case 'open-file':
+      await openFile(d.id, d.name, !!d.text);
+      break;
+    case 'save-file':
+      await act(() => download(at(`/api/ws/attachments/${d.id}`), d.name || tr('File')), el);
+      break;
+    case 'undo':
+      await openUndo(d.id, !!d.since);
+      break;
+    case 'undo-go':
+      await undoGo(W.modal, el);
+      break;
+    case 'backup-now':
+      await busyWithBackup(tr('Backing up…'), async () => {
+        await api('/api/ws/backups', { method: 'POST', body: {} });
+        toast(tr('Backed up.'));
+      });
+      break;
+    case 'backup-pick':
+      $('#ws-backup-file')?.click();
+      break;
+    case 'backup-open':
+      await openRestore(d.name);
+      break;
+    case 'backup-delete':
+      openModal({ type: 'confirm', title: tr('Delete this backup?'), text: tr('The file is deleted from this PC. Conversations are not affected.'), ok: tr('Delete'), danger: true, onOk: async () => {
+        await api(`/api/ws/backups/${d.name}`, { method: 'DELETE' });
+        await loadBackups();
+      } });
+      break;
+    case 'restore-go':
+      await restoreGo(W.modal, el);
+      break;
     case 'retry':
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/retry`, { method: 'POST', body: {} }), el);
       break;
@@ -2956,8 +3287,57 @@ document.addEventListener('change', async (e) => {
     el.value = '';
     return;
   }
+  if (el.id === 'ws-backup-file') {
+    const file = el.files[0];
+    el.value = '';
+    if (!file) return;
+    await busyWithBackup(tr('Opening the file…'), async () => {
+      const p = await upload('/api/ws/backups/upload', file, (f) => {
+        const said = $('#ws-backup-progress');
+        if (said) said.textContent = f < 1 ? T`Reading ${Math.round(f * 100)}%` : tr('Checking the backup…');
+      });
+      void openRestore(p.name, p);
+    });
+    return;
+  }
   if (!k) return;
   switch (k) {
+    case 'undo-file':
+      W.modal.picked[el.checked ? 'add' : 'delete'](el.dataset.path);
+      renderModal();
+      $(`#ws-modal [data-path="${CSS.escape(el.dataset.path)}"]`)?.focus({ preventScroll: true });
+      break;
+    case 'undo-all':
+      W.modal.picked = new Set(el.checked ? W.modal.data.files.filter((f) => f.state === 'ready' || f.state === 'later').map((f) => f.path) : []);
+      renderModal();
+      $('#ws-modal [data-w-change="undo-all"]')?.focus({ preventScroll: true });
+      break;
+    case 'undo-since':
+      W.modal.since = !!el.value;
+      await loadUndo(W.modal);
+      break;
+    case 'version':
+      W.modal.at = Number(el.value);
+      renderModal();
+      $('#ws-version')?.focus();
+      break;
+    case 'restore-mode':
+      W.modal.mode = el.value;
+      renderModal();
+      $(`#ws-modal [name="ws-restore"][value="${el.value}"]`)?.focus();
+      break;
+    case 'keep-files':
+    case 'auto-backup': {
+      const key = k === 'keep-files' ? 'keepFiles' : 'autoBackup';
+      const now = await act(() => api('/api/ws/settings', { method: 'PATCH', body: { [key]: el.checked } }));
+      if (!now) el.checked = !el.checked;
+      else {
+        W.boot.keepFiles = now.keepFiles;
+        if (W.backups) W.backups.auto = now.autoBackup;
+        toast(tr('Saved.'));
+      }
+      break;
+    }
     case 'local-pick':
       W.local.picked[el.checked ? 'add' : 'delete'](el.dataset.key);
       renderLocal();
@@ -3087,7 +3467,8 @@ document.addEventListener('input', (e) => {
   const el = e.target;
   if (el.id === 'ws-input') {
     autosize(el);
-    store.set(draftKey(), el.value);
+    if (W.editing) W.editing.text = el.value;
+    else store.set(draftKey(), el.value);
   } else if (el.dataset?.ask) {
     const b = findAsk(el.dataset.ask);
     if (b && W.askDrafts.has(b.id)) applyInput(b, W.askDrafts.get(b.id), el);
@@ -3173,6 +3554,7 @@ document.addEventListener('keydown', async (e) => {
       W.drawer = false;
       return render();
     }
+    if (W.editing) return endEdit();
     if ((document.activeElement?.id === 'ws-input' || !typing) && W.view === 'chat' && W.conv && runOf(W.conv.conversation.id)) {
       e.preventDefault();
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }));
@@ -3242,12 +3624,31 @@ document.addEventListener('paste', async (e) => {
   }
   if (e.target.id !== 'ws-input') return;
   if (needsImportProfile()) return;
-  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));
-  if (!files.length) return;
-  const p = profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
-  if (!p?.capabilities?.images) return toast(T`${p?.displayName ?? tr('This profile')} can’t take images.`, 'warn');
+  const files = [...(e.clipboardData?.files ?? [])];
+  // Copied from Word or a web page, there is a picture of the text next to it: then the text is meant.
+  if (!files.length || e.clipboardData.getData('text/plain')) return;
   e.preventDefault();
   await attachFiles(files);
+});
+
+// Files can be dropped anywhere on the conversation. Dropped elsewhere, they don't replace the page.
+const dropsFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
+const dropBox = () => (W.view === 'chat' && !W.modal && !needsImportProfile() && $('#ws-composer') ? $('#ws-main') : null);
+document.addEventListener('dragover', (e) => {
+  if (document.body.classList.contains('v-monitor') || !dropsFiles(e)) return;
+  e.preventDefault();
+  const box = dropBox()?.contains(e.target) ? dropBox() : null;
+  e.dataTransfer.dropEffect = box ? 'copy' : 'none';
+  $('#ws-main')?.classList.toggle('drop', !!box);
+});
+document.addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget) $('#ws-main')?.classList.remove('drop');
+});
+document.addEventListener('drop', async (e) => {
+  if (document.body.classList.contains('v-monitor') || !dropsFiles(e)) return;
+  e.preventDefault();
+  $('#ws-main')?.classList.remove('drop');
+  if (dropBox()?.contains(e.target)) await attachFiles([...e.dataTransfer.files]);
 });
 
 async function copy(text) {

@@ -13,7 +13,7 @@ const ITEM = 400;
 
 function textOf(m: Message): string {
   return m.content
-    .map((b) => (b.type === 'text' ? b.text : b.type === 'code' ? '```' + (b.language ?? '') + '\n' + b.code + '\n```' : b.type === 'question' ? questionText(b) : ''))
+    .map((b) => (b.type === 'text' ? b.text : b.type === 'code' ? '```' + (b.language ?? '') + '\n' + b.code + '\n```' : b.type === 'question' ? questionText(b) : b.type === 'attachment' || b.type === 'image' ? `[attached: ${b.name ?? 'image'}]` : ''))
     .filter(Boolean)
     .join('\n\n')
     .trim();

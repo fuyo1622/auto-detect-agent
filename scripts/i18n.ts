@@ -129,10 +129,11 @@ const NOT_SHOWN_FILES = new Set([
 const NOT_SHOWN_AFTER = /\blog\.(info|warn|error|debug)\((?:[^()]|\([^()]*\))*$|\bdescribe: $|\bfrom $|\bcase $|===? $|\b(import|spawn|Buffer\.from)\($|\bNAMES[^\n]*$/;
 const NOT_SHOWN_TEXT = [
   /^\$ErrorActionPreference|^@\(Get-CimInstance|^C:\\|^\n(\$ErrorActionPreference|foreach \()|^\/d \/c "/, // PowerShell and folders
-  /^(select|insert into|update|delete from) [a-z_]+/, // SQL
+  /^\(?(select|insert into|update|delete from|vacuum into|pragma|create (temp )?table|attach database|detach database|where) |^, conversation_id$/, // SQL
+  /^(new|deleted) file mode |^(\[“\{0\}” was attached here|pictures? \{0\}|the first \{0\}$|them, in order$| and others$)/, // in a diff, and for the models
   /^(Bearer |no-cache|private, |: ping |default-src |id: |event: )/, // headers and events
   /^(You are |---\nname: |This thread is driven |\(chat mode\), answer |When it runs with |Context from earlier |Pinned by the user|Limits the user set |Requirements \(from |Decisions made$|Completed work$|Failed attempts$|Where the last reply |Relevant files$|Test results$|## |You are being used |Answer conversationally |diff --git )/, // for the models
-  /^> |This is a local copy of an imported|^Exported from |\[(attached|file|image)[: ]|^# Created by /, // in exported or imported files
+  /^> |^put back$|^ and \{0\} more$|This is a local copy of an imported|^Exported from |\[(attached|file|image)[: ]|^# Created by /, // in exported or imported files
   /^(could not unpack |HTTP \{0\}$|Publish opencode on|Remove opencode's|initialize failed|account\/rateLimits|updateRegistry must|the version list|run ended$|Unknown run$|sessionId is missing| \(its access could not)/, // log and code
   /^(keeping the PC awake|could not keep the PC|PC may sleep again|retry: |select 1 from )/, // log, events, SQL
   /^agent-monitor host identity$|^Sign in: \{0\}$|^Claude \{0\}$|^ChatGPT \{0\}$|^in \{0\}$/, // signed text, a window title, plan names, a folder

@@ -20,6 +20,7 @@ import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import type { Capabilities, PermissionDecision, Profile, RateLimitSnapshot } from '../types.ts';
+import { claudeContent } from './claude-content.ts';
 import { listClaudeSessions, readClaudeSession } from './claude-local.ts';
 import type { LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type PermissionRequest, type RunInput, type RunResult } from './types.ts';
@@ -244,11 +245,15 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     const newId = sessionId && !input.fork ? undefined : crypto.randomUUID();
 
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+    // Pictures and PDFs only fit in a structured message.
+    const files = input.images.length + input.documents.length > 0;
+    if (files) args.push('--input-format', 'stream-json');
     const model = await this.modelFor(exe, input);
     if (model) args.push('--model', model);
     if (input.effort) args.push('--effort', input.effort);
     if (sessionId) args.push('--resume', sessionId);
     if (sessionId && input.fork) args.push('--fork-session');
+    if (sessionId && input.fork && input.forkAt) args.push('--resume-session-at', input.forkAt);
     if (newId) args.push('--session-id', newId);
 
     let token: string | undefined;
@@ -283,10 +288,12 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     env.MCP_TOOL_TIMEOUT = String(6 * 3600_000); // a permission prompt waits for the user, however long that takes
     const child = (this.o.spawn ?? defaultSpawn)(exe, args, { ...env, CLAUDE_CODE_ENTRYPOINT: env.CLAUDE_CODE_ENTRYPOINT ?? 'sdk-cli' }, input.cwd);
     child.stdin.on('error', () => {});
-    child.stdin.end(input.text);
+    child.stdin.end(files ? JSON.stringify({ type: 'user', message: { role: 'user', content: claudeContent(input) } }) + '\n' : input.text);
 
     // Until Claude Code has made the copy, it is still the user's own session that has to be copied.
     let native = input.fork ? undefined : (sessionId ?? newId);
+    /** The last message of the reply: a later turn can be started again from there. */
+    let last: string | undefined;
     let stderr = '';
     let buf = '';
     let sawResult = false;
@@ -336,6 +343,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         }
         case 'assistant': {
           if (m.parent_tool_use_id) break;
+          if (typeof m.uuid === 'string' && m.message?.model !== '<synthetic>') last = m.uuid;
           for (const b of m.message?.content ?? []) {
             if (b.type === 'text' && !streamedText && typeof b.text === 'string' && b.text) {
               // No partial messages arrived (older CLI): use the complete block.
@@ -369,7 +377,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         case 'result': {
           sawResult = true;
           const failure = redactText(String(m.result ?? (Array.isArray(m.errors) && m.errors.length ? m.errors.join('\n') : (m.subtype ?? 'Claude Code reported an error.'))));
-          if (m.is_error && (m.startup_failure_reason === 'resume_target_not_found' || /no conversation found|session .* not found/i.test(failure))) {
+          if (m.is_error && (m.startup_failure_reason === 'resume_target_not_found' || /no conversation found|session .* not found|no message found with/i.test(failure))) {
             lost = true; // nothing was sent; the engine starts a new session and says so
             break;
           }
@@ -430,7 +438,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
       emit({ type: 'error', message: why, code: 'exited', retryable: true });
       return { status: 'failed', nativeSessionId: native };
     }
-    return { status: errored ? 'failed' : 'completed', nativeSessionId: native };
+    return { status: errored ? 'failed' : 'completed', nativeSessionId: native, nativeRef: errored ? undefined : last };
   }
 
   private async ask(input: RunInput, tool: string, toolInputValue: Json, toolUseId?: string): Promise<PermissionAnswer> {

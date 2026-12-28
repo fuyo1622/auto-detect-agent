@@ -50,7 +50,23 @@ export interface RunImage {
   mime: string;
 }
 
-export interface RunInput {
+/** A PDF, for providers that read them (Capabilities.pdf is 'native'). */
+export interface RunDocument extends RunImage {
+  name: string;
+}
+
+/** What one message says: text files are part of the text already. */
+export interface RunContent {
+  text: string;
+  images: RunImage[];
+  documents: RunDocument[];
+}
+
+export interface HistoryTurn extends RunContent {
+  role: 'user' | 'assistant';
+}
+
+export interface RunInput extends RunContent {
   conversationId: string;
   profile: Profile;
   mode: Mode;
@@ -61,13 +77,14 @@ export interface RunInput {
   cwd: string;
   /** The user's message, with any handoff context already in front of it. */
   text: string;
-  images: RunImage[];
   /** For stateless providers: earlier turns of this session, oldest first. */
-  history: { role: 'user' | 'assistant'; text: string }[];
+  history: HistoryTurn[];
   /** The provider's session to continue, if there is one. */
   nativeSessionId?: string;
   /** That session is the user's own, from outside the workspace: continue a copy of it and leave it as it is. */
   fork?: boolean;
+  /** With `fork`: the copy ends at this point (a RunResult.nativeRef), as if nothing had followed it. */
+  forkAt?: string;
   signal: AbortSignal;
   emit: (e: AgentEvent) => void;
   requestPermission: (req: PermissionRequest) => Promise<PermissionDecision>;
@@ -80,6 +97,8 @@ export interface RunInput {
 export interface RunResult {
   status: 'completed' | 'interrupted' | 'failed';
   nativeSessionId?: string;
+  /** The provider's id for the end of this turn, if its sessions can be continued from there. */
+  nativeRef?: string;
   /** The native session could not be continued (deleted, unknown): the engine starts a new one with replayed context. */
   sessionLost?: boolean;
 }

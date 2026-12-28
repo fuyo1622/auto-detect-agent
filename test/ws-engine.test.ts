@@ -8,11 +8,13 @@ import { AdapterError, type AccountStatus, type AgentAdapter, type RunInput, typ
 import { openDb } from '../src/workspace/db.ts';
 import { buildReplay } from '../src/workspace/handoff.ts';
 import { Engine, EventBus, WorkspaceError, type NotifyPayload, type WsEvent } from '../src/workspace/engine.ts';
+import { FileKeeper } from '../src/workspace/keeper.ts';
 import { createProfile } from '../src/workspace/profiles.ts';
 import { PROVIDERS } from '../src/workspace/providers.ts';
 import { Repo } from '../src/workspace/repo.ts';
 import { SecretStore, type Protector } from '../src/workspace/secrets.ts';
 import type { Capabilities, Profile, ProviderId } from '../src/workspace/types.ts';
+import { pdf } from './fixtures/pdf.mjs';
 import { memoryLog, tempDir, waitFor } from './helpers.ts';
 
 type Script = (input: RunInput) => Promise<RunResult>;
@@ -75,6 +77,8 @@ function setup(t: test.TestContext, file = ':memory:') {
     log: memoryLog(),
     dataDir: path.join(dir, 'ws'),
     appDataDir: path.join(dir, 'appdata'),
+    pdfScript: path.join(import.meta.dirname, '..', 'scripts', 'pdf-pages.ps1'),
+    keeper: new FileKeeper({ dir: path.join(dir, 'ws', 'files'), log: memoryLog() }),
     notify: (n) => void notes.push(n),
     flushMs: 20,
   });
@@ -293,7 +297,7 @@ test('stateless providers get the session history, alternating and without faile
     await done(s.engine, conv.id);
   }
   const last = s.api.runs[2];
-  assert.deepEqual(last.history, [
+  assert.deepEqual(last.history.map(({ role, text }) => ({ role, text })), [
     { role: 'user', text: 'one' },
     { role: 'assistant', text: 'answer 1' },
   ]);
@@ -488,6 +492,7 @@ test('images are checked: real image bytes only, and only for providers that tak
   const a = s.engine.addAttachment(undefined, '..\\..\\evil.png', 'image/png', png);
   assert.equal(a.name, '.._.._evil.png');
   const claudeConv = s.engine.createConversation({ profileId: s.claudeProfile.id }, PC);
+  s.claude.caps = { ...s.claude.caps, images: false };
   await assert.rejects(s.engine.send(claudeConv.id, { text: 'look', attachmentIds: [a.id] }, PC), (e: any) => e.code === 'no_images');
   const codexConv = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
   await s.engine.send(codexConv.id, { text: 'look', attachmentIds: [a.id] }, PC);
@@ -552,4 +557,341 @@ test('a provider whose sessions keep their mode gets a new session, with the tex
   s.engine.setMode(conv.id, { mode: 'chat' }, PC);
   assert.equal((await say('Back')).nativeSessionId, undefined);
   assert.equal((await say('Again')).nativeSessionId, 'agy-4');
+});
+
+// ---------------------------------------------------------------- attached files
+
+test('text files go to every agent as text; a PDF as it is or as pictures of its pages; what can\u2019t be sent is refused', { skip: process.platform !== 'win32' }, async (t) => {
+  const s = setup(t);
+  const notes = s.engine.addAttachment(undefined, 'notes.txt', 'text/plain', Buffer.from('the note'));
+  const paper = s.engine.addAttachment(undefined, 'paper.pdf', 'application/pdf', pdf(['One', 'Two']));
+  const ids = [notes.id, paper.id];
+  const ask = async (profileId: string, attachmentIds = ids) => {
+    const c = s.engine.createConversation({ profileId }, PC);
+    // A file belongs to the conversation it was sent in: another one gets a file of its own.
+    s.repo.db.exec('update attachments set conversation_id = null');
+    const { userMessage } = await s.engine.send(c.id, { text: 'read these', attachmentIds }, PC);
+    await done(s.engine, c.id);
+    return { c, userMessage };
+  };
+  const { c, userMessage } = await ask(s.codexProfile.id);
+  assert.deepEqual(userMessage.content.map((b) => b.type), ['text', 'attachment', 'attachment']);
+  const x = s.codex.runs[0];
+  assert.match(x.text, /^read these\n\nAttached file \u201cnotes\.txt\u201d:\n\n```\nthe note\n```\n\nAttached PDF \u201cpaper\.pdf\u201d \(2 pages\): pictures 1 to 2 show them, in order\.$/);
+  assert.deepEqual([x.images.length, x.images[0].mime, x.documents.length], [2, 'image/jpeg', 0]);
+  await ask(s.claudeProfile.id);
+  const y = s.claude.runs[0];
+  assert.deepEqual([y.images.length, y.documents.map((d) => d.name)], [0, ['paper.pdf']]);
+  assert.match(y.text, /the note/);
+  assert.doesNotMatch(y.text, /paper/);
+
+  s.claude.caps = { ...s.claude.caps, pdf: 'none' };
+  await assert.rejects(ask(s.claudeProfile.id), (e: any) => e.code === 'no_pdf');
+  const long = (n: number) => s.engine.addAttachment(undefined, `${n}.txt`, 'text/plain', Buffer.from('x'.repeat(300_000))).id;
+  await assert.rejects(ask(s.codexProfile.id, [long(1), long(2)]), (e: any) => e.status === 413 && /too long together/.test(e.message));
+
+  const other = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  s.repo.db.prepare('update attachments set conversation_id = ?').run(c.id);
+  await assert.rejects(s.engine.send(other.id, { text: 'x', attachmentIds: [notes.id] }, PC), (e: any) => e.code === 'bad_attachment', 'a file of another conversation');
+  const files = () => fs.readdirSync(path.join(s.dir, 'ws', 'attachments'));
+  assert.ok(files().some((f) => f.endsWith('.pages')));
+  s.engine.deleteConversation(c.id);
+  assert.deepEqual(files(), [], 'its files go with a conversation');
+});
+
+test('a provider without sessions gets the files of earlier messages again; one that is gone is named', async (t) => {
+  const s = setup(t);
+  s.repo.updateProfile(s.apiProfile.id, { settings: { ...s.apiProfile.settings, apiEnabled: true } });
+  s.engine.forgetStatus();
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const c = s.engine.createConversation({ profileId: s.apiProfile.id }, PC);
+  const picture = s.engine.addAttachment(c.id, 'p.png', 'image/png', png);
+  const notes = s.engine.addAttachment(c.id, 'n.txt', 'text/plain', Buffer.from('the note'));
+  await s.engine.send(c.id, { text: 'first', attachmentIds: [picture.id, notes.id] }, PC);
+  await done(s.engine, c.id);
+  await s.engine.send(c.id, { text: 'second' }, PC);
+  await done(s.engine, c.id);
+  const [h] = s.api.runs[1].history;
+  assert.equal(h.images.length, 1);
+  assert.match(h.text, /^first\n\nAttached file \u201cn\.txt\u201d.*the note/s);
+  assert.equal(s.api.runs[1].images.length, 0);
+  fs.rmSync(s.repo.getAttachment(notes.id)!.path);
+  await s.engine.send(c.id, { text: 'third' }, PC);
+  await done(s.engine, c.id);
+  assert.match(s.api.runs[2].history[0].text, /\[\u201cn\.txt\u201d was attached here, but is not included\.\]/);
+  assert.match(buildReplay(s.engine.messages(c.id)), /\[attached: n\.txt\]/);
+});
+
+// ---------------------------------------------------------------- editing and answering again
+
+/** Sessions that can be continued from any reply, as Codex and Claude Code have them. */
+function withRefs(a: FakeAdapter) {
+  let n = 0;
+  a.script = async (i) => {
+    const id = i.nativeSessionId && !i.fork ? i.nativeSessionId : `native-${++n}`;
+    i.emit({ type: 'session.created', nativeSessionId: id });
+    i.emit({ type: 'message.delta', text: `re ${i.text.split('\n').pop()}` });
+    return { status: 'completed', nativeSessionId: id, nativeRef: `ref-${a.runs.length}` };
+  };
+}
+const shown = (s: ReturnType<typeof setup>, id: string) => s.engine.messages(id).filter((m) => m.role !== 'event').map((m) => m.content.map((b) => (b.type === 'text' ? b.text : '')).join(''));
+const from = (r: RunInput) => [r.nativeSessionId, r.fork, r.forkAt, r.text];
+
+test('editing a message goes on from the reply before it, and the other version can be brought back', async (t) => {
+  const s = setup(t);
+  withRefs(s.codex);
+  const c = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const say = async (text: string) => {
+    const r = await s.engine.send(c.id, { text }, PC);
+    await done(s.engine, c.id);
+    return r;
+  };
+  const first = await say('one');
+  const second = await say('two');
+  await say('three');
+  const png = s.engine.addAttachment(c.id, 'p.png', 'image/png', Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
+
+  const e = await s.engine.edit(c.id, second.userMessage.id, { text: 'TWO', attachmentIds: [png.id] }, PC);
+  await done(s.engine, c.id);
+  assert.deepEqual(from(s.codex.runs[3]), ['native-1', true, 'ref-1', 'TWO']);
+  assert.equal(s.codex.runs[3].images.length, 1);
+  assert.deepEqual(shown(s, c.id), ['one', 're one', 'TWO', 're TWO']);
+  assert.equal(s.engine.messages(c.id)[2].versions, 1);
+  assert.ok(s.events.some((x) => x.type === 'conversation.rewritten'));
+  assert.deepEqual(s.repo.listConversations({ query: 'three' }).length, 0, 'what is not shown is not found');
+  await say('four');
+  assert.deepEqual(from(s.codex.runs[4]), ['native-2', false, undefined, 'four'], 'the copy is used from then on');
+
+  // Back to the first version, and from there on.
+  const [v] = s.engine.versions(c.id, e.userMessage.id);
+  assert.deepEqual(v.messages.map((m) => m.seq), [3, 4, 5, 6]);
+  await s.engine.bringBack(c.id, e.userMessage.id, v.id);
+  assert.deepEqual(shown(s, c.id), ['one', 're one', 'two', 're two', 'three', 're three']);
+  assert.equal(s.engine.messages(c.id)[2].versions, 1);
+  await say('five');
+  assert.deepEqual(from(s.codex.runs[5]), ['native-1', true, 'ref-3', 'five']);
+
+  // The first message: nothing came before it.
+  const again = await s.engine.edit(c.id, first.userMessage.id, { text: 'ONE' }, PC);
+  await done(s.engine, c.id);
+  assert.deepEqual(from(s.codex.runs[6]), [undefined, false, undefined, 'ONE']);
+  assert.equal(s.repo.getConversation(c.id)!.title, 'ONE');
+  // Edited twice: both others are reachable from the newest one.
+  const last = await s.engine.edit(c.id, again.userMessage.id, { text: 'one!' }, PC);
+  await done(s.engine, c.id);
+  assert.deepEqual(s.engine.versions(c.id, last.userMessage.id).map((x) => x.messages.length), [8, 2]);
+
+  await assert.rejects(s.engine.edit(c.id, first.userMessage.id, { text: 'x' }, PC), (x: any) => x.status === 404, 'not part of this version');
+  await assert.rejects(s.engine.edit(c.id, last.assistantMessage.id, { text: 'x' }, PC), (x: any) => x.status === 404);
+  await assert.rejects(s.engine.edit(c.id, last.userMessage.id, { text: '  ' }, PC), (x: any) => x.code === 'empty');
+});
+
+test('the last reply can be answered again, with what was added while it was written', async (t) => {
+  const s = setup(t);
+  withRefs(s.codex);
+  const c = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  await s.engine.send(c.id, { text: 'one' }, PC);
+  await done(s.engine, c.id);
+  const usual = s.codex.script;
+  let go!: () => void;
+  s.codex.script = async (i) => {
+    i.emit({ type: 'session.resumed', nativeSessionId: 'native-1' });
+    await new Promise<void>((r) => (go = r));
+    return usual(i);
+  };
+  const { assistantMessage } = await s.engine.send(c.id, { text: 'two' }, PC);
+  await waitFor(() => !!go, 2000, 5);
+  await assert.rejects(s.engine.regenerate(c.id, assistantMessage.id, PC), (x: any) => x.code === 'busy');
+  await s.engine.steer(c.id, 'and this');
+  go();
+  await done(s.engine, c.id);
+  s.codex.script = usual;
+  const steered = s.engine.messages(c.id).at(-1)!;
+  await assert.rejects(s.engine.edit(c.id, steered.id, { text: 'x' }, PC), (x: any) => x.code === 'steered');
+
+  s.engine.updateConversation(c.id, { model: 'better' });
+  const m = await s.engine.regenerate(c.id, assistantMessage.id, PC);
+  await done(s.engine, c.id);
+  const r = s.codex.runs.at(-1)!;
+  assert.deepEqual([...from(r), r.model], ['native-1', true, 'ref-1', 'two\n\nand this', 'better']);
+  assert.deepEqual(shown(s, c.id), ['one', 're one', 'two', 'and this', 're and this']);
+  const [v] = s.engine.versions(c.id, m.id);
+  assert.deepEqual(v.messages.map((x) => x.id), [assistantMessage.id]);
+  await assert.rejects(s.engine.regenerate(c.id, s.engine.messages(c.id)[1].id, PC), (x: any) => x.code === 'not_last');
+  await s.engine.bringBack(c.id, m.id, v.id);
+  assert.equal(s.engine.messages(c.id).find((x) => x.role === 'assistant' && x.seq > 2)!.id, assistantMessage.id);
+});
+
+test('where a session can\u2019t go back, a new one gets the text: a stopped reply, a provider without that, a copy that fails', async (t) => {
+  const s = setup(t);
+  withRefs(s.codex);
+  const c = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const say = async (text: string) => {
+    const r = await s.engine.send(c.id, { text }, PC);
+    await done(s.engine, c.id);
+    return r;
+  };
+  await say('one');
+  const two = await say('two');
+  s.repo.db.prepare('update messages set native_ref = null').run();
+  await s.engine.edit(c.id, two.userMessage.id, { text: 'TWO' }, PC);
+  await done(s.engine, c.id);
+  const r = s.codex.runs[2];
+  assert.equal(r.nativeSessionId, undefined);
+  assert.match(r.text, /User:\none\n\nAssistant:\nre one\n\n---\n\nTWO$/);
+  assert.doesNotMatch(r.text, /two/);
+
+  // Answered again: the same text goes along again.
+  await s.engine.regenerate(c.id, s.engine.messages(c.id).at(-1)!.id, PC);
+  await done(s.engine, c.id);
+  assert.equal(s.codex.runs[3].text, r.text);
+
+  await say('three');
+  const usual = s.codex.script;
+  s.codex.script = async (i) => (i.fork ? { status: 'failed', sessionLost: true } : usual(i));
+  await s.engine.regenerate(c.id, s.engine.messages(c.id).at(-1)!.id, PC);
+  await done(s.engine, c.id);
+  assert.equal(s.codex.runs.at(-2)!.fork, true);
+  assert.match(s.codex.runs.at(-1)!.text, /re one[^]*TWO[^]*---\n\nthree$/);
+  assert.ok(s.engine.messages(c.id).at(-1)!.content.some((b) => b.type === 'notice'));
+});
+
+test('without sessions of its own, a provider gets the messages that are left', async (t) => {
+  const s = setup(t);
+  s.repo.updateProfile(s.apiProfile.id, { settings: { ...s.apiProfile.settings, apiEnabled: true } });
+  s.engine.forgetStatus();
+  const c = s.engine.createConversation({ profileId: s.apiProfile.id }, PC);
+  const sent = [];
+  for (const text of ['one', 'two', 'three']) {
+    sent.push(await s.engine.send(c.id, { text }, PC));
+    await done(s.engine, c.id);
+  }
+  await s.engine.edit(c.id, sent[1].userMessage.id, { text: 'TWO' }, PC);
+  await done(s.engine, c.id);
+  const r = s.api.runs.at(-1)!;
+  assert.deepEqual([r.history.map((h) => h.text), r.text], [['one', 'Hello world'], 'TWO']);
+  await s.engine.regenerate(c.id, s.engine.messages(c.id).at(-1)!.id, PC);
+  await done(s.engine, c.id);
+  assert.deepEqual([s.api.runs.at(-1)!.history.map((h) => h.text), s.api.runs.at(-1)!.text], [['one', 'Hello world'], 'TWO']);
+});
+
+test('editing a message from before a switch goes back to the account it was sent to; after one, only the agreed text goes along', async (t) => {
+  const s = setup(t);
+  withRefs(s.codex);
+  withRefs(s.claude);
+  const c = s.engine.createConversation({ profileId: s.codexProfile.id }, PC);
+  const say = async (text: string) => {
+    const r = await s.engine.send(c.id, { text }, PC);
+    await done(s.engine, c.id);
+    return r;
+  };
+  const one = await say('one with a private detail');
+  await s.engine.switchProfile(c.id, { toProfileId: s.claudeProfile.id, strategy: 'replay', text: 'only this', confirm: true }, PC);
+  const two = await say('two');
+  assert.match(s.claude.runs[0].text, /only this/);
+  await s.engine.edit(c.id, two.userMessage.id, { text: 'TWO' }, PC);
+  await done(s.engine, c.id);
+  assert.equal(s.claude.runs[1].text, s.claude.runs[0].text.replace(/two$/, 'TWO'));
+
+  const three = await say('three');
+  s.repo.db.prepare('update messages set native_ref = null').run();
+  await s.engine.edit(c.id, three.userMessage.id, { text: 'THREE' }, PC);
+  await done(s.engine, c.id);
+  const text = s.claude.runs.at(-1)!.text;
+  assert.match(text, /only this[^]*TWO[^]*THREE$/);
+  assert.doesNotMatch(text, /private detail/);
+
+  await s.engine.edit(c.id, one.userMessage.id, { text: 'ONE' }, PC);
+  await done(s.engine, c.id);
+  assert.equal(s.codex.runs.at(-1)!.text, 'ONE');
+  assert.equal(s.repo.getConversation(c.id)!.activeProfileId, s.codexProfile.id);
+  assert.equal(s.repo.getConversation(c.id)!.title, 'ONE');
+  const [v] = s.engine.versions(c.id, s.engine.messages(c.id)[0].id);
+  await s.engine.bringBack(c.id, s.engine.messages(c.id)[0].id, v.id);
+  assert.equal(s.repo.getConversation(c.id)!.activeProfileId, s.claudeProfile.id);
+  assert.equal(s.repo.getConversation(c.id)!.title, 'one with a private detail', 'the title made from the first message comes back with it');
+
+  s.engine.updateConversation(c.id, { title: 'My name for it' });
+  const [w] = s.engine.versions(c.id, one.userMessage.id);
+  await s.engine.bringBack(c.id, one.userMessage.id, w.id);
+  assert.equal(s.repo.getConversation(c.id)!.title, 'My name for it');
+});
+
+// ---------------------------------------------------------------- putting files back
+
+test('what a reply changed is noted and can be put back; the agent is told, and nothing is done behind the user\u2019s back', async (t) => {
+  const s = setup(t);
+  withRefs(s.codex);
+  const usual = s.codex.script;
+  const at = (p: string) => path.join(s.project, p);
+  fs.writeFileSync(at('a.txt'), 'one\n');
+  let work: (i: RunInput) => void = () => {};
+  s.codex.script = async (i) => {
+    work(i);
+    return usual(i);
+  };
+  const c = s.engine.createConversation({ profileId: s.codexProfile.id, mode: 'agent', workingDir: s.project }, PC);
+  const say = async (text: string) => {
+    await s.engine.send(c.id, { text }, PC);
+    await done(s.engine, c.id);
+    return s.engine.messages(c.id).at(-1)!;
+  };
+  const block = (m: { content: any[] }) => m.content.find((b) => b.type === 'files');
+  work = () => (fs.writeFileSync(at('a.txt'), 'two\n'), fs.writeFileSync(at('new.txt'), 'new\n'));
+  const b1 = block(await say('change'));
+  assert.deepEqual([b1.files, b1.total], [[{ path: 'a.txt', change: 'changed' }, { path: 'new.txt', change: 'added' }], 2]);
+  work = () => fs.writeFileSync(at('a.txt'), 'three\n');
+  const b2 = block(await say('again'));
+  work = () => {};
+  assert.equal(block(await say('nothing')), undefined);
+
+  const p1 = await s.engine.fileChanges(c.id, b1.id, false);
+  assert.deepEqual(p1.files.map((f) => `${f.undo} ${f.path} ${f.state}`), ['change a.txt later', 'delete new.txt ready']);
+  assert.equal(p1.later, 1);
+  assert.match(p1.diff, /-one\n\+two\n[^]*\+new/);
+  const p2 = await s.engine.fileChanges(c.id, b1.id, true);
+  assert.deepEqual(p2.files.map((f) => f.state), ['ready', 'ready']);
+  assert.match(p2.diff, /-one\n\+three/);
+
+  await assert.rejects(s.engine.undoFiles(c.id, b1.id, { since: false, files: [{ path: 'a.txt', state: 'ready' }] }, PC), (e: any) => e.code === 'moved_on', 'the user has to have seen that it changed since');
+  await assert.rejects(s.engine.undoFiles(c.id, b1.id, { since: false, files: [{ path: 'other.txt', state: 'ready' }] }, PC), (e: any) => e.code === 'moved_on');
+  const m = await s.engine.undoFiles(c.id, b2.id, { since: false, files: [{ path: 'a.txt', state: 'ready' }] }, PHONE);
+  assert.equal(fs.readFileSync(at('a.txt'), 'utf8'), 'two\n');
+  assert.deepEqual([m.role, block(m).undid, block(m).files], ['event', true, [{ path: 'a.txt', change: 'changed' }]]);
+  await say('go on');
+  assert.match(s.codex.runs.at(-1)!.text, /^\(Since your last reply, the user put files back[^\n]*a\.txt\)\n\ngo on$/);
+  await say('and on');
+  assert.equal(s.codex.runs.at(-1)!.text, 'and on');
+
+  // Putting back can be undone as well.
+  await s.engine.undoFiles(c.id, block(m).id, { since: false, files: [{ path: 'a.txt', state: 'ready' }] }, PC);
+  assert.equal(fs.readFileSync(at('a.txt'), 'utf8'), 'three\n');
+
+  // Not while an agent works in that folder, in whichever conversation.
+  const other = s.engine.createConversation({ profileId: s.codexProfile.id, mode: 'agent', workingDir: s.project }, PC);
+  let go!: () => void;
+  s.codex.script = (i) => new Promise((r) => (go = () => r(usual(i))));
+  await s.engine.send(other.id, { text: 'busy' }, PC);
+  await waitFor(() => !!go, 2000, 5);
+  await assert.rejects(s.engine.undoFiles(c.id, b1.id, { since: true, files: [{ path: 'new.txt', state: 'ready' }] }, PC), (e: any) => e.code === 'busy');
+  await assert.rejects(s.engine.whileIdle(async () => {}), (e: any) => e.code === 'busy');
+  go();
+  await done(s.engine, other.id);
+  await assert.rejects(s.engine.fileChanges(other.id, b1.id, false), (e: any) => e.status === 410, 'only through its own conversation');
+
+  // A stopped reply too; and not at all when the user turned it off.
+  s.codex.script = async (i) => {
+    fs.writeFileSync(at('half.txt'), 'x');
+    await new Promise<void>((r) => i.signal.addEventListener('abort', () => r()));
+    return { status: 'interrupted' };
+  };
+  await s.engine.send(c.id, { text: 'stop me' }, PC);
+  await waitFor(() => fs.existsSync(at('half.txt')), 3000, 5);
+  s.engine.interrupt(c.id);
+  await done(s.engine, c.id);
+  assert.deepEqual(block(s.engine.messages(c.id).at(-1)!).files, [{ path: 'half.txt', change: 'added' }]);
+  s.repo.setSetting('keepFiles', false);
+  s.codex.script = usual;
+  work = () => fs.writeFileSync(at('a.txt'), 'four');
+  assert.equal(block(await say('unnoticed')), undefined);
 });

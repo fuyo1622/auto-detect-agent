@@ -71,14 +71,14 @@ With a second computer, `src/hosts/` stands between the page and the other insta
 ## Adapters
 
 Every adapter implements `AgentAdapter` (`src/workspace/adapters/types.ts`): `capabilities`, `status`,
-`listModels`, `run`, plus optional `steer` and `blocked`. `run` gets a `RunInput` (text, images, history for
+`listModels`, `run`, plus optional `steer` and `blocked`. `run` gets a `RunInput` (text, images, PDFs, history for
 stateless providers, the provider session to continue, an abort signal, a `requestPermission` callback and, for API
 profiles only, the decrypted key in memory). It reports progress as normalized `AgentEvent`s:
 `session.created/resumed`, `message.started/delta/completed`, `tool.started/output/completed`,
 `file.changed`, `diff.updated`, `usage.updated`, `rate_limit.updated/reached`, `notice`, `error`.
 
 The engine turns those events into content blocks (`text`, `tool_call`, `permission`, `question`, `error`, `notice`, `handoff`,
-`image`) on one assistant message. It writes the message to SQLite at most every `flushMs` (and always at the end).
+`image`, `attachment`, `files`) on one assistant message. It writes the message to SQLite at most every `flushMs` (and always at the end).
 It publishes each change on the event bus. Adding a provider means writing one adapter and one entry in
 `providers.ts`; the UI reads capabilities from the server and shows only what the provider can do.
 
@@ -110,6 +110,46 @@ At a normal shutdown, running replies are stopped and have up to 3 seconds to re
   (the working directory the CLI gets when it must not touch a project).
 - `data/state.json`: the monitor's settings and paired devices. The workspace never writes to it, so upgrading from
   0.4.0 keeps settings, paired devices and session history.
+
+- `data/files/`: copies of files in agents' folders, for putting them back (below).
+- `data/backups/`: backups of the workspace (below).
+
+## Attached files
+
+`src/workspace/files.ts` decides by the bytes what an upload is: a picture (PNG, JPEG, GIF, WebP), a PDF, or text. Text is
+stored as UTF-8, whatever encoding it came in. At most 8 files per message, 10 MB each, 400,000 characters of text.
+
+- Text files go to every provider as text, in a fence that the file itself can't close.
+- A PDF goes as it is to providers whose capability `pdf` is `native`. For `pages`, `scripts/pdf-pages.ps1` draws the
+  first 40 pages with the PDF reader that is part of Windows, and the pictures go along. Nothing is sent anywhere for that.
+
+## Putting files back
+
+`src/workspace/keeper.ts` reads the folder of an agent conversation before and after each reply and copies contents it
+doesn't have yet into `data/files/`, compressed and once each. The project's Git repository is only asked which files
+it ignores and is never written to; in other folders the usual tool folders (`node_modules`, `.venv`, …) are left out.
+
+- The reply gets a `files` block with the paths, and `file_changes` holds the states before and after.
+- Undoing compares the disk with those states first. A file that was changed again since is not ticked, and the server
+  refuses a file whose content is no longer the one the dialog showed. Links are not followed out of the folder.
+- An undo is recorded in the same way, so it can be undone.
+- Limits: 20,000 files, 10 MB per file, 200 MB copied at once. Above that the reply says that nothing can be put back.
+  Copies are kept for 30 days.
+
+## Backups
+
+`src/workspace/backup.ts` writes one SQLite file with `vacuum into`: conversations with their earlier versions, projects,
+profiles and the attached files. Hosts, paired devices, keys, logins, settings, logs and the copies for putting files back
+are left out. One is made a day when something changed (7 are kept), on request, and before going back to an older one.
+
+- The copy of the database is taken in one go, so it is consistent also while replies are written; the attached files are
+  added after that. Measured with 400 conversations and 232 MB (mostly attachments): the service stands still for a few
+  seconds at most, depending on the disk. At usual sizes it isn't noticeable.
+- A backup may come from anywhere, so restoring checks it like any other input: its format and version, ids, kinds of
+  blocks, and every attached file by its bytes. Nothing in it is run, and profiles from it get no key and no paid usage.
+- **Add** brings in conversations that are missing here. **Go back** also resets changed ones and removes newer ones, in
+  one transaction, and only while no reply is running.
+- All of it is for the PC only: no phone and no paired computer can list, make, read or restore a backup.
 
 ## The window
 

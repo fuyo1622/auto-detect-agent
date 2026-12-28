@@ -22,7 +22,7 @@ export function hostRoutes(o: { hosts: HostManager; identity: HostIdentity; repo
       throw e;
     }
   };
-  const r = (method: string, pattern: RegExp, scope: Route['scope'], fn: (c: Ctx) => unknown, body?: { raw?: number }): Route => ({ method, pattern, scope, handler: wrap(fn), ...body });
+  const r = (method: string, pattern: RegExp, scope: Route['scope'], fn: (c: Ctx) => unknown, body?: Pick<Route, 'raw' | 'json'>): Route => ({ method, pattern, scope, handler: wrap(fn), ...body });
   const audit = (c: Ctx, action: string, target: string) => repo.audit({ actorId: c.device?.id, actorName: c.who, actorKind: c.admin ? 'pc' : 'phone', action, target, outcome: 'ok' });
   const ID = '([0-9a-f-]{36})';
   // Everything is passed on as bytes: JSON as well as pictures.

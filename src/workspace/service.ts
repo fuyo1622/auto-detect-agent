@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { Agents, VersionChange } from '../agents/registry.ts';
 import { NODE_FOR_SCRIPTS, PACKAGED, ROOT, type Config } from '../config.ts';
 import { remoteOp } from '../hosts/allowlist.ts';
@@ -23,11 +24,14 @@ import { CodexAdapter } from './adapters/codex.ts';
 import { GeminiWebAdapter } from './adapters/gemini-web.ts';
 import { OpenAICompatAdapter } from './adapters/openai-compat.ts';
 import type { AgentAdapter } from './adapters/types.ts';
+import { BackupError, Backups, type BackupInfo } from './backup.ts';
 import { cleanPolicy, getPolicy, startOfDay, startOfMonth } from './budget.ts';
 import { openDb } from './db.ts';
 import { Engine, sessionView, WorkspaceError, type NotifyPayload, type Who, type WsEvent } from './engine.ts';
 import { FolderError } from './folders.ts';
 import { gitState } from './git.ts';
+import { FileError } from './files.ts';
+import { FileKeeper } from './keeper.ts';
 import { ImportError, parseExport, saveImport } from './importers.ts';
 import { LocalImport } from './local-import.ts';
 import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
@@ -60,6 +64,8 @@ const HOST_EVENTS = new Set(['remote', 'remote.reset', 'hosts.updated']);
 
 const ATTACH_LIMIT = 10 * 1024 * 1024;
 const IMPORT_LIMIT = 300 * 1024 * 1024;
+const BACKUP_LIMIT = 4 * 1024 ** 3;
+const FILE_STATES = new Set(['ready', 'later', 'same', 'gone']);
 const STRATEGIES = new Set<HandoffStrategy>(['native', 'replay', 'checkpoint']);
 const BIG_JSON = 2 * 1024 * 1024;
 
@@ -88,6 +94,7 @@ export class Workspace {
   readonly identity: HostIdentity;
   readonly hosts: HostManager;
   readonly requests: RequestLog;
+  readonly backups: Backups;
   private readonly streams = new Map<http.ServerResponse, Ctx>();
   private readonly heartbeat: NodeJS.Timeout;
   private readonly unsubscribe: () => void;
@@ -161,6 +168,8 @@ export class Workspace {
       log,
       dataDir: this.dataDir,
       appDataDir: cfg.paths.data,
+      pdfScript: cfg.paths.pdfScript,
+      keeper: new FileKeeper({ dir: path.join(this.dataDir, 'files'), log }),
       notify: d.notify,
       knownFolders: () => d.agents.folders().map((f) => f.path),
     });
@@ -171,6 +180,23 @@ export class Workspace {
       checkFolder: (dir) => this.engine.checkFolder(dir, { admin: true, name: 'import' }),
       dataDir: this.dataDir,
     });
+    this.backups = new Backups({
+      repo: this.repo,
+      dir: path.join(cfg.paths.data, 'backups'),
+      dataDir: this.dataDir,
+      profilesDir: this.profilesDir,
+      log,
+      version: d.version ?? '0.0.0',
+      host: () => ({ id: this.identity.id, name: this.identity.name }),
+      allowed: (dir) => {
+        try {
+          return !!this.engine.checkFolder(dir, { admin: true, name: 'restore' });
+        } catch {
+          return false;
+        }
+      },
+    });
+    this.backups.start();
     this.hosts = new HostManager({
       repo: this.repo,
       secrets: this.secrets,
@@ -242,6 +268,7 @@ export class Workspace {
     for (const res of this.streams.keys()) res.end();
     this.streams.clear();
     await this.engine.shutdown(3000);
+    await this.backups.close();
     try {
       this.repo.db.close();
     } catch {
@@ -376,13 +403,14 @@ export class Workspace {
           return await fn(c);
         } catch (e) {
           if (e instanceof WorkspaceError) throw new HttpError(e.status, e.message, e.code);
-          if (e instanceof FolderError || e instanceof ImportError) throw new HttpError(400, e.message);
+          if (e instanceof FileError) throw new HttpError(e.status, e.message, e.code);
+          if (e instanceof FolderError || e instanceof ImportError || e instanceof BackupError) throw new HttpError(400, e.message);
           // It was still being answered when the app closed.
           if (!this.repo.db.isOpen) throw new HttpError(503, 'Agent Monitor is stopping.', 'stopping');
           throw e;
         }
       };
-    const r = (method: string, pattern: RegExp, scope: Route['scope'], handler: (c: Ctx) => unknown, body?: { raw?: number; json?: number }): Route => ({ method, pattern, scope, handler: wrap(handler), ...body });
+    const r = (method: string, pattern: RegExp, scope: Route['scope'], handler: (c: Ctx) => unknown, body?: Pick<Route, 'raw' | 'json' | 'file'>): Route => ({ method, pattern, scope, handler: wrap(handler), ...body });
     const conv = (id: string) => {
       const c = this.repo.getConversation(id);
       if (!c) throw new HttpError(404, 'That conversation no longer exists.');
@@ -392,6 +420,10 @@ export class Workspace {
       const p = this.repo.getProfile(id);
       if (!p) throw new HttpError(404, 'That profile no longer exists.');
       return p;
+    };
+    const message = (c: Ctx) => {
+      const ids = Array.isArray(c.body?.attachmentIds) ? c.body.attachmentIds.filter((x: unknown) => typeof x === 'string' && x.length <= 40).slice(0, 8) : [];
+      return { text: str(c.body?.text, 200_000, 'Message')!, attachmentIds: ids as string[] };
     };
     const ID = '([0-9a-f-]{36})';
 
@@ -410,6 +442,7 @@ export class Workspace {
         projects: this.repo.listProjects(),
         programs: this.programs(),
         policy: getPolicy(this.repo),
+        keepFiles: this.engine.keepsFiles(),
         runs: this.engine.activeRuns(),
         dryRun: this.d.cfg.dryRun,
       })),
@@ -458,11 +491,25 @@ export class Workspace {
         });
       }),
       r('DELETE', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => ({ ok: this.engine.deleteConversation(c.params[0]) })),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => {
-        const b = c.body ?? {};
-        const ids = Array.isArray(b.attachmentIds) ? b.attachmentIds.filter((x: unknown) => typeof x === 'string' && x.length <= 40).slice(0, 8) : [];
-        return this.engine.send(c.params[0], { text: str(b.text, 200_000, 'Message')!, attachmentIds: ids, model: str(b.model, 100, 'Model', false) }, who(c));
-      }, { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => this.engine.send(c.params[0], { ...message(c), model: str(c.body?.model, 100, 'Model', false) }, who(c)), { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/edit$`), 'any', (c) => this.engine.edit(c.params[0], c.params[1], message(c), who(c)), { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/regenerate$`), 'any', (c) => this.engine.regenerate(c.params[0], c.params[1], who(c))),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/versions$`), 'any', (c) => ({ versions: this.engine.versions(c.params[0], c.params[1]) })),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/versions/${ID}$`), 'any', async (c) => {
+        await this.engine.bringBack(c.params[0], c.params[1], c.params[2]);
+        return { ok: true };
+      }),
+      // Files an agent changed: what putting them back would do now, and doing it.
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}/files/${ID}$`), 'any', (c) => this.engine.fileChanges(c.params[0], c.params[1], c.url.searchParams.get('since') === '1')),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/files/${ID}/undo$`), 'any', (c) => {
+        const list: unknown = c.body?.files;
+        if (!Array.isArray(list) || !list.length || list.length > 20_000) throw new HttpError(400, 'Choose at least one file.');
+        const files = list.map((f) => {
+          if (!FILE_STATES.has(f?.state)) throw new HttpError(400, 'File is not valid.');
+          return { path: str(f.path, 1000, 'File')!, state: f.state };
+        });
+        return this.engine.undoFiles(c.params[0], c.params[1], { files, since: c.body.since === true }, who(c));
+      }, { json: 8 * 1024 * 1024 }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', (c) => this.engine.retry(c.params[0], who(c))),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0], str(c.body?.messageId, 40, 'Message', false)) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/steer$`), 'any', (c) => this.engine.steer(c.params[0], str(c.body?.text, 200_000, 'Message')!), { json: BIG_JSON }),
@@ -514,7 +561,7 @@ export class Workspace {
       r('GET', new RegExp(`^/api/ws/conversations/${ID}/diff$`), 'any', async (c) => {
         const cv = conv(c.params[0]);
         if (cv.mode !== 'agent' || !cv.workingDir) return { repo: false, changes: [], diff: '', truncated: false };
-        return gitState(cv.workingDir, c.url.searchParams.get('diff') !== '0');
+        return { ...(await gitState(cv.workingDir, c.url.searchParams.get('diff') !== '0')), undoProblem: this.engine.keepsFiles() ? this.engine.undoProblem(cv.workingDir) : undefined };
       }),
       r('GET', new RegExp(`^/api/ws/conversations/${ID}/export$`), 'any', (c) => {
         const cv = conv(c.params[0]);
@@ -546,7 +593,7 @@ export class Workspace {
         } catch {
           throw new HttpError(404, 'Not found');
         }
-        c.res.writeHead(200, { 'Content-Type': a.mime, 'Content-Length': data.length, 'Cache-Control': 'private, max-age=86400', 'Content-Disposition': 'inline' });
+        c.res.writeHead(200, { 'Content-Type': a.mime === 'text/plain' ? 'text/plain; charset=utf-8' : a.mime, 'Content-Length': data.length, 'Cache-Control': 'private, max-age=86400', 'Content-Disposition': 'inline' });
         c.res.end(data);
         return undefined;
       }),
@@ -705,6 +752,45 @@ export class Workspace {
         return next;
       }),
 
+      r('PATCH', /^\/api\/ws\/settings$/, 'admin', (c) => {
+        const b = c.body ?? {};
+        for (const k of ['keepFiles', 'autoBackup']) if (typeof b[k] === 'boolean') this.repo.setSetting(k, b[k]);
+        return { keepFiles: this.engine.keepsFiles(), autoBackup: this.repo.getSetting('autoBackup', true) };
+      }),
+
+      // ---------------------------------------------------------- backups of everything (this PC only)
+      r('GET', /^\/api\/ws\/backups$/, 'admin', () => ({ backups: this.backups.list(), folder: this.backups.dir, auto: this.repo.getSetting('autoBackup', true) })),
+      r('POST', /^\/api\/ws\/backups$/, 'admin', (): Promise<BackupInfo> => this.backups.create('manual')),
+      r('POST', /^\/api\/ws\/backups\/upload$/, 'admin', async (c) => {
+        try {
+          return await this.backups.upload(c.body);
+        } finally {
+          fs.rmSync(c.body, { force: true });
+        }
+      }, { file: { limit: BACKUP_LIMIT, dir: () => this.backups.dir } }),
+      r('GET', /^\/api\/ws\/backups\/([\w.-]{1,80})\/preview$/, 'admin', (c) => this.backups.preview(c.params[0])),
+      r('GET', /^\/api\/ws\/backups\/([\w.-]{1,80})$/, 'admin', async (c) => {
+        const file = this.backups.file(c.params[0]);
+        c.res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fs.statSync(file).size, 'Content-Disposition': `attachment; filename="${path.basename(file)}"`, 'Cache-Control': 'no-store' });
+        await pipeline(fs.createReadStream(file), c.res).catch(() => {}); // the download was cancelled
+        return undefined;
+      }),
+      r('DELETE', /^\/api\/ws\/backups\/([\w.-]{1,80})$/, 'admin', (c) => {
+        this.backups.remove(c.params[0]);
+        return { ok: true };
+      }),
+      r('POST', /^\/api\/ws\/backups\/([\w.-]{1,80})\/restore$/, 'admin', async (c) => {
+        const mode = c.body?.mode;
+        if (mode !== 'add' && mode !== 'replace') throw new HttpError(400, 'Choose how to bring the backup back.');
+        if (c.body.confirm !== true) throw new HttpError(400, 'Confirm that the backup should be brought back.', 'needs_confirm');
+        const res = await this.engine.whileIdle(() => this.backups.restore(c.params[0], mode));
+        this.engine.forgetStatus();
+        this.engine.bus.publish('profiles.updated', {});
+        this.engine.bus.publish('projects.updated', {});
+        this.engine.bus.publish('workspace.restored', { mode });
+        return res;
+      }),
+
       // ---------------------------------------------------------- import (the user's own export file)
       r('POST', /^\/api\/ws\/import$/, 'admin', (c) => {
         if (!(c.body instanceof Buffer) || !c.body.length) throw new HttpError(400, 'Choose the export file first.');
@@ -803,6 +889,8 @@ export function exportMarkdown(conv: Conversation, messages: Message[], profileN
       else if (b.type === 'notice') lines.push(`> ${b.text}`, '');
       else if (b.type === 'handoff') lines.push(`> Switched from ${b.fromLabel ?? '?'} to ${b.toLabel} (${b.strategy})`, '');
       else if (b.type === 'image') lines.push(`> [image: ${b.name ?? b.attachmentId}]`, '');
+      else if (b.type === 'attachment') lines.push(`> [file: ${b.name}]`, '');
+      else if (b.type === 'files') lines.push(`> Files ${b.undid ? 'put back' : 'changed'}: ${b.files.map((f) => f.path).join(', ')}${b.total > b.files.length ? ` and ${b.total - b.files.length} more` : ''}`, '');
     }
   }
   return lines.join('\n');

@@ -1,7 +1,7 @@
 // Browser test of the AI workspace: the real app from source in headless Edge, with stand-in programs for Codex and
 // Claude Code (test/fixtures), its own data folder and ports 17440/17441. Nothing reaches a real provider or account.
 // It checks a chat reply, agent mode with an approval and a file change, Stop, provider switching with consent,
-// a question for the Gemini web app (copying and opening are caught), updating a program (a stand-in registry and updater), the phone view, the monitor switch, starting Tailscale (a stand-in
+// attached files, changing a message and answering again, putting files back, backups, a question for the Gemini web app (copying and opening are caught), updating a program (a stand-in registry and updater), the phone view, the monitor switch, starting Tailscale (a stand-in
 // too, the real one is not touched), and that the page logs no errors. About a minute. `npm run e2e:workspace` tests the
 // source, `npm run e2e:workspace:exe` the built dist\AgentMonitor.exe (it unpacks into a sandbox, not the installed copy).
 import { execFileSync, spawn } from 'node:child_process';
@@ -10,6 +10,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { CLAUDE_ID, writeLocal } from '../fixtures/local.mjs';
+import { pdf } from '../fixtures/pdf.mjs';
 import { connectBrowser, openPage, ownEdge, sleep, startEdge, stopEdge } from './cdp.mjs';
 
 ownEdge(17498);
@@ -379,6 +380,126 @@ try {
   check('the side panel shows the new session, and the original is as it was', /^[0-9a-f-]{36}$/.test(shownSession) && shownSession !== CLAUDE_ID && fs.readFileSync(original, 'utf8') === before2, shownSession);
   await click(`[data-w=open][data-id="${convId}"]`);
   await page.waitFor(`/Hi from fake Claude/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 10000);
+
+  step('attach a picture, a PDF and a text file');
+  const newChat = async (who, agent) => {
+    await click('[data-w=new]');
+    await page.waitFor(`!!document.querySelector('input[name=ws-new-profile]')`);
+    const pick = () => page.evaluate(`(() => { const r = [...document.querySelectorAll('input[name=ws-new-profile]')].find(x => x.getAttribute('aria-label').startsWith(${JSON.stringify(who)})); r.click(); return true; })()`);
+    await pick();
+    if (!agent) return;
+    await page.waitFor(`!document.querySelector('input[name=ws-new-mode][value=agent]').disabled`);
+    await click('input[name=ws-new-mode][value=agent]');
+    await page.waitFor(`!!document.querySelector('#ws-new-folder')`);
+    await page.evaluate(`(() => { const s = document.querySelector('#ws-new-folder'); s.value = ${JSON.stringify(PROJECT)}; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()`);
+    await pick(); // the folder came with its own profile
+  };
+  /** Through the file button, dropped, or pasted: the way a person gives files to the page. */
+  const giveFiles = async (how, list) => {
+    await page.evaluate(`(() => {
+      const dt = new DataTransfer();
+      for (const [name, type, data] of ${JSON.stringify(list.map(([name, type, data]) => [name, type, Buffer.from(data).toString('base64')]))}) dt.items.add(new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name, { type }));
+      const on = document.querySelector(${JSON.stringify({ button: '#ws-file', drop: '#ws-composer', paste: '#ws-input' }[how])});
+      if (${how === 'button'}) { on.files = dt.files; on.dispatchEvent(new Event('change', { bubbles: true })); }
+      else if (${how === 'drop'}) for (const t of ['dragover', 'drop']) on.dispatchEvent(new DragEvent(t, { bubbles: true, cancelable: true, dataTransfer: dt }));
+      else on.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+      return true;
+    })()`);
+    await sleep(100);
+    await page.waitFor(`!/Uploading/.test(document.querySelector('#ws-attach-list').innerText)`, 10000);
+  };
+  const chips = async () => (await $text('#ws-attach-list')).replace(/\s+/g, ' ').trim();
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  await newChat('Claude Code');
+  await giveFiles('button', [['plan.pdf', 'application/pdf', pdf(['One', 'Two'])], ['report.docx', '', Buffer.from([80, 75, 3, 4, 0, 0, 1, 2, 3])]]);
+  check('a Word file is refused with a reason', /saved as PDF or text first/.test(await $text('#ws-toast')), await $text('#ws-toast'));
+  await giveFiles('drop', [['notes.txt', 'text/plain', 'Line one\nLine <b>two</b>']]);
+  await giveFiles('paste', [['image.png', 'image/png', PNG]]);
+  check('files come in through the button, dropped and pasted', (await chips()) === 'plan.pdf × notes.txt × image.png ×', await chips());
+  await sendText('what did you get?');
+  await page.waitFor(`/files: /.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 20000);
+  await idle();
+  check('Claude Code gets the picture and the PDF as they are', /files: .*pdf/.test(await lastReply()) && /image/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' '));
+  check('the message shows them', (await page.evaluate(`document.querySelectorAll('.ws-msg.r-user .ws-file').length`)) === 2 && (await page.waitFor(`document.querySelector('.ws-msg.r-user .ws-img img')?.naturalWidth === 1`, 5000).catch(() => false)));
+  await click('.ws-file[data-name="notes.txt"]');
+  await page.waitFor(`!!document.querySelector('.ws-text-file')`, 5000);
+  check('a text file opens in the page, as plain text', (await $text('.ws-text-file')) === 'Line one\nLine <b>two</b>', await $text('.ws-text-file'));
+  await click('#ws-modal .ws-btn[data-w=modal-close]');
+
+  step('put back what an agent changed');
+  await newChat('Codex', true);
+  const readme = () => fs.readFileSync(path.join(PROJECT, 'README.md'), 'utf8');
+  const readmeBefore = readme();
+  await giveFiles('button', [['plan.pdf', 'application/pdf', pdf(['One', 'Two', 'Three'])]]);
+  await sendText('rework it, with these pictures');
+  await page.waitFor(`!!document.querySelector('.ws-changes [data-w=undo]')`, 40000);
+  await idle();
+  check('Codex gets the PDF as pictures of its pages', /3 pictures/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' ').slice(0, 200));
+  check('the reply lists the files it changed', /2 files changed/.test(await lastReply()) && readme() !== readmeBefore, await $text('.ws-changes'));
+  const reworkId = await page.evaluate(`document.querySelector('.ws-msg.r-user').dataset.mid`);
+  await click('.ws-changes [data-w=undo]');
+  await page.waitFor(`!!document.querySelector('.ws-undo')`, 10000);
+  const undoText = (await $text('#ws-modal')).replace(/\s+/g, ' ');
+  check('it says what happens to each file', /README\.md gets its earlier content made\/new\.txt is removed/.test(undoText) && /Put back 2 files/.test(undoText), undoText);
+  check('and shows the changes', await page.evaluate(`/^\\+reworked /m.test(document.querySelector('.ws-undo-diff .ws-diff').textContent)`));
+  await page.evaluate(`document.querySelectorAll('.ws-undo input')[1].click(), true`);
+  await click('[data-w=undo-go]');
+  await page.waitFor(`/1 file put back/.test(document.querySelector('#ws-msgs').innerText)`, 10000);
+  check('only the ticked file is put back', readme() === readmeBefore && fs.existsSync(path.join(PROJECT, 'made', 'new.txt')));
+
+  step('change a sent message, answer again, go back');
+  await type('#ws-input', 'not sent yet');
+  await click(`[data-mid="${reworkId}"] [data-w=edit]`);
+  check('the message is in the box again, with its file', (await page.evaluate(`document.querySelector('#ws-input').value`)) === 'rework it, with these pictures' && (await chips()) === 'plan.pdf ×' && /Changing an earlier message/.test(await $text('#ws-editing')), `${await chips()} ${await $text('#ws-editing')}`);
+  await click('#ws-attach-list button');
+  await sendText('history please');
+  await page.waitFor(`/I know: history please/.test(document.querySelector('#ws-msgs').innerText)`, 20000);
+  await idle();
+  check('the new version is answered in place of the old one', !/rework it/.test(await $text('#ws-msgs')) && (await page.evaluate(`document.querySelectorAll('#ws-msgs .ws-msg').length`)) === 2, (await $text('#ws-msgs')).replace(/\s+/g, ' ').slice(0, 200));
+  check('what was being typed is back', (await page.evaluate(`document.querySelector('#ws-input').value`)) === 'not sent yet');
+  await click('[data-w=again]');
+  await page.waitFor(`!!document.querySelector('.ws-msg.r-assistant [data-w=versions]')`, 20000);
+  await idle();
+  check('another answer to the same message replaces the first', (await page.evaluate(`document.querySelectorAll('#ws-msgs .ws-msg').length`)) === 2 && /I know: history please/.test(await lastReply()) && /1 earlier version/.test(await lastReply()), (await lastReply()).replace(/\s+/g, ' '));
+  await click('.ws-msg.r-user [data-w=versions]');
+  await page.waitFor(`!!document.querySelector('.ws-version')`, 10000);
+  check('the earlier version can be read', /rework it, with these pictures[^]*3 pictures[^]*1 file put back/.test(await $text('.ws-version')), (await $text('.ws-version')).replace(/\s+/g, ' ').slice(0, 300));
+  await click('[data-w=version-go]');
+  await page.waitFor(`/rework it/.test(document.querySelector('#ws-msgs').innerText)`, 10000);
+  check('and brought back', !/history please/.test(await $text('#ws-msgs')) && /rework it/.test(await page.evaluate(`document.querySelector('#ws-title').value`)), await page.evaluate(`document.querySelector('#ws-title').value`));
+  await type('#ws-input', '');
+
+  step('back up everything and restore it');
+  const titles = async () => (await api('GET', '/api/ws/conversations')).json.conversations.map((c) => c.title).sort().join(' | ');
+  const allBefore = await titles();
+  await click('[data-w=view][data-view=settings]');
+  await page.waitFor(`!!document.querySelector('[data-w=backup-now]')`, 10000);
+  await click('[data-w=backup-now]');
+  await page.waitFor(`/Made by you/.test(document.querySelector('.ws-backups')?.innerText ?? '')`, 20000);
+  const backupName = await page.evaluate(`[...document.querySelectorAll('.ws-backups li')].find(x => /Made by you/.test(x.innerText)).querySelector('a').getAttribute('download')`);
+  const inBackup = fs.readFileSync(path.join(DATA, 'backups', backupName)).toString('latin1');
+  check('the backup is a file in the data folder, with the conversations', inBackup.includes('rework it, with these pictures'), backupName);
+  const goneId = (await api('GET', '/api/ws/conversations')).json.conversations.find((c) => /rework it/.test(c.title)).id;
+  await api('DELETE', `/api/ws/conversations/${goneId}`);
+  await api('POST', '/api/ws/conversations', { title: 'Made later', mode: 'chat' });
+  const restore = async (mode) => {
+    await click(`[data-w=backup-open][data-name="${backupName}"]`);
+    await page.waitFor(`!!document.querySelector('[name=ws-restore]')`, 20000);
+    await click(`[name=ws-restore][value=${mode}]`);
+    const said = (await $text('#ws-modal')).replace(/\s+/g, ' ');
+    await click('[data-w=restore-go]');
+    await page.waitFor(`!document.querySelector('#ws-modal').innerHTML`, 20000);
+    return said;
+  };
+  const saidAdd = await restore('add');
+  check('adding what is missing brings the deleted conversation back and keeps the new one', /1 conversation will come back/.test(saidAdd) && (await titles()) === [...allBefore.split(' | '), 'Made later'].sort().join(' | '), `${saidAdd} ${await titles()}`);
+  await restore('replace');
+  check('going back leaves what was there at the time', (await titles()) === allBefore, await titles());
+  check('and keeps the state before it as a backup', await page.waitFor(`/Before going back/.test(document.querySelector('.ws-backups')?.innerText ?? '')`, 10000).catch(() => false), (await $text('.ws-backups')).replace(/\s+/g, ' '));
+  await click(`[data-w=open][data-id="${goneId}"]`);
+  await page.waitFor(`!!document.querySelector('.ws-file[data-name="plan.pdf"]')`, 10000);
+  const pdfId = await page.evaluate(`document.querySelector('.ws-file[data-name="plan.pdf"]').dataset.id`);
+  check('attached files came back too', Buffer.from(await (await fetch(`${ADMIN}/api/ws/attachments/${pdfId}`)).arrayBuffer()).equals(Buffer.from(pdf(['One', 'Two', 'Three']))));
 
   step('update Codex from the app (stand-in updater)');
   const program = async () => (await api('GET', '/api/ws/bootstrap')).json.programs.find((p) => p.id === 'codex');

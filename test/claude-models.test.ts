@@ -110,7 +110,7 @@ test('going back to the default model names it, since Claude Code continues a se
   const turn = async (adapter: ClaudeCodeAdapter, nativeSessionId: string | undefined, model?: string, cwd = dir) => {
     let text = '';
     const r = await adapter.run({
-      conversationId: 'c1', profile, mode: 'chat', model, cwd, text: 'which level?', images: [], history: [], nativeSessionId, signal: new AbortController().signal,
+      conversationId: 'c1', profile, mode: 'chat', model, cwd, text: 'which level?', images: [], documents: [], history: [], nativeSessionId, signal: new AbortController().signal,
       emit: (e) => void (e.type === 'message.delta' && (text += e.text)),
       requestPermission: async () => 'deny',
       ask: async () => undefined,

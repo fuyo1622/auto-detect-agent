@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import type { Capabilities, Profile } from '../types.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
-import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
+import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunContent, type RunImage, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
 export const OPENAI_BASE = 'https://api.openai.com/v1';
@@ -83,14 +83,12 @@ export class OpenAICompatAdapter implements AgentAdapter {
     const model = input.model || profile.settings.defaultModel;
     if (!model) throw new AdapterError('no_model', 'Pick a model for this profile first.');
 
-    const userContent: Json[] = [{ type: 'text', text: input.text }];
-    for (const img of input.images) {
-      userContent.push({ type: 'image_url', image_url: { url: `data:${img.mime};base64,${fs.readFileSync(img.path).toString('base64')}` } });
-    }
+    const picture = (i: RunImage) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${fs.readFileSync(i.path).toString('base64')}` } });
+    const content = (t: RunContent) => (t.images.length ? [{ type: 'text', text: t.text }, ...t.images.map(picture)] : t.text);
     const messages: Json[] = [
       { role: 'system', content: CHAT_PROMPT },
-      ...input.history.map((h) => ({ role: h.role, content: h.text })),
-      { role: 'user', content: input.images.length ? userContent : input.text },
+      ...input.history.map((h) => ({ role: h.role, content: content(h) })),
+      { role: 'user', content: content(input) },
     ];
 
     let res: Response;

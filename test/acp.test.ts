@@ -237,7 +237,7 @@ function world(t: TestContext, o: { env?: Record<string, string>; settings?: Pro
       w.asked = [];
       w.abort = new AbortController();
       const r = await w.adapter.run({
-        conversationId: 'c1', profile: w.profile, mode, model, effort, cwd, text: prompt, images: [], history: [], nativeSessionId: w.sid, signal: w.abort.signal,
+        conversationId: 'c1', profile: w.profile, mode, model, effort, cwd, text: prompt, images: [], documents: [], history: [], nativeSessionId: w.sid, signal: w.abort.signal,
         emit: (e) => void w.events.push(e),
         requestPermission: (q) => {
           w.asked.push(q);

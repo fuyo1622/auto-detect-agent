@@ -44,7 +44,7 @@ if (argv.includes('proxy')) {
   process.exit(1);
 }
 
-const threads = new Map(); // id -> { cwd, copyOf }
+const threads = new Map(); // id -> { cwd, copyOf, turns: [{ id, text }] }
 const outside = [
   { id: '0198c0de-0000-7000-8000-000000000001', name: 'Fix the login page', preview: 'The login page is blank', cwd: process.env.FAKE_CODEX_FOLDER ?? process.cwd(), originator: 'codex-tui', updatedAt: 1766900000 },
   { id: '0198c0de-0000-7000-8000-000000000002', name: null, preview: 'Which index does this query need?\nIt is slow.', cwd: 'Z:\\no\\such\\folder', originator: 'Codex Desktop', updatedAt: 1766800000 },
@@ -115,7 +115,7 @@ async function handle(id, method, p) {
       return ok({ config: { model: null, model_reasoning_effort: 'medium' } });
     case 'thread/start': {
       const tid = randomUUID();
-      threads.set(tid, { cwd: p.cwd });
+      threads.set(tid, { cwd: p.cwd, turns: [] });
       return ok({ thread: { id: tid }, reasoningEffort: 'medium' });
     }
     case 'thread/resume':
@@ -146,9 +146,12 @@ async function handle(id, method, p) {
       ] } });
     }
     case 'thread/fork': {
-      if (!outside.some((x) => x.id === p.threadId) || process.env.FAKE_CODEX_FORGET === '1') return send({ id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
+      const own = threads.get(p.threadId)?.turns ?? [];
+      const at = own.findIndex((x) => x.id === p.lastTurnId);
+      if (p.lastTurnId && at < 0) return send({ id, error: { code: -32600, message: `no rollout found for turn ${p.lastTurnId}` } });
+      if ((!own.length && !outside.some((x) => x.id === p.threadId)) || process.env.FAKE_CODEX_FORGET === '1') return send({ id, error: { code: -32600, message: `no rollout found for thread id ${p.threadId}` } });
       const tid = randomUUID();
-      threads.set(tid, { cwd: p.cwd, copyOf: p.threadId });
+      threads.set(tid, { cwd: p.cwd, copyOf: p.threadId, turns: p.lastTurnId ? own.slice(0, at + 1) : [...own] });
       return ok({ thread: { id: tid }, reasoningEffort: 'medium' });
     }
     case 'turn/steer':
@@ -181,6 +184,8 @@ async function turn(p, turnId) {
   const text = String(p.input?.find((i) => i.type === 'text')?.text ?? '');
   const cwd = p.cwd ?? threads.get(threadId)?.cwd ?? process.cwd();
   const state = turns.get(turnId);
+  const thread = threads.get(threadId);
+  if (thread) (thread.turns ??= []).push({ id: turnId, text });
   const n = (method, params = {}) => notify(method, { threadId, turnId, ...params });
   const done = (status) => n('turn/completed', { turn: { id: turnId, status } });
   n('turn/started', { turn: { id: turnId } });
@@ -216,6 +221,14 @@ async function turn(p, turnId) {
     } else {
       n('item/completed', { item: { ...item, status: 'declined' } });
     }
+  }
+
+  // Changes one file, deletes one and adds one in a new folder, as far as they are there.
+  if (/\brework\b/i.test(text)) {
+    fs.appendFileSync(path.join(cwd, 'README.md'), `reworked ${turnId}\n`);
+    fs.rmSync(path.join(cwd, 'old.txt'), { force: true });
+    fs.mkdirSync(path.join(cwd, 'made'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'made', 'new.txt'), `new ${turnId}\n`);
   }
 
   // Like Codex 0.180: the question is a message with the options, and the answer comes as input to the running turn.
@@ -278,6 +291,10 @@ async function turn(p, turnId) {
     ? Array.from({ length: 60 }, (_, i) => `word${i} `)
     : /\brecall\b/i.test(text)
     ? [`copy of ${threads.get(threadId)?.copyOf ?? 'nothing'}`]
+    : /\bhistory\b/i.test(text)
+    ? [`I know: ${(thread?.turns ?? []).map((x) => x.text).join(' | ')}`]
+    : /\bpictures\b/i.test(text)
+    ? [`${p.input.filter((i) => i.type === 'localImage' && fs.existsSync(i.path)).length} pictures`]
     : ['Hello ', 'from ', '**fake** ', 'Codex. ', `(got ${text.length} chars)`];
   let said = '';
   for (const w of words) {

@@ -8,18 +8,22 @@ import path from 'node:path';
 import { EFFORT_RE } from '../agents/efforts.ts';
 import type { Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
-import { AdapterError, type AccountStatus, type AgentAdapter, type AskRequest, type PermissionRequest, type RunImage, type RunResult } from './adapters/types.ts';
+import { AdapterError, type AccountStatus, type AgentAdapter, type AskRequest, type HistoryTurn, type PermissionRequest, type RunContent, type RunResult } from './adapters/types.ts';
 import { checkGate, estimateCost, getPolicy } from './budget.ts';
+import { unifiedDiff } from './diff.ts';
+import { fileText, kindOf, MAX_FILE_TEXT, pdfPages, readUpload, removeFile } from './files.ts';
 import { validateWorkingDir } from './folders.ts';
 import { buildCheckpoint, buildReplay, previewHandoff, previewTransfer, type HandoffPreview, type TransferPreview } from './handoff.ts';
+import { FileKeeper, type FileState, type FolderState, type PlannedFile } from './keeper.ts';
 import { isMetered, PROVIDERS } from './providers.ts';
 import { answerText, checkAnswers, NO_ANSWER, SECRET, type QuestionBlock } from './questions.ts';
 import { redactText } from './redact.ts';
-import type { Repo } from './repo.ts';
+import type { FileChanges, Repo, StoredChange } from './repo.ts';
 import type { SecretStore } from './secrets.ts';
 import type {
   AgentEvent,
   AgentSession,
+  Capabilities,
   ContentBlock,
   Conversation,
   HandoffStrategy,
@@ -32,6 +36,7 @@ import type {
   Question,
   RateLimitSnapshot,
   TokenUsage,
+  Version,
 } from './types.ts';
 
 export class WorkspaceError extends Error {
@@ -115,6 +120,10 @@ export interface EngineDeps {
   log: Logger;
   /** The workspace's own folder (scratch folders for chat mode, attachments). */
   dataDir: string;
+  /** Draws the pages of a PDF (scripts/pdf-pages.ps1). */
+  pdfScript?: string;
+  /** Keeps files as they were before each reply, to put them back. */
+  keeper?: FileKeeper;
   /** Agent Monitor's data folder, which agents may never work in. */
   appDataDir: string;
   notify?: (p: NotifyPayload) => void;
@@ -179,7 +188,10 @@ function checkEffort(v: string | null | undefined): string | undefined {
 
 const MAX_TEXT = 200_000;
 const MAX_TOOL_OUTPUT = 64_000;
-const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+/** File names in one block. All of them are in the change it belongs to. */
+const FILES_SHOWN = 100;
+const MAX_CHANGE_DIFF = 400_000;
+const KEEP_FILES_DAYS = 30;
 const HANDOFF_HEADER =
   'Context from earlier in this conversation (it was moved here from another session; this text is all that was carried over):\n\n';
 /** `source` of a conversation copied from an agent on this PC. */
@@ -187,6 +199,15 @@ export const localSource = (providerId: ProviderId, nativeId: string): string =>
 
 /** A session as the interface gets it: how long the text it was started with is, not the text. */
 export const sessionView = ({ seedContext, ...s }: AgentSession) => ({ ...s, seedChars: seedContext?.length ?? 0 });
+
+/** A message for one provider, with what the user should know about how it was sent. */
+type Prepared = RunContent & { notes: string[] };
+
+/** A file to put back, and what the user saw about it: `later` ones only go back when that was shown. */
+export interface UndoChoice {
+  path: string;
+  state: FileState;
+}
 
 const CHAT_DENY = 'Chat mode doesn’t run commands or change files. Switch this conversation to agent mode to allow that.';
 
@@ -204,7 +225,7 @@ export class Engine {
     this.bus = d.bus ?? new EventBus();
     const n = d.repo.recoverInterrupted();
     if (n) d.log.info(`workspace: ${n} reply(s) were cut off by the last shutdown and are marked interrupted`);
-    void this.cleanScratch();
+    void this.cleanUp();
   }
 
   // ------------------------------------------------------------------ queries
@@ -224,7 +245,21 @@ export class Engine {
     }
   }
 
+  /** Something that changes all conversations at once: no reply may run, and none may start until it is done. */
+  async whileIdle<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.paused || this.runs.size || this.starting.size) throw new WorkspaceError(409, 'busy', 'A reply is still running. Wait for it, or stop it first.');
+    this.paused = true;
+    try {
+      return await fn();
+    } finally {
+      this.paused = false;
+    }
+  }
+
+  private paused = false;
+
   private mustBeIdle(id: string, message: string): void {
+    if (this.paused) throw new WorkspaceError(409, 'busy', 'A backup is being restored. Try again in a moment.');
     if (this.runs.has(id) || this.starting.has(id)) throw new WorkspaceError(409, 'busy', message);
   }
 
@@ -305,11 +340,33 @@ export class Engine {
 
   deleteConversation(id: string): boolean {
     this.mustBeIdle(id, 'Stop the reply that is running first.');
+    const files = this.d.repo.attachmentPaths(id);
     const ok = this.d.repo.deleteConversation(id);
+    for (const f of files) removeFile(f);
     // An agent's program can keep the folder in use for as long as it runs. Then the next start removes it.
     void fs.promises.rm(path.join(this.d.dataDir, 'scratch', safeName(id)), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => undefined);
     if (ok) this.bus.publish('conversation.deleted', { conversationId: id });
     return ok;
+  }
+
+  private async cleanUp(): Promise<void> {
+    const { repo } = this.d;
+    const dir = path.join(this.d.dataDir, 'attachments');
+    try {
+      for (const f of repo.dropLooseAttachments(Date.now() - 86_400_000)) removeFile(f);
+      // Before 0.10.8, the attachments of a deleted conversation stayed behind.
+      const known = new Set(repo.allAttachmentPaths().map((p) => path.basename(p)));
+      for (const name of await fs.promises.readdir(dir).catch(() => [])) {
+        const own = /^([0-9a-f-]{36}\.\w+)(\.pages|\.[0-9a-f]{8}\.tmp)?$/.exec(name)?.[1];
+        const old = async () => Date.now() - (await fs.promises.stat(path.join(dir, name))).mtimeMs > 7 * 86_400_000;
+        if (own && !known.has(own) && (await old())) await fs.promises.rm(path.join(dir, name), { recursive: true, force: true });
+      }
+      repo.dropFileChanges(Date.now() - KEEP_FILES_DAYS * 86_400_000);
+      await this.d.keeper?.prune(repo.keptFiles());
+    } catch (e) {
+      if (!this.disposed) this.d.log.warn('workspace: could not tidy up:', (e as Error).message);
+    }
+    if (!this.disposed) await this.cleanScratch();
   }
 
   /** The folders of deleted chats that were still in use then. Only empty ones, as they always should be. */
@@ -405,26 +462,68 @@ export class Engine {
     if (!conv.activeProfileId) repo.updateConversation(conv.id, { activeProfileId: profile.id });
     const { adapter, caps, model, effort } = await this.preflight(conv, profile, input.model);
 
-    const images: RunImage[] = [];
-    const imageBlocks: ContentBlock[] = [];
-    for (const id of (input.attachmentIds ?? []).slice(0, 8)) {
-      const a = repo.getAttachment(String(id));
-      if (!a || (a.conversationId && a.conversationId !== conv.id)) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
-      if (!IMAGE_MIME.has(a.mime)) throw new WorkspaceError(400, 'bad_attachment', 'Only images can be attached.');
-      images.push({ path: a.path, mime: a.mime });
-      imageBlocks.push({ type: 'image', attachmentId: a.id, mime: a.mime, name: a.name });
-    }
-    if (images.length && !caps.images) throw new WorkspaceError(400, 'no_images', `${profile.displayName} can’t take images here.`);
+    const files = this.attached(conv, input.attachmentIds);
+    const content = await this.contentFor(files, text, profile, caps);
 
-    const before = repo.listMessages(conv.id).findLast((m) => m.role === 'assistant');
+    const earlier = repo.listMessages(conv.id);
+    const before = earlier.findLast((m) => m.role === 'assistant');
     if (before && this.closeQuestions(before, 'answered')) this.keep(before);
-    const userMessage = repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text }, ...imageBlocks], status: 'complete', profileId: profile.id, providerId: profile.providerId });
+    content.text = undoneNote(earlier.filter((m) => m.seq > (before?.seq ?? 0))) + content.text;
+    const userMessage = this.addUserMessage(conv, profile, text, files);
     if (conv.title === 'New conversation') repo.updateConversation(conv.id, { title: titleFrom(text) });
     if (conv.mode === 'agent' && !repo.getTask(conv.id)) repo.upsertTask(conv.id, text.slice(0, 1000));
     this.bus.publish('message.created', { conversationId: conv.id, message: userMessage });
     this.bus.publish('conversation.updated', { conversationId: conv.id, conversation: repo.getConversation(conv.id) });
-    const assistantMessage = this.startRun(repo.getConversation(conv.id)!, profile, adapter, { model, effort }, text, images, userMessage.seq);
+    const assistantMessage = this.startRun(repo.getConversation(conv.id)!, profile, adapter, { model, effort }, content, userMessage.seq);
     return { userMessage, assistantMessage };
+  }
+
+  private addUserMessage(conv: Conversation, profile: Profile, text: string, files: FileBlock[]): Message {
+    this.d.repo.linkAttachments(conv.id, files.map((b) => b.attachmentId));
+    return this.d.repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text }, ...files], status: 'complete', profileId: profile.id, providerId: profile.providerId });
+  }
+
+  private attached(conv: Conversation, ids: string[] = []): FileBlock[] {
+    return ids.slice(0, 8).map((id) => {
+      const a = this.d.repo.getAttachment(String(id));
+      if (!a || (a.conversationId && a.conversationId !== conv.id)) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
+      return kindOf(a.mime) === 'image' ? { type: 'image', attachmentId: a.id, mime: a.mime, name: a.name } : { type: 'attachment', attachmentId: a.id, mime: a.mime, name: a.name, size: a.size };
+    });
+  }
+
+  /** A message the way this provider takes it. `old`: it was sent before, so a file that is gone is only named. */
+  private async contentFor(blocks: ContentBlock[], text: string, profile: Profile, caps: Capabilities, old = false): Promise<Prepared> {
+    const out: Prepared = { text, images: [], documents: [], notes: [] };
+    const parts: string[] = [];
+    let chars = 0;
+    for (const b of blocks) {
+      if (b.type !== 'image' && b.type !== 'attachment') continue;
+      const a = this.d.repo.getAttachment(b.attachmentId);
+      const name = b.name ?? 'file';
+      const kind = kindOf(b.mime);
+      if (!a || !fs.existsSync(a.path) || (old && ((kind === 'image' && !caps.images) || (kind === 'pdf' && caps.pdf === 'none')))) {
+        if (!old) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
+        parts.push(`[“${name}” was attached here, but is not included.]`);
+      } else if (kind === 'image') {
+        if (!caps.images) throw new WorkspaceError(400, 'no_images', `${profile.displayName} can’t take images here.`);
+        out.images.push({ path: a.path, mime: a.mime });
+      } else if (kind === 'text') {
+        const t = await fs.promises.readFile(a.path, 'utf8');
+        chars += t.length;
+        if (chars > MAX_FILE_TEXT && !old) throw new WorkspaceError(413, 'too_long', `The attached text files are too long together (at most ${MAX_FILE_TEXT.toLocaleString('en-US')} characters in one message).`);
+        parts.push(fileText(name, t));
+      } else if (caps.pdf === 'native') out.documents.push({ path: a.path, mime: a.mime, name });
+      else if (caps.pdf === 'pages' && this.d.pdfScript) {
+        const { images, pages } = await pdfPages(a.path, this.d.pdfScript);
+        const from = out.images.length + 1;
+        out.images.push(...images.map((p) => ({ path: p, mime: 'image/jpeg' })));
+        const cut = images.length < pages;
+        parts.push(`Attached PDF “${name}” (${pages} page${pages === 1 ? '' : 's'}): ${images.length === 1 ? `picture ${from} shows` : `pictures ${from} to ${out.images.length} show`} ${cut ? `the first ${images.length}` : images.length === 1 ? 'it' : 'them, in order'}.`);
+        if (cut && !old) out.notes.push(`“${name}” has ${pages} pages. ${profile.displayName} gets a PDF as pictures of its pages, and only the first ${images.length} were sent.`);
+      } else throw new WorkspaceError(400, 'no_pdf', `${profile.displayName} can’t take PDFs here.`);
+    }
+    out.text = [text, ...parts].join('\n\n');
+    return out;
   }
 
   /** Runs the last user message again, as a new reply (the earlier one stays in the history). */
@@ -441,16 +540,271 @@ export class Engine {
     const profile = repo.getProfile(conv.activeProfileId);
     if (!profile) throw new WorkspaceError(400, 'no_profile', 'Choose an agent or account for this conversation first.');
     void who;
-    const { adapter, model, effort } = await this.preflight(conv, profile, undefined);
-    const images: RunImage[] = [];
-    for (const b of lastUser.content) {
-      if (b.type !== 'image') continue;
-      const a = repo.getAttachment(b.attachmentId);
-      if (a) images.push({ path: a.path, mime: a.mime });
-    }
+    const { adapter, caps, model, effort } = await this.preflight(conv, profile, undefined);
+    const content = await this.contentFor(lastUser.content, plainText(lastUser), profile, caps, true);
     const before = msgs.findLast((m) => m.role === 'assistant');
     if (before && this.closeQuestions(before, 'expired')) this.keep(before);
-    return this.startRun(conv, profile, adapter, { model, effort }, plainText(lastUser), images, lastUser.seq);
+    return this.startRun(conv, profile, adapter, { model, effort }, content, lastUser.seq);
+  }
+
+  // ------------------------------------------------------------------ going back in a conversation
+
+  /** Sends another version of an earlier message. What followed it is set aside and can be brought back. */
+  edit(conversationId: string, messageId: string, input: SendInput, who: Who): Promise<{ userMessage: Message; assistantMessage: Message }> {
+    return this.reserve(conversationId, 'A reply is still running. Stop it first.', async () => {
+      void who;
+      const { repo } = this.d;
+      const conv = this.mustConv(conversationId);
+      const msgs = repo.listMessages(conv.id);
+      const target = msgs.find((m) => m.id === messageId);
+      if (!target || target.role !== 'user') throw new WorkspaceError(404, 'not_found', 'That message is no longer here.');
+      if (wasSteered(target)) throw new WorkspaceError(400, 'steered', 'This was added while the agent was working. Edit the message before it instead.');
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!text) throw new WorkspaceError(400, 'empty', 'Type a message first.');
+      if (text.length > MAX_TEXT) throw new WorkspaceError(413, 'too_long', 'That message is too long.');
+
+      const aside = msgs.filter((m) => m.seq >= target.seq);
+      const at = this.placeAt(conv, aside, target.profileId);
+      const { adapter, caps, model, effort } = await this.preflight(at.conv, at.profile, undefined);
+      const files = this.attached(conv, input.attachmentIds);
+      const content = await this.contentFor(files, text, at.profile, caps);
+      const kept = msgs.filter((m) => m.seq < target.seq);
+      const before = kept.findLast((m) => m.role === 'assistant');
+      content.text = undoneNote(kept.filter((m) => m.seq > (before?.seq ?? 0))) + content.text;
+
+      const oldText = plainText(target);
+      const userMessage = repo.tx(() => {
+        const m = this.addUserMessage(conv, at.profile, text, files);
+        repo.setAside(conv.id, aside.map((x) => x.id), m.id);
+        if (at.conv !== conv) repo.updateConversation(conv.id, { activeProfileId: at.profile.id, model: at.conv.model, effort: at.conv.effort });
+        if (conv.title === titleFrom(oldText)) repo.updateConversation(conv.id, { title: titleFrom(text) });
+        if (repo.getTask(conv.id)?.objective === oldText.slice(0, 1000)) repo.upsertTask(conv.id, text.slice(0, 1000));
+        this.continueFrom(at.conv, at.profile, adapter, kept, aside.find((x) => x.role === 'assistant'), m.seq - 1);
+        return repo.getMessage(m.id)!;
+      });
+      this.rewritten(conv.id);
+      const assistantMessage = this.startRun(repo.getConversation(conv.id)!, at.profile, adapter, { model, effort }, content, userMessage.seq);
+      return { userMessage, assistantMessage };
+    });
+  }
+
+  /** Answers the last message once more. The reply that was there is set aside and can be brought back. */
+  regenerate(conversationId: string, messageId: string, who: Who): Promise<Message> {
+    return this.reserve(conversationId, 'A reply is still running. Stop it first.', async () => {
+      void who;
+      const { repo } = this.d;
+      const conv = this.mustConv(conversationId);
+      const msgs = repo.listMessages(conv.id);
+      const reply = msgs.find((m) => m.id === messageId);
+      if (reply?.role !== 'assistant' || msgs.findLast((m) => m.role === 'assistant') !== reply) throw new WorkspaceError(409, 'not_last', 'Only the last reply can be answered again. Edit an earlier message instead.');
+      const prev = msgs.findLast((m) => m.role === 'assistant' && m.seq < reply.seq);
+      // With what was added while the agent was working. A message that got no reply yet is not part of this one.
+      const asked = msgs.filter((m) => m.role === 'user' && m.seq > (prev?.seq ?? 0) && (m.seq < reply.seq || wasSteered(m)));
+      if (!asked.length) throw new WorkspaceError(400, 'nothing', 'There is no message this reply belongs to.');
+      const rest = msgs.filter((m) => m.seq >= reply.seq && !asked.includes(m));
+
+      const at = this.placeAt(conv, rest, asked[0].profileId ?? reply.profileId);
+      const { adapter, caps, model, effort } = await this.preflight(at.conv, at.profile, undefined);
+      const content = await this.contentFor(asked.flatMap((m) => m.content), asked.map(plainText).filter(Boolean).join('\n\n'), at.profile, caps, true);
+      const kept = msgs.filter((m) => m.seq < asked[0].seq);
+      const between = kept.filter((m) => m.seq > (prev?.seq ?? 0));
+      content.text = undoneNote(between) + content.text;
+      this.setAsideFor.set(conv.id, rest.map((x) => x.id));
+      try {
+        if (at.conv !== conv) repo.updateConversation(conv.id, { activeProfileId: at.profile.id, model: at.conv.model, effort: at.conv.effort });
+        this.continueFrom(at.conv, at.profile, adapter, kept, reply, asked[0].seq - 1);
+        return this.startRun(repo.getConversation(conv.id)!, at.profile, adapter, { model, effort }, content, asked[0].seq);
+      } finally {
+        this.setAsideFor.delete(conv.id);
+      }
+    });
+  }
+
+  /** Messages that make room for the reply that is being started. */
+  private readonly setAsideFor = new Map<string, string[]>();
+
+  versions(conversationId: string, messageId: string): Version[] {
+    this.mustConv(conversationId);
+    return this.d.repo.listVersions(conversationId, messageId);
+  }
+
+  /** Brings a version back that was set aside. What is there now becomes a version in its place. */
+  bringBack(conversationId: string, messageId: string, versionId: string): Promise<void> {
+    return this.reserve(conversationId, 'A reply is still running. Stop it first.', async () => {
+      const { repo } = this.d;
+      const conv = this.mustConv(conversationId);
+      const msgs = repo.listMessages(conv.id);
+      const anchor = msgs.find((m) => m.id === messageId);
+      const version = repo.listVersions(conv.id, messageId).find((v) => v.id === versionId);
+      if (!anchor || !version?.messages.length) throw new WorkspaceError(404, 'not_found', 'That version is no longer here.');
+      const now = msgs.filter((m) => m.seq >= anchor.seq);
+      // Who answered at the end of that version: after a switch in it, the one it was switched to.
+      const end = version.messages.findLast((m) => m.profileId);
+      const switched = [...now, ...version.messages].some(isHandoff);
+      const at = switched ? this.placeAt(conv, now, end?.profileId, true) : this.placeAt(conv, [], undefined);
+      const adapter = this.adapter(at.profile.providerId);
+      if (!adapter) throw new WorkspaceError(400, 'no_adapter', 'That provider is not available.');
+      repo.tx(() => {
+        repo.bringBack(conv.id, version, now.map((m) => m.id));
+        if (at.conv !== conv) repo.updateConversation(conv.id, { activeProfileId: at.profile.id, model: at.conv.model, effort: at.conv.effort });
+        const [is, was] = [anchor, version.messages[0]].map(plainText);
+        if (anchor.role === 'user' && conv.title === titleFrom(is)) repo.updateConversation(conv.id, { title: titleFrom(was) });
+        if (anchor.role === 'user' && repo.getTask(conv.id)?.objective === is.slice(0, 1000)) repo.upsertTask(conv.id, was.slice(0, 1000));
+        const all = repo.listMessages(conv.id);
+        this.continueFrom(at.conv, at.profile, adapter, all, undefined, all.at(-1)!.seq);
+        repo.touchConversation(conv.id);
+      });
+      this.rewritten(conv.id);
+    });
+  }
+
+  /** The profile the conversation had at a point: messages from before a switch go to the one that was asked then. */
+  private placeAt(conv: Conversation, aside: Message[], profileId: string | undefined, force = false): { conv: Conversation; profile: Profile } {
+    const id = force || aside.some(isHandoff) ? (profileId ?? conv.activeProfileId) : conv.activeProfileId;
+    const profile = this.d.repo.getProfile(id);
+    if (!profile) throw new WorkspaceError(409, 'no_profile', id === conv.activeProfileId ? 'Choose an agent or account for this conversation first.' : 'The agent or account this was sent to is no longer here.');
+    return { profile, conv: profile.id === conv.activeProfileId ? conv : { ...conv, activeProfileId: profile.id, model: undefined, effort: undefined } };
+  }
+
+  /**
+   * Opens the session for a conversation that now ends with `kept`. Where the provider can do it, that is a copy of
+   * its own session up to there; else a new one that gets the text. `dropped`: the first reply that is left out.
+   */
+  private continueFrom(conv: Conversation, profile: Profile, adapter: AgentAdapter, kept: Message[], dropped: Message | undefined, startSeq: number): void {
+    const { repo } = this.d;
+    const capabilities = adapter.capabilities(profile);
+    const prev = kept.findLast((m) => m.role === 'assistant');
+    const mine = (s: AgentSession | undefined) => (s?.profileId === profile.id ? s : undefined);
+    const old = mine(repo.getSession(dropped?.sessionId));
+    const before = mine(repo.getSession(prev?.sessionId));
+    const moved = kept.some((m) => isHandoff(m) && m.seq > (prev?.seq ?? 0));
+    const sessions = repo.listSessions(conv.id);
+    repo.closeSessions(conv.id);
+    const open = (s: Partial<Pick<AgentSession, 'nativeSessionId' | 'forkAt' | 'seedContext' | 'startSeq'>>) =>
+      repo.createSession({ conversationId: conv.id, profileId: profile.id, providerId: profile.providerId, workingDir: conv.workingDir, mode: conv.mode, capabilities, startSeq, ...s });
+
+    // The left-out reply was the first of its session: that begins again as it did, with what the user agreed to send.
+    const first = old && old.startSeq >= (prev?.seq ?? 0) ? old : undefined;
+    if (moved) return void open({ seedContext: (first ?? sessions.findLast((s) => mine(s) && s.startSeq >= (prev?.seq ?? 0)))?.seedContext });
+    // No session of its own: the messages since its start are sent again each time.
+    const same = old ?? before;
+    if (!capabilities.resume && same) return void open({ startSeq: same.startSeq, seedContext: same.seedContext });
+    if (first?.seedContext) return void open({ seedContext: first.seedContext });
+    if (!kept.some((m) => m.role === 'user' || m.role === 'assistant')) return void open({});
+    // A conversation that was imported with its session: the first message here goes to another copy of that.
+    const source = `import:${profile.providerId}:`;
+    if (first && !prev?.sessionId && conv.source.startsWith(source)) return void open({ nativeSessionId: conv.source.slice(source.length) });
+    if (prev?.nativeRef && before?.nativeSessionId) return void open({ nativeSessionId: before.nativeSessionId, forkAt: prev.nativeRef });
+    open({ seedContext: this.textSoFar(conv.id, kept) });
+  }
+
+  /**
+   * The conversation as text, for a session that starts over. After a switch to another account, that is what the user
+   * agreed to send there and what followed, not what came before.
+   */
+  private textSoFar(conversationId: string, messages: Message[]): string | undefined {
+    const at = messages.findLastIndex(isHandoff);
+    const agreed = at < 0 ? undefined : this.d.repo.listSessions(conversationId).find((s) => s.startSeq === messages[at].seq);
+    const text = buildReplay(messages.slice(at + 1), this.pinTexts(conversationId));
+    return [agreed?.seedContext, text].filter(Boolean).join('\n\n') || undefined;
+  }
+
+  /** The messages of a conversation are not what they were: whoever shows it loads it again. */
+  private rewritten(conversationId: string): void {
+    this.bus.publish('conversation.rewritten', { conversationId });
+    this.bus.publish('conversation.updated', { conversationId, conversation: this.d.repo.getConversation(conversationId) });
+  }
+
+  // ------------------------------------------------------------------ files as they were before
+
+  /** Whether files are kept at all: on, unless the user turned it off. */
+  keepsFiles(): boolean {
+    return !!this.d.keeper && this.d.repo.getSetting('keepFiles', true);
+  }
+
+  undoProblem(folder: string): string | undefined {
+    return this.d.keeper?.problem(folder);
+  }
+
+  /** Adds what changed in the folder to the reply that just ended. */
+  private async noteFiles(run: ActiveRun, folder: string, before: FolderState): Promise<void> {
+    const after = await this.d.keeper!.take(folder);
+    const files = after ? FileKeeper.compare(before, after) : [];
+    if (files.length) run.msg.content.push(this.filesBlock(run.conversationId, run.msg.id, folder, files));
+  }
+
+  private filesBlock(conversationId: string, messageId: string, folder: string, files: StoredChange[], undid?: boolean): ContentBlock {
+    const c = this.d.repo.addFileChanges({ conversationId, messageId, folder, files });
+    const shown = files.slice(0, FILES_SHOWN).map((f) => ({ path: f.p, change: !f.b ? ('added' as const) : !f.a ? ('deleted' as const) : ('changed' as const) }));
+    return { type: 'files', id: c.id, files: shown, total: files.length, ...(undid ? { undid } : {}) };
+  }
+
+  /** The change, with the later ones in that folder if `since`. */
+  private changesOf(conversationId: string, id: string, since: boolean): { changes: FileChanges[]; later: number } {
+    this.mustConv(conversationId);
+    const c = this.d.keeper && this.d.repo.getFileChanges(conversationId, id);
+    if (!c) throw new WorkspaceError(410, 'gone', `The copies for this are no longer kept (they are for ${KEEP_FILES_DAYS} days).`);
+    const all = this.d.repo.listFileChanges(conversationId);
+    const later = all.slice(all.findIndex((x) => x.id === id) + 1).filter((x) => x.folder === c.folder);
+    return { changes: since ? [c, ...later] : [c], later: later.length };
+  }
+
+  private async plan(changes: FileChanges[]): Promise<{ now: FolderState; files: PlannedFile[] }> {
+    const { folder } = changes[0];
+    const now = fs.existsSync(folder) ? await this.d.keeper!.take(folder) : undefined;
+    if (!now) throw new WorkspaceError(409, 'no_undo', this.d.keeper!.problem(folder) ?? 'The folder of this conversation is no longer there.');
+    return { now, files: await this.d.keeper!.plan(changes, now) };
+  }
+
+  /** What putting the files back would do now, and the changes themselves. */
+  async fileChanges(conversationId: string, id: string, since: boolean) {
+    const keeper = this.d.keeper!;
+    const { changes, later } = this.changesOf(conversationId, id, since);
+    const { files } = await this.plan(changes);
+    let diff = '';
+    let truncated = false;
+    for (const f of files) {
+      if (diff.length > MAX_CHANGE_DIFF) {
+        truncated = true;
+        break;
+      }
+      const [b, a] = await Promise.all([keeper.content(changes[0].folder, f.before), keeper.content(changes[0].folder, f.after)]).catch(() => [undefined, undefined]);
+      if ([b, a].some((x) => x && (x.length > 1_000_000 || x.includes(0)))) diff += `diff --git a/${f.path} b/${f.path}\n(not shown: not a text file, or a very large one)\n`;
+      else diff += unifiedDiff(f.path, b?.toString('utf8'), a?.toString('utf8'));
+    }
+    return { folder: changes[0].folder, files: files.map(({ path: p, undo, state }) => ({ path: p, undo, state })), later, diff, truncated };
+  }
+
+  /** Puts the chosen files back. That is a change too, so it can be undone in turn. */
+  undoFiles(conversationId: string, id: string, input: { files: UndoChoice[]; since: boolean }, who: Who): Promise<Message> {
+    return this.reserve(conversationId, 'Wait for the reply to finish, or stop it, before putting files back.', async () => {
+      const { repo } = this.d;
+      const keeper = this.d.keeper!;
+      const { changes } = this.changesOf(conversationId, id, input.since);
+      const { folder } = changes[0];
+      for (const r of this.runs.values()) {
+        const c = repo.getConversation(r.conversationId);
+        if (c?.mode === 'agent' && c.workingDir && overlap(c.workingDir, folder)) throw new WorkspaceError(409, 'busy', 'An agent is working in this folder right now. Wait for it, or stop it first.');
+      }
+      const { now, files } = await this.plan(changes);
+      const chosen = input.files.map((f) => {
+        const p = files.find((x) => x.path === f.path);
+        if (!p || p.state !== f.state) throw new WorkspaceError(409, 'moved_on', 'These files changed in the meantime. Look at the list again.');
+        return p;
+      }).filter((p) => p.state === 'ready' || p.state === 'later');
+      if (!chosen.length) throw new WorkspaceError(400, 'nothing', 'Choose at least one file.');
+      const failed = await keeper.putBack(folder, chosen);
+      const after = await keeper.take(folder);
+      const done = after ? FileKeeper.compare(now, after).filter((f) => chosen.some((c) => c.path === f.p)) : [];
+      this.d.log.info(`workspace: ${done.length} file(s) in ${folder} were put back from ${who.name}`);
+      if (!done.length) throw new WorkspaceError(500, 'undo_failed', `Nothing could be put back: ${failed[0]?.path ?? ''} (${failed[0]?.error ?? 'unknown'})`);
+      const content: ContentBlock[] = failed.slice(0, 10).map((f) => ({ type: 'notice', text: `Not put back: ${f.path} (${f.error})` }));
+      const m = repo.addMessage({ conversationId, role: 'event', status: 'complete', content });
+      repo.updateMessage(m.id, { content: [this.filesBlock(conversationId, m.id, folder, done, true), ...content] });
+      const message = repo.getMessage(m.id)!;
+      this.bus.publish('message.created', { conversationId, message });
+      return message;
+    });
   }
 
   private async preflight(conv: Conversation, profile: Profile, modelOverride: string | undefined) {
@@ -483,7 +837,7 @@ export class Engine {
     return { adapter, caps, model, effort };
   }
 
-  private startRun(conv: Conversation, profile: Profile, adapter: AgentAdapter, choice: { model?: string; effort?: string }, text: string, images: RunImage[], userSeq: number): Message {
+  private startRun(conv: Conversation, profile: Profile, adapter: AgentAdapter, choice: { model?: string; effort?: string }, content: Prepared, userSeq: number): Message {
     const { repo } = this.d;
     const { model, effort } = choice;
     let session = repo.currentSession(conv.id);
@@ -496,7 +850,7 @@ export class Engine {
       // This provider can't give a running session other tools or another folder: a new one gets the text so far.
       repo.closeSessions(conv.id);
       session = undefined;
-      seedContext = buildReplay(repo.listMessages(conv.id).filter((m) => m.seq < userSeq), this.pinTexts(conv.id)) || undefined;
+      seedContext = this.textSoFar(conv.id, repo.listMessages(conv.id).filter((m) => m.seq < userSeq));
     }
     if (!session) {
       session = repo.createSession({
@@ -511,7 +865,7 @@ export class Engine {
       });
     }
     repo.updateSession(session.id, { status: 'running', mode: conv.mode, workingDir: conv.workingDir });
-    const msg = repo.addMessage({ conversationId: conv.id, role: 'assistant', content: [], status: 'streaming', providerId: profile.providerId, profileId: profile.id, model, effort, sessionId: session.id });
+    const msg = repo.addMessage({ conversationId: conv.id, role: 'assistant', content: content.notes.map((text) => ({ type: 'notice', text })), status: 'streaming', providerId: profile.providerId, profileId: profile.id, model, effort, sessionId: session.id });
     const run: ActiveRun = {
       conversationId: conv.id,
       profile,
@@ -529,10 +883,16 @@ export class Engine {
       failed: false,
     };
     this.runs.set(conv.id, run);
+    const aside = this.setAsideFor.get(conv.id);
+    if (aside) {
+      repo.setAside(conv.id, aside, msg.id);
+      msg.versions = repo.getMessage(msg.id)!.versions;
+      this.rewritten(conv.id);
+    }
     this.bus.publish('message.created', { conversationId: conv.id, message: msg });
     this.publishRuns();
     this.background(
-      this.execute(run, conv, adapter, text, images, userSeq).catch((e) => {
+      this.execute(run, conv, adapter, content, userSeq).catch((e) => {
         if (this.disposed) this.d.log.info('workspace: a reply stopped by the shutdown could not be saved; it is marked interrupted at the next start');
         else this.d.log.error('workspace run failed:', e);
       }),
@@ -540,26 +900,40 @@ export class Engine {
     return msg;
   }
 
-  private async execute(run: ActiveRun, conv: Conversation, adapter: AgentAdapter, text: string, images: RunImage[], userSeq: number): Promise<void> {
+  private async execute(run: ActiveRun, conv: Conversation, adapter: AgentAdapter, content: Prepared, userSeq: number): Promise<void> {
     const { repo } = this.d;
+    const { text } = content;
+    const caps = adapter.capabilities(run.profile);
+    const folder = conv.mode === 'agent' && this.keepsFiles() ? conv.workingDir : undefined;
+    const filesBefore = folder ? await this.d.keeper!.take(folder) : undefined;
     let result: RunResult = { status: 'failed' };
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (run.abort.signal.aborted) {
+        result = { status: 'interrupted' };
+        break;
+      }
       const session = repo.getSession(run.session.id) ?? run.session;
       run.session = session;
-      const stateless = !adapter.capabilities(run.profile).resume;
+      const stateless = !caps.resume;
       let turnText = text;
-      let history: { role: 'user' | 'assistant'; text: string }[] = [];
+      let { images, documents } = content;
+      let history: HistoryTurn[] = [];
       if (stateless) {
-        history = repo
-          .listMessages(conv.id)
-          .filter((m) => m.seq > session.startSeq && m.seq < userSeq && (m.role === 'user' || m.role === 'assistant') && m.status !== 'error')
-          .map((m) => ({ role: m.role as 'user' | 'assistant', text: plainText(m) }))
-          .filter((h) => h.text);
+        for (const m of repo.listMessages(conv.id)) {
+          if (m.seq <= session.startSeq || m.seq >= userSeq || (m.role !== 'user' && m.role !== 'assistant') || m.status === 'error') continue;
+          const { notes: _, ...turn } = await this.contentFor(m.content, plainText(m), run.profile, caps, true);
+          if (turn.text) history.push({ role: m.role, ...turn });
+        }
         // Providers want user/assistant turns to alternate; a user turn left without a reply joins this one.
         history = alternate(history);
-        if (history.length && history[history.length - 1].role === 'user') turnText = history.pop()!.text + '\n\n' + turnText;
+        if (history.at(-1)?.role === 'user') {
+          const left = history.pop()!;
+          turnText = left.text + '\n\n' + turnText;
+          images = [...left.images, ...images];
+          documents = [...left.documents, ...documents];
+        }
         if (session.seedContext) {
-          if (history.length && history[0].role === 'user') history[0] = { role: 'user', text: HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + history[0].text };
+          if (history.length && history[0].role === 'user') history[0] = { ...history[0], text: HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + history[0].text };
           else turnText = HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + text;
         }
       } else if (session.seedContext && !session.seedSent) {
@@ -589,10 +963,12 @@ export class Engine {
           cwd,
           text: turnText,
           images,
+          documents,
           history,
           nativeSessionId: session.nativeSessionId,
           // Until the first turn, an imported conversation points at the user's own session, which stays as it is.
-          fork: !!session.nativeSessionId && conv.source === localSource(run.profile.providerId, session.nativeSessionId),
+          fork: !!session.nativeSessionId && (!!session.forkAt || conv.source === localSource(run.profile.providerId, session.nativeSessionId)),
+          forkAt: session.forkAt,
           signal: run.abort.signal,
           emit: (e) => this.apply(run, e),
           requestPermission: (req) => this.askPermission(run, conv, req),
@@ -613,8 +989,6 @@ export class Engine {
       if (result.sessionLost && attempt === 0 && !run.abort.signal.aborted) {
         // Same profile, same account: start a fresh native session and give it the conversation so far.
         repo.closeSessions(conv.id);
-        const earlier = repo.listMessages(conv.id).filter((m) => m.seq < userSeq);
-        const seed = buildReplay(earlier, this.pinTexts(conv.id));
         const fresh = repo.createSession({
           conversationId: conv.id,
           profileId: run.profile.id,
@@ -623,7 +997,7 @@ export class Engine {
           mode: conv.mode,
           startSeq: userSeq - 1,
           capabilities: adapter.capabilities(run.profile),
-          seedContext: seed || undefined,
+          seedContext: this.textSoFar(conv.id, repo.listMessages(conv.id).filter((m) => m.seq < userSeq)),
         });
         repo.updateSession(fresh.id, { status: 'running' });
         run.session = fresh;
@@ -633,6 +1007,7 @@ export class Engine {
       }
       break;
     }
+    if (filesBefore) await this.noteFiles(run, folder!, filesBefore);
     this.finish(run, result);
   }
 
@@ -669,7 +1044,7 @@ export class Engine {
     run.msg.usage = hasUsage ? usage : undefined;
     run.msg.model = run.model;
     run.msg.effort = run.effort;
-    repo.updateMessage(run.msg.id, { content: run.msg.content, status, usage: run.msg.usage, model: run.model, effort: run.effort, sessionId: run.msg.sessionId, error: status === 'error' ? firstError(run.msg) : undefined });
+    repo.updateMessage(run.msg.id, { content: run.msg.content, status, usage: run.msg.usage, model: run.model, effort: run.effort, sessionId: run.msg.sessionId, error: status === 'error' ? firstError(run.msg) : undefined, nativeRef: status === 'complete' ? result.nativeRef : undefined });
     repo.updateSession(run.session.id, { status: result.status === 'failed' && !result.nativeSessionId && !run.session.nativeSessionId ? 'error' : 'idle' });
     repo.touchConversation(run.conversationId);
     this.runs.delete(run.conversationId);
@@ -728,8 +1103,9 @@ export class Engine {
       case 'session.created':
       case 'session.resumed':
         if (e.nativeSessionId !== run.session.nativeSessionId) {
-          this.d.repo.updateSession(run.session.id, { nativeSessionId: e.nativeSessionId });
+          this.d.repo.updateSession(run.session.id, { nativeSessionId: e.nativeSessionId, forkAt: undefined });
           run.session.nativeSessionId = e.nativeSessionId;
+          run.session.forkAt = undefined;
         }
         break;
       case 'message.started':
@@ -1085,7 +1461,7 @@ export class Engine {
     if (b.prompt.startsWith(HANDOFF_HEADER)) return b.prompt; // it has the context already
     const before = this.d.repo.listMessages(conversationId).filter((x) => x.seq < m.seq);
     const asked = before.findLast((x) => x.role === 'user');
-    const seed = buildReplay(before.filter((x) => x.seq < (asked?.seq ?? m.seq)), this.pinTexts(conversationId));
+    const seed = this.textSoFar(conversationId, before.filter((x) => x.seq < (asked?.seq ?? m.seq)));
     return seed ? HANDOFF_HEADER + seed + '\n\n---\n\n' + b.prompt : b.prompt;
   }
 
@@ -1142,7 +1518,7 @@ export class Engine {
       this.changed(run, true);
       this.publishRuns();
     }
-    const m = this.d.repo.addMessage({ conversationId, role: 'user', content: [{ type: 'text', text: t }, { type: 'notice', text: 'Added while the agent was working.' }], status: 'complete', profileId: run.profile.id, providerId: run.profile.providerId });
+    const m = this.d.repo.addMessage({ conversationId, role: 'user', content: [{ type: 'text', text: t }, { type: 'notice', text: STEERED }], status: 'complete', profileId: run.profile.id, providerId: run.profile.providerId });
     this.bus.publish('message.created', { conversationId, message: m });
     return m;
   }
@@ -1300,17 +1676,15 @@ export class Engine {
   // ------------------------------------------------------------------ attachments
 
   addAttachment(conversationId: string | undefined, name: string, mime: string, data: Buffer): { id: string; name: string; mime: string; size: number } {
-    if (!IMAGE_MIME.has(mime)) throw new WorkspaceError(415, 'bad_type', 'Attach a PNG, JPEG, GIF or WebP image.');
-    if (!looksLike(mime, data)) throw new WorkspaceError(415, 'bad_type', 'That file is not the image type it says it is.');
+    const f = readUpload(name, mime, data);
     if (conversationId) this.mustConv(conversationId);
     const dir = path.join(this.d.dataDir, 'attachments');
     fs.mkdirSync(dir, { recursive: true });
-    const ext = mime.split('/')[1].replace('jpeg', 'jpg');
-    const file = path.join(dir, `${crypto.randomUUID()}.${ext}`);
-    fs.writeFileSync(file, data);
-    const clean = name.replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || `image.${ext}`;
-    const id = this.d.repo.addAttachment({ conversationId, name: clean, mime, size: data.length, path: file });
-    return { id, name: clean, mime, size: data.length };
+    const file = path.join(dir, `${crypto.randomUUID()}.${f.ext}`);
+    fs.writeFileSync(file, f.data);
+    const clean = name.replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || `file.${f.ext}`;
+    const id = this.d.repo.addAttachment({ conversationId, name: clean, mime: f.mime, size: f.data.length, path: file });
+    return { id, name: clean, mime: f.mime, size: f.data.length };
   }
 
   // ------------------------------------------------------------------ helpers
@@ -1341,6 +1715,8 @@ export class Engine {
     for (const a of Object.values(this.d.adapters)) a?.dispose();
   }
 }
+
+type FileBlock = Extract<ContentBlock, { type: 'image' | 'attachment' }>;
 
 const openQuestions = (m: Message): QuestionBlock[] => m.content.filter((b): b is QuestionBlock => b.type === 'question' && b.state === 'pending');
 
@@ -1377,21 +1753,36 @@ function safeName(id: string): string {
 }
 
 /** Merges consecutive same-role turns (user/assistant must alternate, starting with the user). */
-function alternate(h: { role: 'user' | 'assistant'; text: string }[]): { role: 'user' | 'assistant'; text: string }[] {
-  const out: { role: 'user' | 'assistant'; text: string }[] = [];
+function alternate(h: HistoryTurn[]): HistoryTurn[] {
+  const out: HistoryTurn[] = [];
   for (const x of h) {
     const last = out[out.length - 1];
-    if (last && last.role === x.role) last.text += '\n\n' + x.text;
-    else out.push({ ...x });
+    if (last && last.role === x.role) {
+      last.text += '\n\n' + x.text;
+      last.images = [...last.images, ...x.images];
+      last.documents = [...last.documents, ...x.documents];
+    } else out.push({ ...x });
   }
   while (out.length && out[0].role !== 'user') out.shift();
   return out;
 }
 
-function looksLike(mime: string, b: Buffer): boolean {
-  if (mime === 'image/png') return b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  if (mime === 'image/jpeg') return b[0] === 0xff && b[1] === 0xd8;
-  if (mime === 'image/gif') return b.subarray(0, 4).toString('latin1') === 'GIF8';
-  if (mime === 'image/webp') return b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP';
-  return false;
+const isHandoff = (m: Message): boolean => m.content.some((b) => b.type === 'handoff');
+
+const STEERED = 'Added while the agent was working.';
+/** Added to a turn that was running already: it has no reply of its own. */
+const wasSteered = (m: Message): boolean => m.role === 'user' && m.content.some((b) => b.type === 'notice' && b.text === STEERED);
+
+/** One folder is the other, or is in it. */
+function overlap(a: string, b: string): boolean {
+  const [x, y] = [a, b].map((p) => path.resolve(p).toLowerCase() + path.sep);
+  return x.startsWith(y) || y.startsWith(x);
+}
+
+/** An agent doesn't see that its files were put back: it is told with the next message. */
+function undoneNote(events: Message[]): string {
+  const files = events.flatMap((m) => m.content.flatMap((b) => (b.type === 'files' && b.undid ? b.files.map((f) => f.path) : [])));
+  if (!files.length) return '';
+  const names = [...new Set(files)];
+  return `(Since your last reply, the user put files back to an earlier version. Read them again before you rely on them: ${names.slice(0, 50).join(', ')}${names.length > 50 ? ' and others' : ''})\n\n`;
 }

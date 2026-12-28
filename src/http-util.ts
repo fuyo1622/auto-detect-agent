@@ -1,5 +1,9 @@
 // Shared pieces of the HTTP servers: route and request types, errors, and body readers.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type http from 'node:http';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { Device } from './store.ts';
 
 export interface Ctx {
@@ -24,6 +28,8 @@ export interface Route {
   handler: Handler;
   /** Takes a raw body of at most this many bytes instead of JSON. */
   raw?: number;
+  /** Takes a large file: written to this folder first, `body` is its path. The handler moves or removes it. */
+  file?: { limit: number; dir: () => string };
   /** A JSON body limit other than JSON_LIMIT. */
   json?: number;
 }
@@ -49,6 +55,34 @@ export function readJson(req: http.IncomingMessage, limit = JSON_LIMIT): Promise
       throw new HttpError(400, 'Invalid JSON');
     }
   });
+}
+
+export async function readToFile(req: http.IncomingMessage, limit: number, dir: string): Promise<string> {
+  const tooLarge = () => new HttpError(413, 'Request too large');
+  if (Number(req.headers['content-length']) > limit) {
+    req.resume();
+    throw tooLarge();
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `.upload-${crypto.randomUUID()}`);
+  let size = 0;
+  try {
+    await pipeline(
+      req,
+      async function* (source: AsyncIterable<Buffer>) {
+        for await (const c of source) {
+          size += c.length;
+          if (size > limit) throw tooLarge();
+          yield c;
+        }
+      },
+      fs.createWriteStream(file, { flags: 'wx' }),
+    );
+    return file;
+  } catch (e) {
+    fs.rmSync(file, { force: true });
+    throw e;
+  }
 }
 
 export function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer> {

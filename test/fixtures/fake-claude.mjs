@@ -2,7 +2,8 @@
 // answers in Claude Code's stream-json format. In agent mode (--mcp-config) it starts the permission server named
 // in that config, exactly as Claude Code would, and asks it whether it may run a Bash command before "running" it.
 // FAKE_CLAUDE_KEY_SOURCE sets apiKeySource in the init message; FAKE_CLAUDE_LOST=1 reports a missing session.
-// "recall" in the prompt makes it say which session it goes on with, and whether as a copy.
+// "recall" in the prompt makes it say which session it goes on with, whether as a copy, and up to which message.
+// "what" makes it say which files came with the message.
 // "where" makes it say which folder it runs in.
 // "level" in the prompt makes it say which --model and --effort it was started with.
 // It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
@@ -19,8 +20,9 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
-const sessionId = opt('--session-id') ?? opt('--resume') ?? randomUUID();
+const sessionId = opt('--session-id') ?? (args.includes('--fork-session') ? undefined : opt('--resume')) ?? randomUUID();
 let prompt = '';
+let files = [];
 
 if (args[0] === 'auth' && args[1] === 'status') {
   const state = process.env.FAKE_CLAUDE_AUTH ?? 'claude.ai';
@@ -74,6 +76,13 @@ function controlServer() {
     for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
       const m = JSON.parse(buf.slice(0, i));
       buf = buf.slice(i + 1);
+      if (m.type === 'user' && args[0] === '-p') {
+        const content = m.message.content;
+        prompt = content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+        files = content.filter((b) => b.type !== 'text').map((b) => `${b.type} ${b.source.media_type}${b.title ? ` ${b.title}` : ''} ${Buffer.from(b.source.data, 'base64').length}`);
+        void main();
+        continue;
+      }
       // Anything but the question would be a message, which costs the user a turn.
       const asked = m.type === 'control_request' ? m.request?.subtype : undefined;
       if (!['get_usage', 'initialize', 'get_settings'].includes(asked)) throw new Error(`unexpected input: ${m.type}`);
@@ -97,7 +106,7 @@ function controlServer() {
       }
     }
   });
-  process.stdin.on('end', () => process.exit(0));
+  process.stdin.on('end', () => args[0] === '-p' || process.exit(0));
 }
 
 async function main() {
@@ -123,11 +132,11 @@ async function main() {
   }
 
   out({ type: 'stream_event', event: { type: 'message_start' } });
-  const words = /\bwhere\b/i.test(prompt) ? [process.cwd()] : /\brecall\b/i.test(prompt) ? [`${args.includes('--fork-session') ? 'copy of' : 'session'} ${opt('--resume') ?? 'nothing'}`] : /\blevel\b/i.test(prompt) ? [`model=${opt('--model') ?? 'none'} `, `effort=${opt('--effort') ?? 'none'} `, `env=${process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none'}`] : ['Hi ', 'from ', 'fake ', 'Claude.'];
+  const words = /\bwhere\b/i.test(prompt) ? [process.cwd()] : /\brecall\b/i.test(prompt) ? [`${args.includes('--fork-session') ? 'copy of' : 'session'} ${opt('--resume') ?? 'nothing'}${opt('--resume-session-at') ? ` at ${opt('--resume-session-at')}` : ''}`] : /\bwhat\b/i.test(prompt) ? [`files: ${files.join(', ') || 'none'}`] : /\blevel\b/i.test(prompt) ? [`model=${opt('--model') ?? 'none'} `, `effort=${opt('--effort') ?? 'none'} `, `env=${process.env.CLAUDE_CODE_EFFORT_LEVEL ?? 'none'}`] : ['Hi ', 'from ', 'fake ', 'Claude.'];
   for (const t of words) {
     out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } });
   }
-  out({ type: 'assistant', message: { model: 'claude-fake', content: [{ type: 'text', text: words.join('') }] } });
+  out({ type: 'assistant', uuid: randomUUID(), message: { model: 'claude-fake', content: [{ type: 'text', text: words.join('') }] } });
   out({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, total_cost_usd: 0.0123, usage: { input_tokens: 40, output_tokens: 6, cache_read_input_tokens: 10 } });
 }
 

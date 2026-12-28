@@ -22,6 +22,7 @@ import type {
   Task,
   TaskStatus,
   TokenUsage,
+  Version,
 } from './types.ts';
 
 type Row = Record<string, any>;
@@ -108,10 +109,33 @@ function toMessage(r: Row): Message {
     status: r.status,
     error: opt(r.error),
     usage: json<TokenUsage | undefined>(r.usage, undefined),
+    nativeRef: opt(r.native_ref),
+    versions: r.versions || undefined,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
 }
+
+/** With the number of other versions from that message on. */
+const MESSAGES = 'select m.*, (select count(*) from versions v where v.anchor_id = m.id) as versions from messages m';
+
+/** A file before (`b`) and after (`a`) a change: the ids of its contents, missing where there was no file. */
+export interface StoredChange {
+  p: string;
+  b?: string;
+  a?: string;
+}
+
+export interface FileChanges {
+  id: string;
+  conversationId: string;
+  messageId: string;
+  folder: string;
+  files: StoredChange[];
+  createdAt: number;
+}
+
+const toFileChanges = (r: Row): FileChanges => ({ id: r.id, conversationId: r.conversation_id, messageId: r.message_id, folder: r.folder, files: json<StoredChange[]>(r.files, []), createdAt: r.created_at });
 
 function toSession(r: Row): AgentSession {
   return {
@@ -128,6 +152,7 @@ function toSession(r: Row): AgentSession {
     seedContext: opt(r.seed_context),
     seedSent: !!r.seed_sent,
     startSeq: r.start_seq,
+    forkAt: opt(r.fork_at),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -370,7 +395,7 @@ export class Repo {
     const q = opts.query?.trim();
     if (q) {
       const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      where.push(`(title like ? escape '\\' or id in (select conversation_id from messages where content like ? escape '\\'))`);
+      where.push(`(title like ? escape '\\' or id in (select conversation_id from messages where aside is null and content like ? escape '\\'))`);
       args.push(like, like);
     }
     const limit = Math.min(Math.max(opts.limit ?? 200, 1), 500);
@@ -429,7 +454,7 @@ export class Repo {
     return msg;
   }
 
-  updateMessage(id: string, patch: Partial<Pick<Message, 'content' | 'status' | 'error' | 'usage' | 'model' | 'effort' | 'sessionId'>>): void {
+  updateMessage(id: string, patch: Partial<Pick<Message, 'content' | 'status' | 'error' | 'usage' | 'model' | 'effort' | 'sessionId' | 'nativeRef'>>): void {
     const sets: string[] = [];
     const args: (string | number | null)[] = [];
     if (patch.content !== undefined) sets.push('content = ?'), args.push(JSON.stringify(patch.content));
@@ -439,6 +464,7 @@ export class Repo {
     if (patch.model !== undefined) sets.push('model = ?'), args.push(patch.model);
     if (patch.effort !== undefined) sets.push('effort = ?'), args.push(patch.effort);
     if (patch.sessionId !== undefined) sets.push('session_id = ?'), args.push(patch.sessionId);
+    if (patch.nativeRef !== undefined) sets.push('native_ref = ?'), args.push(patch.nativeRef);
     if (!sets.length) return;
     sets.push('updated_at = ?');
     args.push(Date.now(), id);
@@ -446,12 +472,73 @@ export class Repo {
   }
 
   getMessage(id: string): Message | undefined {
-    const r = this.db.prepare('select * from messages where id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare(`${MESSAGES} where m.id = ?`).get(id) as Row | undefined;
     return r ? toMessage(r) : undefined;
   }
 
   listMessages(conversationId: string): Message[] {
-    return (this.db.prepare('select * from messages where conversation_id = ? order by seq').all(conversationId) as Row[]).map(toMessage);
+    return (this.db.prepare(`${MESSAGES} where m.conversation_id = ? and m.aside is null order by m.seq`).all(conversationId) as Row[]).map(toMessage);
+  }
+
+  // ------------------------------------------------------------------ other versions of a conversation
+
+  /** Takes messages out of the conversation, as one version that `anchorId` (the first message now there instead) leads to. */
+  setAside(conversationId: string, ids: string[], anchorId: string): void {
+    if (!ids.length) return;
+    const version = newId();
+    this.db.prepare('insert into versions(id, conversation_id, anchor_id, created_at) values (?, ?, ?, ?)').run(version, conversationId, anchorId, Date.now());
+    const put = this.db.prepare('update messages set aside = ? where id = ? and conversation_id = ? and aside is null');
+    for (const id of ids) put.run(version, id, conversationId);
+    // The versions its first message led to stay in reach.
+    this.db.prepare('update versions set anchor_id = ? where anchor_id = ?').run(anchorId, ids[0]);
+  }
+
+  /** Oldest first. */
+  listVersions(conversationId: string, anchorId: string): Version[] {
+    const rows = this.db.prepare('select * from versions where anchor_id = ? and conversation_id = ? order by created_at, rowid').all(anchorId, conversationId) as Row[];
+    return rows.map((v) => ({ id: v.id, createdAt: v.created_at, messages: (this.db.prepare(`${MESSAGES} where m.aside = ? order by m.seq`).all(v.id) as Row[]).map(toMessage) }));
+  }
+
+  /** Brings a version back: `now`, what is there instead, becomes a version itself. */
+  bringBack(conversationId: string, version: Version, now: string[]): void {
+    this.tx(() => {
+      this.db.prepare('update messages set aside = null where aside = ?').run(version.id);
+      this.db.prepare('delete from versions where id = ?').run(version.id);
+      this.setAside(conversationId, now, version.messages[0].id);
+    });
+  }
+
+  // ------------------------------------------------------------------ files that can be put back
+
+  addFileChanges(c: Omit<FileChanges, 'id' | 'createdAt'>): FileChanges {
+    const out: FileChanges = { ...c, id: newId(), createdAt: Date.now() };
+    this.db.prepare('insert into file_changes(id, conversation_id, message_id, folder, files, created_at) values (?, ?, ?, ?, ?, ?)').run(out.id, out.conversationId, out.messageId, out.folder, JSON.stringify(out.files), out.createdAt);
+    return out;
+  }
+
+  getFileChanges(conversationId: string, id: string): FileChanges | undefined {
+    const r = this.db.prepare('select * from file_changes where id = ? and conversation_id = ?').get(id, conversationId) as Row | undefined;
+    return r && toFileChanges(r);
+  }
+
+  /** Oldest first. */
+  listFileChanges(conversationId: string): FileChanges[] {
+    return (this.db.prepare('select * from file_changes where conversation_id = ? order by created_at, rowid').all(conversationId) as Row[]).map(toFileChanges);
+  }
+
+  /** What is still needed of the kept files: per folder, the ids of the contents. */
+  keptFiles(): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    for (const r of this.db.prepare('select folder, files from file_changes').all() as Row[]) {
+      const ids = out.get(r.folder) ?? new Set<string>();
+      for (const f of json<StoredChange[]>(r.files, [])) for (const id of [f.b, f.a]) if (id) ids.add(id);
+      out.set(r.folder, ids);
+    }
+    return out;
+  }
+
+  dropFileChanges(before: number): number {
+    return Number(this.db.prepare('delete from file_changes where created_at < ?').run(before).changes);
   }
 
   /** Messages left "streaming" by a crash or a closed app: they will never finish. */
@@ -478,11 +565,11 @@ export class Repo {
     this.db
       .prepare(
         `insert into agent_sessions(id, conversation_id, profile_id, provider_id, native_session_id, runtime_id, working_dir, mode, status, capabilities,
-          seed_context, seed_sent, start_seq, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+          seed_context, seed_sent, start_seq, fork_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
       .run(
         sess.id, sess.conversationId, sess.profileId, sess.providerId, sess.nativeSessionId ?? null, sess.runtimeId ?? null, sess.workingDir ?? null,
-        sess.mode, sess.status, JSON.stringify(sess.capabilities), sess.seedContext ?? null, sess.startSeq, now, now,
+        sess.mode, sess.status, JSON.stringify(sess.capabilities), sess.seedContext ?? null, sess.startSeq, sess.forkAt ?? null, now, now,
       );
     return sess;
   }
@@ -507,13 +594,13 @@ export class Repo {
     return (this.db.prepare("select * from agent_sessions where status = 'running' order by updated_at desc").all() as Row[]).map(toSession);
   }
 
-  updateSession(id: string, patch: Partial<Pick<AgentSession, 'nativeSessionId' | 'status' | 'workingDir' | 'mode' | 'runtimeId' | 'seedSent' | 'capabilities'>>): void {
+  updateSession(id: string, patch: Partial<Pick<AgentSession, 'nativeSessionId' | 'status' | 'workingDir' | 'mode' | 'runtimeId' | 'seedSent' | 'capabilities' | 'forkAt'>>): void {
     const s = this.getSession(id);
     if (!s) return;
     const n = { ...s, ...patch };
     this.db
-      .prepare('update agent_sessions set native_session_id = ?, status = ?, working_dir = ?, mode = ?, runtime_id = ?, seed_sent = ?, capabilities = ?, updated_at = ? where id = ?')
-      .run(n.nativeSessionId ?? null, n.status, n.workingDir ?? null, n.mode, n.runtimeId ?? null, n.seedSent ? 1 : 0, JSON.stringify(n.capabilities), Date.now(), id);
+      .prepare('update agent_sessions set native_session_id = ?, status = ?, working_dir = ?, mode = ?, runtime_id = ?, seed_sent = ?, capabilities = ?, fork_at = ?, updated_at = ? where id = ?')
+      .run(n.nativeSessionId ?? null, n.status, n.workingDir ?? null, n.mode, n.runtimeId ?? null, n.seedSent ? 1 : 0, JSON.stringify(n.capabilities), n.forkAt ?? null, Date.now(), id);
   }
 
   closeSessions(conversationId: string): void {
@@ -697,6 +784,25 @@ export class Repo {
     const id = newId();
     this.db.prepare('insert into attachments(id, conversation_id, name, mime, size, path, created_at) values (?, ?, ?, ?, ?, ?, ?)').run(id, a.conversationId ?? null, a.name, a.mime, a.size, a.path, Date.now());
     return id;
+  }
+
+  /** A file attached before the conversation existed belongs to it from the first message on. */
+  linkAttachments(conversationId: string, ids: string[]): void {
+    const put = this.db.prepare('update attachments set conversation_id = ? where id = ? and conversation_id is null');
+    for (const id of ids) put.run(conversationId, id);
+  }
+
+  attachmentPaths(conversationId: string): string[] {
+    return (this.db.prepare('select path from attachments where conversation_id = ?').all(conversationId) as Row[]).map((r) => r.path);
+  }
+
+  allAttachmentPaths(): string[] {
+    return (this.db.prepare('select path from attachments').all() as Row[]).map((r) => r.path);
+  }
+
+  /** Attached to a message that was never sent. Returns their paths. */
+  dropLooseAttachments(before: number): string[] {
+    return (this.db.prepare('delete from attachments where conversation_id is null and created_at < ? returning path').all(before) as Row[]).map((r) => r.path);
   }
 
   getAttachment(id: string): { id: string; conversationId?: string; name: string; mime: string; size: number; path: string } | undefined {

@@ -2,11 +2,11 @@
 // nothing is sent unless the profile has API usage switched on. The client is given the profile's key and base URL
 // explicitly, so it never picks up other credentials from the environment.
 import Anthropic from '@anthropic-ai/sdk';
-import fs from 'node:fs';
 import type { Capabilities, Profile } from '../types.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
-import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
+import { claudeContent } from './claude-content.ts';
+import { AdapterError, type AccountStatus, type AgentAdapter, type HistoryTurn, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
 export const ANTHROPIC_BASE = 'https://api.anthropic.com';
@@ -84,12 +84,7 @@ export class AnthropicAdapter implements AgentAdapter {
     if (!input.apiKey) throw new AdapterError('no_key', 'No API key saved for this profile.');
     const model = input.model || profile.settings.defaultModel || ANTHROPIC_DEFAULT_MODEL;
 
-    const content: Json[] = input.images.map((img) => ({
-      type: 'image',
-      source: { type: 'base64', media_type: img.mime, data: fs.readFileSync(img.path).toString('base64') },
-    }));
-    content.push({ type: 'text', text: input.text });
-    const messages: Json[] = [...input.history.map((h) => ({ role: h.role, content: h.text })), { role: 'user', content }];
+    const messages: Json[] = [...input.history, { ...input, role: 'user' } as HistoryTurn].map((t) => ({ role: t.role, content: claudeContent(t) }));
     const params: Json = { model, max_tokens: 32000, system: CHAT_PROMPT, messages };
     // On unless the user turned it off: a declined request is retried server-side on a fallback model.
     const useFallback = profile.settings.serverFallback !== false && FALLBACK_MODELS.has(model);

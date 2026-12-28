@@ -138,6 +138,7 @@ export type ContentBlock =
   | { type: 'text'; text: string }
   | { type: 'code'; language?: string; code: string }
   | { type: 'image'; attachmentId: string; mime: string; name?: string }
+  /** A PDF or a text file. */
   | { type: 'attachment'; attachmentId: string; mime: string; name: string; size: number }
   | { type: 'tool_call'; id: string; tool: string; title: string; input?: string; status: ToolStatus; output?: string; exitCode?: number | null; files?: string[] }
   | { type: 'tool_result'; id: string; output: string; isError?: boolean }
@@ -182,7 +183,14 @@ export type ContentBlock =
       answers?: string[][];
       by?: string;
     }
+  /** Files that changed while the agent worked, or that were put back. `id`: the change that can be undone. */
+  | { type: 'files'; id: string; files: FileChange[]; total: number; undid?: boolean }
   | { type: 'notice'; text: string };
+
+export interface FileChange {
+  path: string;
+  change: 'added' | 'changed' | 'deleted';
+}
 
 export interface Message {
   id: string;
@@ -199,8 +207,19 @@ export interface Message {
   status: MessageStatus;
   error?: string;
   usage?: TokenUsage;
+  /** The provider's own id for the end of this reply: its session can be continued from here (see RunInput.forkAt). */
+  nativeRef?: string;
+  /** How many other versions there are of the conversation from here on (it was edited, or answered again). */
+  versions?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+/** What a conversation was like from some message on, before that was edited or answered again. */
+export interface Version {
+  id: string;
+  createdAt: number;
+  messages: Message[];
 }
 
 export interface TokenUsage {
@@ -231,6 +250,8 @@ export interface AgentSession {
   seedSent: boolean;
   /** Messages after this seq belong to this session (stateless API providers replay them). */
   startSeq: number;
+  /** The next turn continues a copy of the native session that ends at this point of it (a Message.nativeRef). */
+  forkAt?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -274,6 +295,8 @@ export interface Capabilities {
   resume: boolean;
   fork: boolean;
   images: boolean;
+  /** How a PDF gets there: as it is, or as pictures of its pages. Text files go as text everywhere. */
+  pdf: 'native' | 'pages' | 'none';
   permissions: boolean;
   diff: boolean;
   usage: 'quota' | 'tokens' | 'cost' | 'none';

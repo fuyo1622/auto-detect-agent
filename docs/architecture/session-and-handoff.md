@@ -8,7 +8,8 @@ message holds content blocks:
 | Block | Holds |
 |---|---|
 | `text` | Markdown text (user text is shown escaped, assistant text rendered) |
-| `image` | an attachment id (images are checked by their bytes; PNG, JPEG, GIF, WebP) |
+| `image`, `attachment` | an attachment id, for a PDF or text file its name, type and size (see [overview.md](overview.md#attached-files)) |
+| `files` | what changed in the folder during a reply, or what was put back |
 | `tool_call` | tool, title, input, streamed output, exit code, files, status (running, completed, failed, declined) |
 | `permission` | what was asked (command, file change, tool), the options, and the answer, who answered, when |
 | `error` | message, code, whether a retry makes sense |
@@ -33,9 +34,29 @@ Switching profile closes it and opens a new one.
   agent mode therefore starts a new one with the conversation so far, and a notice says so.
 - **Copied session.** A conversation imported from an agent on this PC starts with the id of the original session. The
   first message forks it (`thread/fork`, `--fork-session`, `session/fork`); from then on it has a session of its own.
+- **Edited or answered again.** The conversation goes on from just before the message (below), in a new session.
 - **Lost session.** If the provider no longer knows the session (Codex forgot the thread, Claude Code says "No
   conversation found"), one new session is started on the same profile, seeded with the conversation so far, and
   the reply says so.
+
+## Editing a message and answering again
+
+Both replace a message and everything after it. The replaced part is kept as a **version** on the first message that is
+shown instead (`versions`), and going back to one keeps the present part as a version in turn.
+
+The agent must not know what was replaced, so its own session can't simply go on:
+
+| Provider | How it goes on from before the message |
+|---|---|
+| Codex | `thread/fork` with `lastTurnId` |
+| Claude Code | `--resume <id> --fork-session --resume-session-at <message>` |
+| Antigravity, or when the point is no longer known | a new session with the conversation up to there as text |
+| API providers | they get the messages on every turn anyway |
+
+- The old session stays as it was, so going back to a version continues from its real end.
+- Files stay as they are. The dialog says so and offers to put them back first.
+- A message from before a switch goes back to the profile it was written to. If that one is gone or off, it is refused.
+- Not while a reply is running, and not for text that was added to a running turn.
 
 ## Handoff between profiles
 
@@ -118,7 +139,7 @@ process start), so the next turn already runs with the new permissions. Moving b
 4. The original stays as it was.
 
 Not sent: logins, tokens, API keys, cookies, files, uncommitted changes, environment variables, running programs, and
-pictures. If the work depends on uncommitted changes, commit and push them yourself first.
+attached files. If the work depends on uncommitted changes, commit and push them yourself first.
 
 ## Permissions
 

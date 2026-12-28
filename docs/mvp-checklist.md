@@ -7,7 +7,7 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-28, version 0.10.7. `npm test`: 349/349. `npm run e2e:workspace:exe`: 90/90.
+Last updated 2026-12-28, version 0.10.8. `npm test`: 379/379. `npm run e2e:workspace:exe`: 111/111.
 `npm run e2e:hosts:exe`: 45/45. `npm run e2e:window:exe`: 35/35. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
 another test that starts Edge, Microsoft's push service accepts the "Stopped unexpectedly" push but doesn't deliver it.
 
@@ -37,7 +37,7 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Markdown, syntax highlighting, copy code, tables, math (MathML), collapsible tool output, timestamps | U (`ws-units`), B, L |
 | [x] | Stop, Retry, auto-scroll that respects manual scrolling, "Latest" button | B, L |
 | [x] | Untrusted Markdown can't inject HTML or script (allowlist test) | U |
-| [x] | Image attachments (byte-checked; only for providers that take images) | U |
+| [x] | Attachments: pictures, PDFs and text files, byte-checked (pictures only before 0.10.8) | U, B, L 2026-12-28 with Codex, Claude Code and Antigravity |
 
 ## Phase C — Coding agent
 
@@ -101,6 +101,9 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Claude Code works in the conversation's folder, notices a lost session, and a project's own settings need a yes (0.10.6) | U, B, L 2026-12-28 for the folder and the lost session |
 | [x] | Codex's questions with options, answered in the conversation, from the phone or another computer (0.10.7) | U, B, L 2026-12-28: two questions of Codex 0.180 answered by clicks, and it went on with them |
 | [~] | Forms of MCP servers, and a yes before an MCP tool runs in Codex (0.10.7) | U. The messages and answers were checked with the real Codex and a small MCP server (2026-12-28), not yet through the page |
+| [x] | Editing a sent message and answering the last one again, with the replaced part kept as an earlier version (0.10.8) | U, B, L 2026-12-28: Codex, Claude Code and Antigravity no longer knew what was replaced, and went on correctly after going back. Not live with the API providers |
+| [x] | Putting back files that an agent changed, one reply or everything since, and undoing that (0.10.8) | U, B, L 2026-12-28 with the three agents in a test folder |
+| [x] | Backing up the whole workspace and restoring it, by hand and once a day (0.10.8) | U, B, and a made-up workspace of 400 conversations and 232 MB. Not yet with a real workspace |
 
 ## Still to verify (needs the user)
 
