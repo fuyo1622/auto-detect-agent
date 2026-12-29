@@ -98,11 +98,13 @@ const pullDown = async (re) => {
   }
   await sees(re, 1000);
 };
-/** Whether the bar with the clock is dark. */
-const darkBar = () => {
+/** What is dark on the screen: the bar with the clock, and the page. */
+const dark = () => {
   const raw = adbRaw(['exec-out', 'screencap']); // width, height, format, color space, then 4 bytes for each point
-  const at = 16 + (raw.readUInt32LE(0) * 6 + (raw.readUInt32LE(0) >> 1)) * 4;
-  return raw[at] + raw[at + 1] + raw[at + 2] < 150;
+  const [w, h] = [raw.readUInt32LE(0), raw.readUInt32LE(4)];
+  const at = (y) => 16 + (y * w + (w >> 1)) * 4;
+  const isDark = (i) => raw[i] + raw[i + 1] + raw[i + 2] < 150;
+  return { bar: isDark(at(6)), page: isDark(at(Math.round(h * 0.7))) };
 };
 /** The page inside the app. */
 async function openDebugger() {
@@ -345,13 +347,20 @@ try {
   check('and it listens again', await listening(20000), titles(posted()));
 
   step('dark');
-  sh('cmd uimode night yes');
-  await sleep(2500);
-  shot('13-dark');
-  check('the bars follow the page into the dark', darkBar());
-  sh('cmd uimode night no');
-  await sleep(2500);
-  check('and back', !darkBar());
+  const took = [];
+  for (const night of [true, false, true, false, true, false]) {
+    const from = Date.now();
+    sh(`cmd uimode night ${night ? 'yes' : 'no'}`);
+    let now;
+    const same = () => (now = dark()).bar === night && now.page === night;
+    const ok = await until('the colours', same, 10000).then(Boolean, () => false);
+    const media = await page.run(`matchMedia('(prefers-color-scheme: dark)').matches`);
+    took.push(`${night ? 'dark' : 'light'} ${ok ? '' : 'NOT '}after ${Date.now() - from} ms (bar ${now.bar}, page ${now.page}, media ${media})`);
+    if (night && took.length === 1) shot('13-dark');
+    await sleep(500);
+  }
+  console.log(`        ${took.join('; ')}`);
+  check('the page and the bars follow the phone into the dark and back', !took.some((t) => t.includes('NOT')), took.join('; '));
 
   step('the phone restarts');
   page.close();
