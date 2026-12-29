@@ -200,21 +200,25 @@ public class PushService extends Service {
         .setContentTitle(getString(connected ? R.string.listening : R.string.waiting))
         .setContentIntent(open("/", 0))
         .setOngoing(true)
+        .setGroup(CONNECTION)
         .build();
   }
 
+  /** Each in a group of its own: Android would put them under one heading, and a tap there opens no conversation. */
   private void show(String data) {
     try {
       JSONObject m = new JSONObject(data);
       String tag = m.optString("tag", "");
+      if (tag.isEmpty()) tag = "m" + System.currentTimeMillis();
       String path = m.optString("url", "/");
-      notifications.notify(tag.isEmpty() ? "m" + System.currentTimeMillis() : tag, MESSAGE, new Notification.Builder(this, MESSAGES)
+      notifications.notify(tag, MESSAGE, new Notification.Builder(this, MESSAGES)
           .setSmallIcon(R.drawable.ic_badge)
           .setContentTitle(m.optString("title", getString(R.string.app_name)))
           .setContentText(m.optString("body", ""))
           .setStyle(new Notification.BigTextStyle().bigText(m.optString("body", "")))
           .setContentIntent(open(path, path.hashCode() | 1))
           .setAutoCancel(true)
+          .setGroup(tag)
           .build());
     } catch (JSONException e) {
       // not a message of ours

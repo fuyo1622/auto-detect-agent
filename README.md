@@ -303,6 +303,7 @@ npm run e2e:window     test of the app's window, which shows on the screen for a
                        e2e:window:exe tests dist\AgentMonitor.exe).
 npm run live:antigravity   checks the real Antigravity with a few small turns of your plan, in throwaway folders.
 npm run live:opencode  the same for opencode, with one of its free models
+npm run e2e:android    the Android app on an emulator; GitHub Actions runs it when the app changes ("Android app")
 npm run live:android   the Android app's connection to the PC, in plain Java (about a minute; needs the tools of
                        npm run android, given the same way)
 npm run release        see Publishing

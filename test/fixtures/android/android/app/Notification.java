@@ -51,6 +51,10 @@ public class Notification {
       return this;
     }
 
+    public Builder setGroup(String key) {
+      return this;
+    }
+
     public Notification build() {
       return n;
     }

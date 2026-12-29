@@ -82,7 +82,7 @@ const posted = () => sh('dumpsys notification --noredact').split('NotificationRe
 const shows = (re, ms = 10000) => until(`a notification with ${re}`, () => posted().find((r) => re.test(r)), ms).then(Boolean, () => false);
 const service = () => sh(`dumpsys activity services ${PKG}`);
 const listening = (ms = 15000) => shows(/Listening for messages/, ms);
-const alarm = () => sh('dumpsys alarm').includes(`${PKG}/.PushService`);
+const alarm = () => new RegExp(`Alarm\\{[^}\\n]*${PKG.replaceAll('.', '\\.')}\\}`).test(sh('dumpsys alarm'));
 const start = (extra = '') => sh(`am start -W -n ${PKG}/.MainActivity ${extra}`);
 const pid = () => sh(`pidof ${PKG}`).trim();
 
