@@ -2,6 +2,7 @@ package android.content;
 
 public class Intent {
   public String action;
+  /** Where on the page it leads. */
   public String extra;
 
   public Intent(Context context, Class<?> target) {}
@@ -16,7 +17,7 @@ public class Intent {
   }
 
   public Intent putExtra(String name, String value) {
-    extra = value;
+    if (name.equals("path")) extra = value;
     return this;
   }
 

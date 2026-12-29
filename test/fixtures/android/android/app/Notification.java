@@ -55,6 +55,15 @@ public class Notification {
       return this;
     }
 
+    public Builder setGroupSummary(boolean on) {
+      n.title = "heading";
+      return this;
+    }
+
+    public Builder setGroupAlertBehavior(int how) {
+      return this;
+    }
+
     public Notification build() {
       return n;
     }

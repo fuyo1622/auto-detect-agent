@@ -80,12 +80,29 @@ const tap = async (re, ms) => {
 /** The app's notifications that Android shows now, each as its dump. */
 const posted = () => sh('dumpsys notification --noredact').split('NotificationRecord(').slice(1).filter((r) => r.includes(`pkg=${PKG}`));
 const shows = (re, ms = 10000) => until(`a notification with ${re}`, () => posted().find((r) => re.test(r)), ms).then(Boolean, () => false);
-const service = () => sh(`dumpsys activity services ${PKG}`);
+const service = () => sh(`dumpsys activity services ${PKG}/.PushService`);
 const listening = (ms = 15000) => shows(/Listening for messages/, ms);
 const alarm = () => new RegExp(`Alarm\\{[^}\\n]*${PKG.replaceAll('.', '\\.')}\\}`).test(sh('dumpsys alarm'));
 const start = (extra = '') => sh(`am start -W -n ${PKG}/.MainActivity ${extra}`);
 const pid = () => sh(`pidof ${PKG}`).trim();
 
+/** Pulls the notifications down. Right after waking up, a phone may not do it yet. */
+const pullDown = async (re) => {
+  for (let i = 0; i < 5; i++) {
+    sh('input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; cmd statusbar collapse');
+    await sleep(1500);
+    sh('cmd statusbar expand-notifications');
+    await sleep(1500);
+    if (screen().some(matches(re))) return;
+  }
+  await sees(re, 1000);
+};
+/** Whether the bar with the clock is dark. */
+const darkBar = () => {
+  const raw = adbRaw(['exec-out', 'screencap']); // width, height, format, color space, then 4 bytes for each point
+  const at = 16 + (raw.readUInt32LE(0) * 6 + (raw.readUInt32LE(0) >> 1)) * 4;
+  return raw[at] + raw[at + 1] + raw[at + 2] < 150;
+};
 /** The page inside the app. */
 async function openDebugger() {
   sh('true');
@@ -245,20 +262,24 @@ try {
   check('the approval request arrives all the same', await shows(/Approval needed/, 20000), posted().join());
   sh('dumpsys deviceidle unforce');
   sh('dumpsys battery reset');
-  sh('input keyevent KEYCODE_WAKEUP');
-  sh('wm dismiss-keyguard');
-  await sleep(1500);
-  sh('cmd statusbar expand-notifications');
-  await sees(/^Approval needed$/);
+  await pullDown(/^Approval needed$/);
   shot('08-notifications');
   await tap(/^Approval needed$/);
   await page.has('[data-w=perm][data-d=allow]', 20000);
-  check('a tap on it opens that conversation', (await page.run('location.hash')).includes(conv.id), await page.run('location.hash'));
+  check('a tap on it opens that conversation', /Please run the tests/.test(await page.text('#ws-msgs')));
+  await sleep(1000);
+  const left = () => posted().filter((r) => !/Listening for messages/.test(r));
+  check('that notification is gone, the other one stays', left().some((r) => /Test notification from/.test(r)) && !left().some((r) => /Approval needed/.test(r)), left().join());
   await sleep(1000);
   shot('09-approval');
   await page.click('[data-w=perm][data-d=allow]');
   await until('the reply', () => page.run(`!document.querySelector('[data-w=perm]')`), 30000);
   check('allowed on the phone, the agent goes on', /hello-from-fake/.test(await page.text('#ws-msgs')), await page.text('#ws-msgs'));
+
+  await pullDown(/^Test notification from/);
+  await tap(/^Test notification from/);
+  await until('the last notification to go', () => !left().length, 5000).catch(() => undefined);
+  check('after the last one nothing is left but the connection’s own', !left().length, left().join());
 
   step('files');
   fs.writeFileSync(path.join(HERE, 'notes.md'), 'Notes from the phone\n');
@@ -319,7 +340,10 @@ try {
   sh('cmd uimode night yes');
   await sleep(2500);
   shot('13-dark');
+  check('the bars follow the page into the dark', darkBar());
   sh('cmd uimode night no');
+  await sleep(2500);
+  check('and back', !darkBar());
 
   step('the phone restarts');
   page.close();
@@ -343,8 +367,9 @@ try {
   await page.has('#ws-input, [data-tab=settings]', 60000);
   await toSettings();
   await page.click('[data-act=push-off]');
-  await until('the service to end', () => !/ServiceRecord/.test(service()), 15000).catch(() => undefined);
-  check('it stops, with its notification and its alarm', !/ServiceRecord/.test(service()) && !posted().some((r) => /Listening|reached/.test(r)) && !alarm(), service());
+  const gone = () => !/ServiceRecord/.test(service()) && !posted().some((r) => /Listening|reached/.test(r)) && !alarm();
+  await until('the service to end', gone, 15000).catch(() => undefined);
+  check('it stops, with its notification and its alarm', gone(), `${service()} ${posted().join()} ${alarm()}`);
 } catch (e) {
   check('no error in the test', false, e.stack);
 } finally {

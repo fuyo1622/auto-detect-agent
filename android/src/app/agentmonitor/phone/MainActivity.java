@@ -9,6 +9,8 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -19,6 +21,7 @@ import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
@@ -44,6 +47,8 @@ import java.io.OutputStream;
 public class MainActivity extends Activity {
   /** Where on the page a notification leads, like "/#c=...". */
   static final String PATH = "path";
+  /** Which notification it was. */
+  static final String TAG = "tag";
   private static final int FILES = 1;
   private static final int NOTIFY = 2;
 
@@ -64,13 +69,17 @@ public class MainActivity extends Activity {
     setContentView(root);
     if (settings.origin() == null) showSetup();
     else openPage(pathOf(getIntent()));
-    if (saved == null) openLink(getIntent());
+    if (saved == null) {
+      openLink(getIntent());
+      if (getIntent().hasExtra(TAG)) PushService.opened(this, getIntent().getStringExtra(TAG));
+    }
     if (settings.token() != null) startForegroundService(new Intent(this, PushService.class));
   }
 
   @Override
   protected void onNewIntent(Intent intent) {
     super.onNewIntent(intent);
+    if (intent.hasExtra(TAG)) PushService.opened(this, intent.getStringExtra(TAG));
     if (intent.getData() != null) openLink(intent);
     else if (settings.origin() != null && intent.hasExtra(PATH)) {
       String path = pathOf(intent);
@@ -89,6 +98,21 @@ public class MainActivity extends Activity {
   protected void onStop() {
     started = false;
     super.onStop();
+  }
+
+  /** Light or dark: the page follows by itself, the bars around it don't. */
+  @Override
+  @SuppressWarnings("deprecation") // what replaces these came after Android 10
+  public void onConfigurationChanged(Configuration now) {
+    super.onConfigurationChanged(now);
+    Window window = getWindow();
+    int page = getColor(R.color.page);
+    window.setBackgroundDrawable(new ColorDrawable(page));
+    window.setStatusBarColor(page);
+    window.setNavigationBarColor(page);
+    int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+    window.getDecorView().setSystemUiVisibility(getResources().getBoolean(R.bool.light_bars) ? light : 0);
+    if (web != null) web.setBackgroundColor(page);
   }
 
   @Override

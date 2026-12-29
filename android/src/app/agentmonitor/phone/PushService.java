@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -13,6 +14,7 @@ import android.net.Network;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.service.notification.StatusBarNotification;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -31,6 +33,7 @@ public class PushService extends Service {
   private static final String CONNECTION = "connection";
   private static final int ONGOING = 1;
   private static final int MESSAGE = 2;
+  private static final int HEADING = 3;
   private static final int SILENCE_MS = 5 * 60_000;
   private static final long FIRST_WAIT_MS = 5_000;
   private static final long LAST_WAIT_MS = 5 * 60_000;
@@ -198,35 +201,61 @@ public class PushService extends Service {
     return new Notification.Builder(this, CONNECTION)
         .setSmallIcon(R.drawable.ic_badge)
         .setContentTitle(getString(connected ? R.string.listening : R.string.waiting))
-        .setContentIntent(open("/", 0))
+        .setContentIntent(open("/", null, 0))
         .setOngoing(true)
-        .setGroup(CONNECTION)
         .build();
   }
 
-  /** Each in a group of its own: Android would put them under one heading, and a tap there opens no conversation. */
   private void show(String data) {
     try {
       JSONObject m = new JSONObject(data);
       String tag = m.optString("tag", "");
       if (tag.isEmpty()) tag = "m" + System.currentTimeMillis();
       String path = m.optString("url", "/");
+      PendingIntent intent = open(path, tag, tag.hashCode() | 1);
       notifications.notify(tag, MESSAGE, new Notification.Builder(this, MESSAGES)
           .setSmallIcon(R.drawable.ic_badge)
           .setContentTitle(m.optString("title", getString(R.string.app_name)))
           .setContentText(m.optString("body", ""))
           .setStyle(new Notification.BigTextStyle().bigText(m.optString("body", "")))
-          .setContentIntent(open(path, path.hashCode() | 1))
+          .setContentIntent(intent)
           .setAutoCancel(true)
-          .setGroup(tag)
+          .setGroup(MESSAGES)
           .build());
+      heading(this, intent);
     } catch (JSONException e) {
       // not a message of ours
     }
   }
 
-  private PendingIntent open(String path, int request) {
-    Intent intent = new Intent(this, MainActivity.class).putExtra(MainActivity.PATH, path).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+  /**
+   * What Android shows several messages under. Without one of ours it makes its own, and a tap there only opens the app:
+   * ours leads to the newest message.
+   */
+  private static void heading(Context context, PendingIntent newest) {
+    context.getSystemService(NotificationManager.class).notify(HEADING, new Notification.Builder(context, MESSAGES)
+        .setSmallIcon(R.drawable.ic_badge)
+        .setContentIntent(newest)
+        .setGroup(MESSAGES)
+        .setGroupSummary(true)
+        .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+        .build());
+  }
+
+  /** The message with this tag was opened: it goes, and the heading leads to the newest of the others or goes too. */
+  static void opened(Context context, String tag) {
+    NotificationManager notifications = context.getSystemService(NotificationManager.class);
+    notifications.cancel(tag, MESSAGE);
+    StatusBarNotification newest = null;
+    for (StatusBarNotification n : notifications.getActiveNotifications()) {
+      if (n.getId() == MESSAGE && !tag.equals(n.getTag()) && (newest == null || n.getPostTime() > newest.getPostTime())) newest = n;
+    }
+    if (newest == null) notifications.cancel(HEADING);
+    else heading(context, newest.getNotification().contentIntent);
+  }
+
+  private PendingIntent open(String path, String tag, int request) {
+    Intent intent = new Intent(this, MainActivity.class).putExtra(MainActivity.PATH, path).putExtra(MainActivity.TAG, tag).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     return PendingIntent.getActivity(this, request, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
   }
 }

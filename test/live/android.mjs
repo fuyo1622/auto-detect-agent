@@ -93,6 +93,7 @@ try {
   await sleep(1500); // Android reports the network right after the start, and it connects again
   let m = await arrives();
   check('a message is shown at once, and opens its page', m?.after < 1500 && /MESSAGE .+ \| .+ \| \//.test(m.shown), `${JSON.stringify(m)} ${all()}`);
+  check('and so does the heading over several', / \| \/$/.test(await hears('ONGOING heading')), all());
 
   tell('network');
   await sleep(1500);
