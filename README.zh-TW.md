@@ -28,22 +28,22 @@ Agent Monitor 絕不會替你登入代理，也不會挪用它們的登入資料
 
 ## 安裝
 
-1. **建立 `AgentMonitor.exe`**（需要 Node.js 24 以上，只有建立時才需要）：
+1. **下載 `AgentMonitor.exe`**：到[最新的發布版本](https://github.com/fuyo1622/auto-detect-agent/releases/latest)下載，所有內容都在這一個
+   檔案裡。也可以自己建立 `dist\AgentMonitor.exe`（需要 Node.js 24 以上，只有建立時才需要；自己建立的版本預設不含
+   Android App，見英文版的 [Publishing](README.md#publishing)）：
    ```
    npm install
    npm run build
    ```
-   完成後會得到 `dist\AgentMonitor.exe`，所有內容都在這一個檔案裡。
-2. **按兩下 `dist\AgentMonitor.exe`。** 它會為你的 Windows 使用者安裝（不需要系統管理員權限），建立開始功能表項目，
+2. **按兩下 `AgentMonitor.exe`。** 它會為你的 Windows 使用者安裝（不需要系統管理員權限），建立開始功能表項目，
    然後啟動、顯示系統匣圖示（可能收在 **^** 裡），並在自己的視窗中開啟手機設定。從網路下載的檔案沒有簽章，Windows
    可能會先警告：請選**其他資訊 → 仍要執行**。
 
 **開啟方式：**從開始功能表，或點系統匣圖示。關閉視窗後，Agent Monitor 仍會在時鐘旁繼續執行；要停止它，請在系統匣選單
 選**結束 Agent Monitor**。
 
-**更新：**重新建立，再按兩下新的 `dist\AgentMonitor.exe`。它會取代執行中的版本，並保留已配對的手機、設定和對話。
-正式發布的版本也能從這個專案的發布頁自行更新：有新版本時側邊欄會提示，在你按下**更新**之前不會安裝任何東西
-（見英文版的 [Publishing](README.md#publishing)；目前還沒有任何發布版本）。
+**更新：**Agent Monitor 會查看這個專案的發布頁：有新版本時側邊欄會提示，在你按下**更新**之前不會安裝任何東西。
+也可以自己按兩下較新的 `AgentMonitor.exe`，它會取代執行中的版本。兩種方式都會保留已配對的手機、設定和對話。
 
 ## 手機設定（只需一次，約 10 分鐘）
 

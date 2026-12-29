@@ -27,8 +27,6 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 
 ## Later
 
-- **The first release.** Self-update is built and tested with a test key. It starts to work with the first published
-  version that has a real signing key; that one still has to be installed by hand.
 - **An Authenticode certificate** (paid), so that Windows doesn't warn about the first download.
 - **Backups into a folder of your choice**, such as another disk or a synced folder.
 - **Questions with options from Claude Code and Antigravity**, with the card that Codex and opencode have.

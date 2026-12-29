@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import * as ResEdit from 'resedit';
+import { notices } from './notices.ts';
 import { buildWindow } from './window.ts';
 
 const require = createRequire(import.meta.url);
@@ -34,7 +35,7 @@ const windowDir = path.join(BUILD, 'window');
 const windowFiles = await buildWindow(windowDir, version);
 
 step('bundling the agent');
-await esbuild.build({
+const bundle = await esbuild.build({
   entryPoints: [path.join(ROOT, 'src', 'main.ts')],
   bundle: true,
   platform: 'node',
@@ -48,10 +49,13 @@ await esbuild.build({
   },
   banner: { js: "const __importMetaUrl = require('node:url').pathToFileURL(__filename).href;" },
   logLevel: 'warning',
+  metafile: true,
 });
+const licenses = path.join(BUILD, 'THIRD-PARTY-NOTICES.txt');
+fs.writeFileSync(licenses, notices(ROOT, Object.keys(bundle.metafile.inputs)));
 
 step('packing the web app, window, tray script and helper');
-const assets: Record<string, string> = { 'tray.ps1': path.join(ROOT, 'scripts', 'tray.ps1'), 'pdf-pages.ps1': path.join(ROOT, 'scripts', 'pdf-pages.ps1'), 'proc-helper.exe': helperExe };
+const assets: Record<string, string> = { 'tray.ps1': path.join(ROOT, 'scripts', 'tray.ps1'), 'pdf-pages.ps1': path.join(ROOT, 'scripts', 'pdf-pages.ps1'), 'proc-helper.exe': helperExe, 'window/THIRD-PARTY-NOTICES.txt': licenses };
 for (const f of windowFiles) assets[`window/${f}`] = path.join(windowDir, f);
 for (const f of fs.readdirSync(path.join(ROOT, 'web'), { recursive: true }) as string[]) {
   const full = path.join(ROOT, 'web', f);

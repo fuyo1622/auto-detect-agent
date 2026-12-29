@@ -30,13 +30,14 @@ subscription, and reads the status that program reports.
 
 ## Install
 
-1. **Build `AgentMonitor.exe`** (needs Node.js 24 or later, only for building):
+1. **Download `AgentMonitor.exe`** from the [latest release](https://github.com/fuyo1622/auto-detect-agent/releases/latest):
+   one file with everything inside (it carries its own Node). Or build it yourself, as `dist\AgentMonitor.exe` (needs Node.js 24
+   or later, only for building; your own copy has no Android app unless you build that too, see [Publishing](#publishing)):
    ```
    npm install
    npm run build
    ```
-   The result is `dist\AgentMonitor.exe`, one file with everything inside (it carries its own Node).
-2. **Double-click `dist\AgentMonitor.exe`.** It installs itself for your Windows user (no admin rights): a Start menu
+2. **Double-click `AgentMonitor.exe`.** It installs itself for your Windows user (no admin rights): a Start menu
    entry and an entry in Settings → Apps. Then it starts, shows a tray icon (maybe under **^**), and opens its window at
    the phone setup. It doesn't start by itself when you sign in unless you turn that on (Settings → **Start when you sign in**).
    A copy downloaded from the internet is unsigned, so Windows may warn first: **More info → Run anyway**.
@@ -45,10 +46,9 @@ subscription, and reads the status that program reports.
 taskbar if you like. Closing the window leaves Agent Monitor running next to the clock; **Quit Agent Monitor** in the
 tray menu stops it. Links to other sites open in your default browser.
 
-**Update:** build again and double-click the new `dist\AgentMonitor.exe`. Builds made for publishing can also update
-themselves from this project's releases: the sidebar says when there is a newer version, and nothing is installed until
-you click **Update** (see [Publishing](#publishing); there is no release yet). It replaces the running copy. Paired phones,
-settings and conversations are kept. The first start of a version with a new database format keeps a copy of the old one
+**Update:** Agent Monitor looks at this project's releases: the sidebar says when there is a newer version, and nothing is
+installed until you click **Update** (see [Publishing](#publishing)). You can also double-click a newer `AgentMonitor.exe`
+yourself, which replaces the running copy. Paired phones, settings and conversations are kept. The first start of a version with a new database format keeps a copy of the old one
 next to it (`workspace.db.bak-v<n>`); to go back to an older version, quit Agent
 Monitor, delete `workspace.db`, `workspace.db-wal` and `workspace.db-shm`, and rename that copy to `workspace.db`.
 

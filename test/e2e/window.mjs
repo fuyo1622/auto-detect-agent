@@ -102,6 +102,7 @@ try {
   const config = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
   check('the window knows the address and its own data folder', config.url === ADMIN && path.resolve(config.data) === path.join(DATA, 'window'), JSON.stringify(config));
   if (EXE) check('Microsoft’s license comes with its web view files', fs.existsSync(path.join(path.dirname(WINDOW), 'WebView2-LICENSE.txt')));
+  if (EXE) check('and those of Node and the packages inside', /Node\.js v24[\s\S]*web-push/.test(fs.readFileSync(path.join(path.dirname(WINDOW), 'THIRD-PARTY-NOTICES.txt'), 'utf8')));
 
   step('opening');
   win = run();
