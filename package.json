@@ -31,6 +31,7 @@
     "e2e:update": "node test/e2e/update.mjs",
     "release": "node scripts/release.ts",
     "android": "node scripts/android.ts",
+    "e2e:android": "node test/e2e/android.mjs",
     "e2e:window": "node test/e2e/window.mjs",
     "e2e:window:exe": "node test/e2e/window.mjs --exe",
     "live:android": "node test/live/android.mjs",

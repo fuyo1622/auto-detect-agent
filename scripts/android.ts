@@ -4,7 +4,7 @@
 //                                   same key, so keep ~/.agent-monitor-release (its password is encrypted for this user).
 //   node scripts/android.ts         builds. --jdk <folder> and --sdk <folder>, or JAVA_HOME and ANDROID_HOME.
 //   node scripts/android.ts --test  a build for the emulator: signed with a throwaway key, may go without https, and is
-//                                   written to build/android instead.
+//                                   written to build/android instead. Works on Linux too (.github/workflows/android.yml).
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -34,7 +34,8 @@ function newest(dir: string): string {
 }
 
 const jdk = folder('--jdk', 'JAVA_HOME');
-const tool = (name: string) => path.join(jdk, 'bin', `${name}.exe`);
+const EXE = process.platform === 'win32' ? '.exe' : '';
+const tool = (name: string) => path.join(jdk, 'bin', name + EXE);
 const run = (file: string, args: string[], env: Record<string, string> = {}) => execFileSync(file, args, { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, ...env } });
 
 /** Passwords go through the environment: other processes can read command lines. */
@@ -71,7 +72,7 @@ for (const [from, to] of [['icon-maskable-512', 'drawable-nodpi/ic_foreground'],
 }
 const manifest = fs.readFileSync(path.join(APP, 'AndroidManifest.xml'), 'utf8');
 fs.writeFileSync(at('AndroidManifest.xml'), TEST ? manifest.replace('usesCleartextTraffic="false"', 'usesCleartextTraffic="true"') : manifest);
-const aapt = path.join(tools, 'aapt2.exe');
+const aapt = path.join(tools, `aapt2${EXE}`);
 run(aapt, ['compile', '--dir', at('res'), '-o', at('res.zip')]);
 run(aapt, [
   'link', '-I', androidJar, '--manifest', at('AndroidManifest.xml'), '--java', at('gen'), '-o', at('app.apk'), '--min-sdk-version', MIN_SDK, '--target-sdk-version', TARGET_SDK,
@@ -85,7 +86,7 @@ run(tool('java'), ['-cp', path.join(tools, 'lib', 'd8.jar'), 'com.android.tools.
 run(tool('jar'), ['--update', '--no-manifest', '--file', at('app.apk'), '-C', at('dex'), 'classes.dex']);
 
 step('signing');
-run(path.join(tools, 'zipalign.exe'), ['-p', '-f', '4', at('app.apk'), at('aligned.apk')]);
+run(path.join(tools, `zipalign${EXE}`), ['-p', '-f', '4', at('app.apk'), at('aligned.apk')]);
 let keystore = path.join(KEYS, 'android.p12');
 let password = 'throwaway';
 if (TEST) makeKeystore((keystore = at('test.p12')), password);

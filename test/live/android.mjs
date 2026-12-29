@@ -12,6 +12,7 @@ const STAND_INS = path.join(ROOT, 'test', 'fixtures', 'android');
 const arg = (flag, variable) => (process.argv.includes(flag) ? process.argv[process.argv.indexOf(flag) + 1] : process.env[variable]);
 const jdk = arg('--jdk', 'JAVA_HOME');
 const sdk = arg('--sdk', 'ANDROID_HOME');
+const EXE = process.platform === 'win32' ? '.exe' : '';
 const PORT = 17445;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let passed = 0;
@@ -26,9 +27,9 @@ fs.mkdirSync(path.join(HERE, 'stand-ins'), { recursive: true });
 execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'android.ts'), '--test', '--jdk', jdk, '--sdk', sdk], { stdio: ['ignore', 'ignore', 'ignore'] });
 const classes = path.join(ROOT, 'build', 'android', 'classes');
 const platforms = path.join(sdk, 'platforms');
-const androidJar = path.join(platforms, fs.readdirSync(platforms).sort().at(-1), 'android.jar');
+const androidJar = path.join(platforms, fs.readdirSync(platforms).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1), 'android.jar');
 const sources = fs.readdirSync(STAND_INS, { recursive: true }).filter((f) => f.endsWith('.java')).map((f) => path.join(STAND_INS, f));
-execFileSync(path.join(jdk, 'bin', 'javac.exe'), ['-encoding', 'UTF-8', '-d', path.join(HERE, 'stand-ins'), '-classpath', [classes, androidJar].join(path.delimiter), ...sources], { stdio: 'inherit' });
+execFileSync(path.join(jdk, 'bin', `javac${EXE}`), ['-encoding', 'UTF-8', '-d', path.join(HERE, 'stand-ins'), '-classpath', [classes, androidJar].join(path.delimiter), ...sources], { stdio: 'inherit' });
 
 fs.writeFileSync(path.join(HERE, 'config.json'), JSON.stringify({
   phonePort: PORT - 1, adminPort: PORT, dryRun: true, tray: false, checkUpdates: false,
@@ -60,7 +61,7 @@ try {
   const push = () => ask(PHONE, 'POST', '/api/push/test', {}, token);
   await ask(PHONE, 'POST', '/api/push/subscribe', { app: true }, token);
 
-  phone = spawn(path.join(jdk, 'bin', 'java.exe'), ['-cp', [path.join(HERE, 'stand-ins'), classes, androidJar].join(path.delimiter), 'Phone', PHONE], { stdio: ['pipe', 'pipe', 'inherit'] });
+  phone = spawn(path.join(jdk, 'bin', `java${EXE}`), ['-cp', [path.join(HERE, 'stand-ins'), classes, androidJar].join(path.delimiter), 'Phone', PHONE], { stdio: ['pipe', 'pipe', 'inherit'] });
   const said = [];
   let rest = '';
   phone.stdout.setEncoding('utf8').on('data', (d) => {

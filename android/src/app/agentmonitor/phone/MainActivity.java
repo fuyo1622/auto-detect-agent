@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -139,6 +140,8 @@ public class MainActivity extends Activity {
   private void openPage(String path) {
     hideMessage();
     if (web == null) {
+      // Test builds only: test/e2e/android.mjs works the page through this.
+      WebView.setWebContentsDebuggingEnabled((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0);
       web = new WebView(this);
       WebSettings s = web.getSettings();
       s.setJavaScriptEnabled(true);
