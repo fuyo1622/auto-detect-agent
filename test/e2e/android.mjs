@@ -79,6 +79,7 @@ const tap = async (re, ms) => {
 };
 /** The app's notifications that Android shows now, each as its dump. */
 const posted = () => sh('dumpsys notification --noredact').split('NotificationRecord(').slice(1).filter((r) => r.includes(`pkg=${PKG}`));
+const titles = (records) => records.map((r) => /android\.title=\S+ \((.*)\)/.exec(r)?.[1] ?? 'the heading').join(', ') || 'none';
 const shows = (re, ms = 10000) => until(`a notification with ${re}`, () => posted().find((r) => re.test(r)), ms).then(Boolean, () => false);
 const service = () => sh(`dumpsys activity services ${PKG}/.PushService`);
 const listening = (ms = 15000) => shows(/Listening for messages/, ms);
@@ -240,12 +241,12 @@ try {
   await sees(/run in the? ?background|always run|battery/i, 20000);
   shot('06-battery');
   await tap(/^Allow$/i);
-  check('it listens for the PC, and says so', await listening(), posted().join());
+  check('it listens for the PC, and says so', await listening(), titles(posted()));
   check('as a service that Android keeps', /isForeground=true/.test(service()), service());
   check('and may go on while the phone sleeps', sh('dumpsys deviceidle whitelist').includes(PKG));
   check('an alarm looks after it', alarm());
   await page.click('[data-act=push-test]');
-  check('the test notification arrives', await shows(/Test notification from/), posted().join());
+  check('the test notification arrives', await shows(/Test notification from/), titles(posted()));
   shot('07-settings');
 
   step('an approval while the phone sleeps');
@@ -258,8 +259,9 @@ try {
   const codex = profiles.find((p) => p.providerId === 'codex');
   await api('POST', '/api/ws/projects', { path: PROJECT });
   const conv = (await api('POST', '/api/ws/conversations', { profileId: codex.id, mode: 'agent', workingDir: PROJECT })).json;
+  const asked = Date.now();
   await api('POST', `/api/ws/conversations/${conv.id}/messages`, { text: 'Please run the tests' });
-  check('the approval request arrives all the same', await shows(/Approval needed/, 20000), posted().join());
+  check('the approval request arrives all the same', await shows(/Approval needed/, 20000), titles(posted()));
   sh('dumpsys deviceidle unforce');
   sh('dumpsys battery reset');
   await pullDown(/^Approval needed$/);
@@ -269,17 +271,23 @@ try {
   check('a tap on it opens that conversation', /Please run the tests/.test(await page.text('#ws-msgs')));
   await sleep(1000);
   const left = () => posted().filter((r) => !/Listening for messages/.test(r));
-  check('that notification is gone, the other one stays', left().some((r) => /Test notification from/.test(r)) && !left().some((r) => /Approval needed/.test(r)), left().join());
-  await sleep(1000);
+  check('that notification is gone, the other one stays', left().some((r) => /Test notification from/.test(r)) && !left().some((r) => /Approval needed/.test(r)), titles(left()));
+  await sleep(Math.max(1000, asked + 21_000 - Date.now())); // the PC announces only replies that took more than 20 seconds
   shot('09-approval');
   await page.click('[data-w=perm][data-d=allow]');
   await until('the reply', () => page.run(`!document.querySelector('[data-w=perm]')`), 30000);
   check('allowed on the phone, the agent goes on', /hello-from-fake/.test(await page.text('#ws-msgs')), await page.text('#ws-msgs'));
 
+  check('a reply that took a while is announced', await shows(/Reply ready/), titles(posted()));
+  await pullDown(/^Reply ready$/);
+  await tap(/^Reply ready$/);
+  await until('that one to go', () => !left().some((r) => /Reply ready/.test(r)), 5000).catch(() => undefined);
+  await sleep(1000);
+  check('opened, it goes, and the older one stays', left().some((r) => /Test notification from/.test(r)) && !left().some((r) => /Reply ready/.test(r)), titles(left()));
   await pullDown(/^Test notification from/);
   await tap(/^Test notification from/);
   await until('the last notification to go', () => !left().length, 5000).catch(() => undefined);
-  check('after the last one nothing is left but the connection’s own', !left().length, left().join());
+  check('after the last one nothing is left but the connection’s own', !left().length, titles(left()));
 
   step('files');
   fs.writeFileSync(path.join(HERE, 'notes.md'), 'Notes from the phone\n');
@@ -323,7 +331,7 @@ try {
 
   step('the PC is off');
   await stopPc();
-  check('the notification says that the PC can’t be reached', await shows(/can’t be reached right now/, 20000), posted().join());
+  check('the notification says that the PC can’t be reached', await shows(/can’t be reached right now/, 20000), titles(posted()));
   page.close();
   sh(`am force-stop ${PKG}`);
   start();
@@ -334,7 +342,7 @@ try {
   page = await openDebugger();
   await page.has('#ws-input, [data-tab=settings]', 30000);
   check('Try again shows the page, still paired', true);
-  check('and it listens again', await listening(20000), posted().join());
+  check('and it listens again', await listening(20000), titles(posted()));
 
   step('dark');
   sh('cmd uimode night yes');
@@ -352,7 +360,7 @@ try {
   await sleep(10000);
   adbRaw(['wait-for-device'], 180000);
   await until('Android', () => sh('getprop sys.boot_completed').trim() === '1', 180000, 2000);
-  check('it listens again by itself', await listening(90000), `${posted().join()} ${service()}`);
+  check('it listens again by itself', await listening(90000), `${titles(posted())} ${service()}`);
   await testPush();
   check('and gets notifications', await shows(/Test notification from/));
   adb('root');
@@ -369,7 +377,7 @@ try {
   await page.click('[data-act=push-off]');
   const gone = () => !/ServiceRecord/.test(service()) && !posted().some((r) => /Listening|reached/.test(r)) && !alarm();
   await until('the service to end', gone, 15000).catch(() => undefined);
-  check('it stops, with its notification and its alarm', gone(), `${service()} ${posted().join()} ${alarm()}`);
+  check('it stops, with its notification and its alarm', gone(), `${service()} ${titles(posted())} ${alarm()}`);
 } catch (e) {
   check('no error in the test', false, e.stack);
 } finally {
