@@ -19,7 +19,8 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 - OpenAI, Anthropic and Gemini APIs: one short message each (needs a key; the first two need paid usage).
 - Ollama with a real model (needs a download of about 2.5 GB).
 - opencode in chat mode with a model of a plan (its free models work in agent mode only).
-- **The Android app** on a phone: installing, pairing, notifications in the background, attaching files and downloads.
+- **The Android app** on a real phone, over the PC's https address: installing it from the pairing page, and notifications
+  after hours in a pocket with the maker's own battery saving. Emulators of Android 14 and 16 are tested on GitHub.
 - Two real logins of the same program in separate profiles.
 - The workspace on a real iPhone: a message, an approval from a push notification.
 - `claude update`, `agy update` and `opencode upgrade` started from the app (only `codex update` has really been run).
