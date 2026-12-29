@@ -110,7 +110,7 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [~] | Push messages about conversations on a paired computer (0.10.9) | U, B with two installations on one PC. Not yet on a real phone |
 | [x] | Attached files go along when a conversation moves to another computer; adding a folder there after a yes (0.10.9) | U, B with two installations on one PC |
 | [~] | Agent Monitor updates itself from signed releases, and goes back when the new version doesn't start (0.10.9) | U, B, and the packaged program replacing itself with a test key. Off until there is a signing key and a release |
-| [~] | Android app (0.10.9) | The PC side and the page: U, B with a stand-in for the app. The app itself on emulators of Android 14 and 16, on GitHub (31 checks each, 2026-12-29), and its connection alone in plain Java (19 checks). Not yet on a real phone |
+| [~] | Android app (0.10.9) | The PC side and the page: U, B with a stand-in for the app. The app itself on emulators of Android 14 and 16, on GitHub (30 checks each, 2026-12-29), and its connection alone in plain Java (19 checks). Not yet on a real phone |
 
 ## Still to verify (needs the user)
 
