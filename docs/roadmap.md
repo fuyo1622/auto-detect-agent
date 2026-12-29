@@ -22,7 +22,7 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 - **The Android app** on a real phone, over the PC's https address: installing it from the pairing page, and notifications
   after hours in a pocket with the maker's own battery saving. Emulators of Android 14 and 16 are tested on GitHub.
 - Two real logins of the same program in separate profiles.
-- The workspace on a real iPhone: a message, an approval from a push notification.
+- The workspace on a real iPhone: sending a message (approvals and push messages work, 2026-12-29).
 - `claude update`, `agy update` and `opencode upgrade` started from the app (only `codex update` has really been run).
 
 ## Later

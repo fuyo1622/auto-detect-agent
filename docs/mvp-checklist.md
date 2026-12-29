@@ -72,7 +72,7 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 |---|---|---|
 | [x] | Responsive layout: desktop, overlay panel at 900–1199px, drawer below 900px, 16px inputs on phones | B (390×844), manual check at 375×812 and 1024 |
 | [x] | PWA: service worker caches the workspace files; the monitor PWA still works | M, B |
-| [~] | iPhone PWA on a real device | Not checked (needs the phone) |
+| [~] | iPhone PWA on a real device | L 2026-12-29: pairing, push messages, an approval of a Codex command, and turning remote control on. Sending a message from it is still to be seen |
 | [x] | Errors and empty states (no profiles, signed out, limits, folder errors, offline banner) | B, manual |
 | [x] | Keyboard shortcuts (Enter, Shift+Enter, Esc, Ctrl+K, Alt+N, Alt+↑/↓, Ctrl+/, Ctrl+J, ?) | manual |
 | [x] | Accessibility basics: labels, roles, focus trap in dialogs, live region, aria-current | manual |
@@ -109,7 +109,7 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | A note when a conversation gets long, and going on in a new session with key points, recent text or the model's own summary (0.10.9) | U, B; the size of the context read from real replies of Codex, Antigravity and Claude Code (L 2026-12-29) |
 | [~] | Push messages about conversations on a paired computer (0.10.9) | U, B with two installations on one PC. Not yet on a real phone |
 | [x] | Attached files go along when a conversation moves to another computer; adding a folder there after a yes (0.10.9) | U, B with two installations on one PC |
-| [~] | Agent Monitor updates itself from signed releases, and goes back when the new version doesn't start (0.10.9) | U, B, and the packaged program replacing itself with a test key. The first release with the real key is 0.10.9 (2026-12-29); updating from it to a later one is still to be seen |
+| [~] | Agent Monitor updates itself from signed releases, and goes back when the new version doesn't start (0.10.9) | U, B, and the packaged program replacing itself with a test key. The first release with the real key is 0.10.9 (2026-12-29); the published 0.10.9 updated itself to 0.10.10 from GitHub, in a sandbox, the same day |
 | [~] | Android app (0.10.9) | The PC side and the page: U, B with a stand-in for the app. The app itself on emulators of Android 14 and 16, on GitHub (30 checks each, 2026-12-29), and its connection alone in plain Java (19 checks). Not yet on a real phone |
 
 ## Still to verify (needs the user)
@@ -118,4 +118,4 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 2. API providers live: put a key in a profile, allow API usage, send one short message (paid; the Gemini API has a free tier).
 3. A second Codex or Claude Code login in an isolated profile.
 4. Two physical computers over Tailscale: pair them, send a message, answer an approval.
-5. The PWA on the iPhone: open the workspace, send a message, answer an approval from a push notification.
+5. The PWA on the iPhone: send a message from the workspace.
