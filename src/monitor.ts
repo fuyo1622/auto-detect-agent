@@ -44,6 +44,8 @@ export class Monitor extends EventEmitter {
   private watchers: fs.FSWatcher[] = [];
   private debounce: NodeJS.Timeout | undefined;
   private app: ProcInfo | undefined;
+  /** The ChatGPT app is open (see codexAppOpen), as of the last scan. */
+  codexApp = false;
   private readonly cfg: Config;
   private readonly store: Store;
   private readonly helper: ProcHelper;
@@ -136,6 +138,7 @@ export class Monitor extends EventEmitter {
 
     const snap = await this.helper.snapshot(['claude.exe', ...this.others.images()]);
     this.app = findClaudeApp(snap);
+    this.codexApp = codexAppOpen(snap);
     const facts = [...this.claude.collect(snap, now, this.app?.pid), ...this.others.collect(snap)];
     for (const f of facts) if (f.host === 'desktop') f.appRunning = !!this.app;
     this.apps = [
@@ -262,6 +265,11 @@ export class Monitor extends EventEmitter {
 /** The Claude app's main window process (its other processes run with --type=...). */
 export function findClaudeApp(snap: Snapshot): ProcInfo | undefined {
   return snap.procs.find((p) => p.name.toLowerCase() === 'claude.exe' && /\\WindowsApps\\Claude_/i.test(p.exe ?? '') && !/--type=/.test(p.cmd ?? ''));
+}
+
+/** The ChatGPT app runs its own copy of Codex, which can hold this PC's connection to the phone. */
+export function codexAppOpen(snap: Snapshot): boolean {
+  return snap.procs.some((p) => p.name.toLowerCase() === 'codex.exe' && /\\WindowsApps\\OpenAI\./i.test(p.exe ?? p.cmd ?? '') && /\sapp-server(\s|$)/.test(p.cmd ?? ''));
 }
 
 export function actionsFor(f: SessionFacts, appId: string | undefined): SessionAction[] {

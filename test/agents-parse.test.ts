@@ -119,6 +119,7 @@ test('Antigravity: remote-control status and models', () => {
   });
   assert.equal(parseAgyRemote('Daemon status: running\nInstance name: devbox-swift-falcon').state, 'on');
   assert.equal(parseAgyRemote('Daemon status: running\nInstance name: devbox-swift-falcon').instance, 'devbox-swift-falcon');
+  assert.equal(parseAgyRemote('Daemon status: running\nInstance name: devbox-swift-falcon (find it at https://antigravity.google.com)').instance, 'devbox-swift-falcon');
   assert.equal(parseAgyRemote('Daemon status: sign-in required').state, 'error');
   assert.equal(parseAgyRemote('Daemon status: starting').state, 'starting');
   assert.equal(parseAgyRemote('Daemon status: something new').state, 'unknown');

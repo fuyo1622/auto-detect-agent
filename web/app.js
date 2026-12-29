@@ -85,7 +85,7 @@ const HEALTH = {
 };
 const AGENT = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 const LOGO = { claude: 'C', codex: 'X', antigravity: 'A', opencode: 'O' };
-const REMOTE_STATE = { on: tr('On'), off: tr('Off'), starting: tr('Connecting…'), error: tr('Error'), unknown: tr('Unknown') };
+const REMOTE_STATE = { on: tr('On'), standby: tr('Standby'), off: tr('Off'), starting: tr('Connecting…'), error: tr('Error'), unknown: tr('Unknown') };
 const PROBLEMS = new Set(['dead', 'rc-lost']);
 const BANNER_TEXT = { 'rc-lost': tr('lost Remote Control'), dead: tr('stopped unexpectedly') };
 
@@ -754,7 +754,7 @@ function agentCardHtml(a) {
         : u.available && !S.who?.admin
           ? T`<small class="note">Version ${esc(u.latest)} is available. Update it on the PC.</small>`
           : '';
-  if (r.url && r.state === 'on') btns.push(T`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
+  if (r.url && (r.state === 'on' || r.state === 'standby')) btns.push(T`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
   const quota = a.quota.length ? `<div class="quotas">${a.quota.map(quotaHtml).join('')}</div>` : a.quotaNote ? T`<small class="note">Usage: ${esc(fromPC(a.quotaNote))}</small>` : '';
   return `<article class="agent-card" id="agent-${a.id}">
     <div class="agent-head">${logo(a.id)}<div class="grow"><b>${esc(a.name)}</b><small>${esc(a.vendor)}${a.version ? ` · ${esc(a.version)}` : ''}</small></div>${plan}</div>
@@ -776,7 +776,7 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
     return openSheet({
       type: 'confirm',
       title: on ? T`Turn on ${a.name} remote control?` : T`Turn off ${a.name} remote control?`,
-      text: on ? T`${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : T`You won’t reach ${a.name} from ${where} until it is on again.`,
+      text: on ? T`${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : a.remote.state === 'standby' ? tr('Codex stays reachable while the ChatGPT app is open on this PC, but not when that app is closed.') : T`You won’t reach ${a.name} from ${where} until it is on again.`,
       yes: on ? tr('Turn on') : tr('Turn off'),
       danger: !on,
       run: { kind: 'agent', id, action },
@@ -874,6 +874,8 @@ function launchHtml() {
   } else if (a.id === 'codex') {
     remote = a.remote.state === 'on'
       ? T`<p class="help">Codex remote control is on: continue it in the ChatGPT app.</p>`
+      : a.remote.state === 'standby'
+        ? T`<p class="help">The ChatGPT app has Codex’s connection to the phone, so this session runs on the PC only. To use Codex on the phone, start it in the ChatGPT app.</p>`
       : T`<p class="help">Codex remote control is off, so this session runs on the PC only. ${a.actions.includes('remote-on') ? tr('Turn it on in the Agents tab.') : tr('See the Agents tab.')}</p>`;
   } else {
     remote = a.remote.state === 'on' ? T`<p class="help">Open it on your phone from the Agents tab.</p>` : T`<p class="help">Phone access for opencode is off. See the Agents tab.</p>`;

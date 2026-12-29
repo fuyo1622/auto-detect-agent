@@ -314,7 +314,7 @@ code { font-family: var(--mono); font-size: 13px; background: var(--card-2); pad
 .state { font-size: 13px; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: var(--card-2); color: var(--text-2); }
 .state.s-on { background: color-mix(in srgb, var(--s-working) 16%, var(--card)); color: var(--s-working); }
 .state.s-error { background: var(--danger-soft); color: var(--danger); }
-.state.s-starting { color: var(--s-amber); }
+.state.s-starting, .state.s-standby { color: var(--s-amber); }
 .note { display: block; color: var(--text-2); font-size: 13px; margin-top: 4px; }
 .quotas { display: grid; gap: 10px; margin-top: 12px; }
 .quota small { display: block; color: var(--text-3); font-size: 12px; margin-top: 3px; }

@@ -84,8 +84,16 @@ because it is the most complete documented protocol.
    Antigravity (daemon status, conversations).
 4. **Quota panel:** Claude Code, Codex and Antigravity limits now; opencode where something is readable.
 
-Not tested yet, because each one turns on remote access to this PC: Codex's remote-control daemon after updating to
-0.157.1, `agy remote-control start`, and opencode pairing. These are the first checks of the build.
+Seen on 2026-12-29, when both services were turned on from the phone for the first time:
+
+- **Codex 0.180.0:** `codex app-server proxy` passes bytes through, and the daemon's socket speaks WebSocket, not JSON
+  lines. ChatGPT allows one connection per PC: with the ChatGPT app open, the daemon gets "409 Remote app server already
+  online", reports `errored` and keeps trying.
+- **Antigravity 1.6.5:** without administrator rights `agy remote-control start` registers the service in the `Run` key
+  of the registry instead of as a Scheduled Task, and `status` goes on saying "not registered". The service writes its
+  process id and a heartbeat to `~/.gemini/antigravity-cli/daemon`.
+
+Not tested yet: opencode pairing.
 
 ## Sources
 

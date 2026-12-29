@@ -130,7 +130,8 @@ export function parseAgyUsage(text: string): QuotaWindow[] {
 /** `agy remote-control status`: "Daemon status: not registered", "Instance name: ...". */
 export function parseAgyRemote(text: string): { state: RemoteState; detail?: string; instance?: string } {
   const status = /daemon status:\s*(.+)/i.exec(text)?.[1]?.trim();
-  const instanceRaw = /instance name:\s*(.+)/i.exec(text)?.[1]?.trim();
+  // "pc-swift-falcon (find it at https://antigravity.google.com)"
+  const instanceRaw = /instance name:\s*(.+)/i.exec(text)?.[1]?.replace(/\s+\(.*$/, '').trim();
   const instance = instanceRaw && !/not assigned/i.test(instanceRaw) ? instanceRaw : undefined;
   if (!status) return { state: 'unknown', detail: text.trim().split(/\r?\n/)[0] || undefined, instance };
   let state: RemoteState = 'unknown';

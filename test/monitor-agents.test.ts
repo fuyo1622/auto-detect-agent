@@ -66,6 +66,20 @@ test('sessions of the other agents are listed as Running, with their agent and f
   assert.deepEqual(agy.actions, []);
 });
 
+test('the ChatGPT app is seen by its own Codex server', async () => {
+  const exe = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1.2.0_x64__x\\app\\resources\\codex.exe';
+  const before = procs;
+  await monitor.refresh();
+  assert.equal(monitor.codexApp, false, 'the CLI’s own server is not the app');
+  procs = [...before, p(110, 'codex.exe', `"${exe}" -c features.x=true app-server --analytics-default-enabled`, { exe })];
+  await monitor.refresh();
+  assert.equal(monitor.codexApp, true);
+  procs = [...before, p(110, 'codex.exe', `"${exe}" -c features.x=true app-server`, { exe: undefined })];
+  await monitor.refresh();
+  assert.equal(monitor.codexApp, true, 'Windows may keep the path of a Store app to itself');
+  procs = before;
+});
+
 test('a Codex session is reachable while Codex remote control is on (unless started with --no-daemon)', async () => {
   codexRemote = true;
   procs = [p(101, 'codex.exe', 'codex.exe -m gpt-x'), p(105, 'codex.exe', 'codex.exe --no-daemon')];

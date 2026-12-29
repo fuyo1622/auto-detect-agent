@@ -124,7 +124,7 @@ export class Actions extends EventEmitter {
         hint = ' Continue it in the ChatGPT app (Codex).';
         link = { url: app.url, label: 'Open ChatGPT' };
       } else if (input.remote) {
-        hint = ' Codex remote control is off, so it runs on the PC only.';
+        hint = remote?.state === 'standby' ? ' It runs on the PC only: the ChatGPT app has Codex’s connection to the phone.' : ' Codex remote control is off, so it runs on the PC only.';
       }
     } else if (input.agent === 'opencode' && remote?.state === 'on') {
       hint = ' Open it on the phone from the Agents tab.';
@@ -167,9 +167,14 @@ export class Actions extends EventEmitter {
           ? `Publish opencode on the tailnet at port ${this.cfg.opencodePhonePort} (tailscale serve)`
           : `Remove opencode's tailnet address (port ${this.cfg.opencodePhonePort})`
         : `Run ${def.image.replace('.exe', '')} remote-control ${on ? 'start' : 'stop'}`;
-    const steps: Step[] = [{ describe: what, run: async () => void (await agents.setRemote(id, on)) }];
+    let standby = '';
+    const run = async () => {
+      const message = await agents.setRemote(id, on);
+      if (agents.get(id)?.remote.state === 'standby') standby = message;
+    };
+    const steps: Step[] = [{ describe: what, run }];
     const done = on ? `${def.name} remote control is on.` : `${def.name} remote control is off.`;
-    const result = await this.execute(`agent:${id}`, `${action} · ${def.name}`, steps, done, req);
+    const result = await this.execute(`agent:${id}`, `${action} · ${def.name}`, steps, req.dryRun || this.cfg.dryRun ? done : () => standby || done, req);
     if (result.ok && on && def.remoteApp) return { ...result, link: { url: def.remoteApp.url, label: `Open ${def.remoteApp.name}` } };
     return result;
   }

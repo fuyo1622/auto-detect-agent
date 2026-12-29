@@ -205,6 +205,9 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
 - **Turn on / Turn off** (Codex and Antigravity): their always-on remote control makes the agent reachable from its
   app on your account even with no session open. It asks first, since it opens this PC to that app. If it stops by
   itself, the phone gets a notification.
+- **Standby** (Codex): ChatGPT takes one connection per PC, and the ChatGPT app has it while it is open here with its
+  own remote access on. Codex is reachable on the phone through that app; the connection turned on here takes over
+  when the app closes.
 - **opencode phone access:** publishes opencode's local server to your own tailnet only (`tailscale serve` on port
   8443, never `funnel`). Then **Phone link** makes a one-time sign-in link (it expires after 5 minutes) to open
   opencode in Safari. Needs Tailscale connected on the PC.
@@ -400,7 +403,8 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
 - **Other agents' sessions:** `codex.exe`, `agy.exe` and `opencode.exe` processes, leaving out their servers and
   one-off commands (`app-server`, `serve`, `usage`, `--version`…) and the copies that belong to the Codex app.
 - **Agent status:** each agent's own commands: `claude auth status`, `codex login status`, `agy usage`,
-  `agy remote-control status`, `agy models`, `opencode auth list`, `opencode service status`. Claude Code's limits come
+  `agy remote-control status` (and the files its service keeps in `~/.gemini/antigravity-cli/daemon`, because without
+  administrator rights that command says "not registered" while the service runs), `agy models`, `opencode auth list`, `opencode service status`. Claude Code's limits come
   from a `get_usage` request to the program itself (`claude -p` with stream-json input, in safe mode). No message is
   sent, so it uses no tokens. Anthropic calls that request experimental: if it changes, the card says the usage could
   not be read. It is asked every few minutes, and at most once a minute. Its models and default model are asked the same

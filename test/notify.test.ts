@@ -272,6 +272,7 @@ test('an agent’s always-on remote control that drops by itself is pushed; chan
   for (const skip of [
     { ...base, expected: true }, // turned off from Agent Monitor
     { ...base, from: 'off', to: 'on' },
+    { ...base, to: 'standby' }, // the ChatGPT app took over
     { ...base, from: 'unknown', to: 'off' }, // the first check after a start
     { ...base, to: 'starting' },
     { ...base, id: 'claude' }, // Claude's sessions have their own alerts

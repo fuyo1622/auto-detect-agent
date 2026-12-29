@@ -141,7 +141,8 @@ export interface QuotaWindow {
  * - phone-link: the agent serves its own web app; the phone opens a one-time link to it (opencode)
  */
 export type RemoteKind = 'session' | 'daemon' | 'phone-link';
-export type RemoteState = 'on' | 'off' | 'starting' | 'error' | 'unknown';
+/** standby: this service waits because another program on the PC already holds the agent's connection (Codex: the ChatGPT app). */
+export type RemoteState = 'on' | 'standby' | 'off' | 'starting' | 'error' | 'unknown';
 
 export type AgentAction = 'remote-on' | 'remote-off' | 'phone-link' | 'refresh' | 'update';
 

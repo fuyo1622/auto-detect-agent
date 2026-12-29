@@ -128,6 +128,7 @@ const NOT_SHOWN_FILES = new Set([
 /** The same for single texts: by the code before them, or by what they are. */
 const NOT_SHOWN_AFTER = /\blog\.(info|warn|error|debug)\((?:[^()]|\([^()]*\))*$|\bdescribe: $|\bfrom $|\bcase $|===? $|\b(import|spawn|Buffer\.from)\($|\bNAMES[^\n]*$/;
 const NOT_SHOWN_TEXT = [
+  /^(Host|Upgrade|Connection|Sec-WebSocket-[A-Za-z]+): \S+$/, // the head of a WebSocket handshake
   /^\$ErrorActionPreference|^@\(Get-CimInstance|^C:\\|^\n(\$ErrorActionPreference|foreach \()|^\/d \/c "/, // PowerShell and folders
   /^\(?(select|insert into|update|delete from|vacuum into|pragma|create (temp )?table|attach database|detach database|where) |^, conversation_id$/, // SQL
   /^(new|deleted) file mode |^(\[“\{0\}” was attached here|pictures? \{0\}|the first \{0\}$|them, in order$| and others$)/, // in a diff, and for the models

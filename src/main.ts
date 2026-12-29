@@ -151,7 +151,7 @@ async function runAgent(cfg: Config): Promise<void> {
   const pairing = new Pairing(store);
   const tailscale = new Tailscale(cfg.phonePort, log, { dir: cfg.paths.tailscale });
   const awake = new KeepAwake(helper, store, log);
-  const agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions });
+  const agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions, codexAppOpen: () => monitor.codexApp });
   monitor.agentRemoteOn = (id) => agents.get(id)?.remote.state === 'on';
   const actions = new Actions(cfg, monitor, store, log, undefined, agents);
   const auto = new AutoReconnect(store, actions, notifier, log);

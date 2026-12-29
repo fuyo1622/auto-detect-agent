@@ -21,7 +21,7 @@ import { baseView, memoryLog, tempDir } from './helpers.ts';
 
 type Answer = Partial<CliResult> | ((args: string[]) => Partial<CliResult>);
 
-function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error>; usage?: () => ClaudeUsageAnswer } = {}) {
+function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error>; usage?: () => ClaudeUsageAnswer; codexAppOpen?: () => boolean } = {}) {
   const dir = tempDir(t);
   const cfg = loadConfig(path.join(dir, 'no-config.json'));
   cfg.paths.claudeJson = path.join(dir, '.claude.json');
@@ -101,7 +101,7 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
     if (v instanceof Error) throw v;
     return v;
   };
-  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, probeClaudeModels, fetchLatest, isScratch: () => false });
+  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, probeClaudeModels, fetchLatest, isScratch: () => false, codexAppOpen: opts.codexAppOpen });
   return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked, asks };
 }
 
@@ -188,6 +188,68 @@ test('Codex: the running daemon is asked first; its remote control status is sho
   assert.match(codex.remote.detail!, /DESKTOP-1/);
   assert.deepEqual(codex.actions, ['refresh', 'remote-off']);
   assert.equal(codex.plan, 'ChatGPT Plus');
+});
+
+test('Codex: while the ChatGPT app holds the connection, the daemon is on standby, not broken', async (t) => {
+  let app = true;
+  let start: Partial<CliResult> = { code: 1, stdout: 'Starting app-server daemon with remote control enabled...\n{"timestampMs":1,"event":"process_spawned"}\nError: remote control errored' };
+  const { agents } = setup(t, {
+    codexAppOpen: () => app,
+    probes: () => ({ connected: true, remoteStatus: 'errored', rateLimits: { rateLimits: { planType: 'plus' } } }),
+    answers: { 'codex.exe remote-control start': () => start },
+  });
+  await agents.refresh();
+  const codex = agents.get('codex')!;
+  assert.equal(codex.remote.state, 'standby');
+  assert.match(codex.remote.detail!, /ChatGPT app open on this PC connects Codex/);
+  assert.deepEqual(codex.actions, ['refresh', 'remote-off']);
+  // `remote-control start` fails then, with the service running: not an error for the user.
+  assert.match(await agents.setRemote('codex', true), /standby/);
+  start = { code: 0 };
+  assert.match(await agents.setRemote('codex', true), /standby/);
+
+  // Without the app it is a real error, and Codex's own step log stays out of the message.
+  app = false;
+  start = { code: 1, stdout: '{"timestampMs":1,"event":"process_spawned"}\nError: remote control errored' };
+  await assert.rejects(agents.setRemote('codex', true), (e: Error) => /remote control errored/.test(e.message) && !/timestampMs/.test(e.message));
+  assert.equal(agents.get('codex')!.remote.state, 'error');
+});
+
+test('Codex: a daemon that does not answer is unknown, not off', async (t) => {
+  const { agents } = setup(t, {
+    probes: (args) => (args.includes('proxy') ? { connected: false, silent: true, error: 'Codex did not start in time.' } : { connected: true, rateLimits: { rateLimits: { planType: 'plus' } } }),
+  });
+  await agents.refresh();
+  assert.equal(agents.get('codex')!.remote.state, 'unknown');
+  assert.deepEqual(agents.get('codex')!.actions, ['refresh', 'remote-off']);
+  assert.equal(agents.get('codex')!.plan, 'ChatGPT Plus');
+});
+
+test('Antigravity: a service started without administrator rights counts as on, although it says "not registered"', async (t) => {
+  const { agents, cfg } = setup(t, { answers: { 'agy.exe remote-control status': { stdout: 'Daemon status: not registered\nInstance name: pc-swift-falcon (find it at https://antigravity.google.com)' } } });
+  const daemon = path.join(cfg.paths.agyHome, 'daemon');
+  fs.mkdirSync(daemon, { recursive: true });
+  const write = (pid: number, beat = Date.now(), mode = 'remote-control') => {
+    fs.writeFileSync(path.join(daemon, 'cli-server.json'), JSON.stringify({ pid, mode }));
+    fs.writeFileSync(path.join(daemon, 'remote_control_v2.json'), JSON.stringify({ ownerPid: pid, heartbeatAtNano: beat * 1e6 }));
+  };
+  const state = async () => {
+    await agents.refresh();
+    return agents.get('antigravity')!;
+  };
+  assert.equal((await state()).remote.state, 'off', 'nothing there');
+  write(process.pid);
+  const on = await state();
+  assert.equal(on.remote.state, 'on');
+  assert.match(on.remote.detail!, /^Always on as pc-swift-falcon\. /);
+  assert.ok(on.actions.includes('remote-off') && !on.actions.includes('remote-on'), on.actions.join());
+
+  write(process.pid, Date.now() - 10 * 60_000);
+  assert.equal((await state()).remote.state, 'off', 'it stopped saying it is alive: the process id may be another program by now');
+  write(process.pid, Date.now(), 'cli');
+  assert.equal((await state()).remote.state, 'off', 'an ordinary session, not the service');
+  write(2 ** 22 + 1);
+  assert.equal((await state()).remote.state, 'off', 'the process is gone');
 });
 
 test('Codex: versions with the Windows daemon bug are told to update', async (t) => {

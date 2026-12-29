@@ -183,7 +183,7 @@ export class Notifier {
 
   /** An agent's always-on remote control went from on to off or failing, without an action from here. */
   onAgentRemote(c: { id: string; name: string; from: string; to: string; detail?: string; expected: boolean }): boolean {
-    if (c.expected || c.id === 'claude' || c.from !== 'on' || c.to === 'on' || c.to === 'starting') return false;
+    if (c.expected || c.id === 'claude' || c.from !== 'on' || c.to === 'on' || c.to === 'standby' || c.to === 'starting') return false;
     const now = c.to === 'error' ? 'It was on and now has an error.' : c.to === 'off' ? 'It was on and now is off.' : 'It was on and now can’t be checked.';
     void this.send('problems', {
       title: `${c.name} remote control stopped`,

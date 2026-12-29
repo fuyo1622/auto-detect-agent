@@ -35,7 +35,7 @@ const AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', 
 function agentLine(a: any): string[] {
   if (!a.installed) return [`  ○ ${a.name.padEnd(12)} not installed`];
   const quota = (a.quota ?? []).map((q: any) => `${q.label} ${q.usedPercent}% used`).join(', ');
-  const remote = a.remote.state === 'on' ? 'remote control on' : a.remote.state === 'off' ? 'remote control off' : `remote control ${a.remote.state}`;
+  const remote = a.remote.state === 'on' ? 'remote control on' : a.remote.state === 'off' ? 'remote control off' : a.remote.state === 'standby' ? 'remote control on standby' : `remote control ${a.remote.state}`;
   const lines = [`  ● ${a.name.padEnd(12)} ${a.version ?? ''} · ${a.signedIn === false ? 'not signed in' : (a.plan ?? 'signed in')} · ${remote}`];
   if (quota) lines.push(`    ${''.padEnd(12)} ${quota}`);
   if (a.problem) lines.push(`    ${''.padEnd(12)} ! ${a.problem}`);

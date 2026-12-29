@@ -48,6 +48,8 @@ export interface AgentsDeps {
   tailscale?: TailscaleLike;
   /** Live sessions, to count Claude sessions with Remote Control on. */
   sessions?: () => SessionView[];
+  /** The ChatGPT app (with Codex in it) is open on this PC. */
+  codexAppOpen?: () => boolean;
   run?: Runner;
   probeCodex?: CodexProber;
   probeClaude?: ClaudeUsageProber;
@@ -78,6 +80,9 @@ export interface VersionChange {
 
 /** Codex releases before this can't start the remote-control daemon on Windows (openai/codex#44503). */
 export const CODEX_REMOTE_MIN = '0.157.1';
+const CODEX_STANDBY = 'Codex remote control is on standby: the ChatGPT app on this PC has the connection.';
+/** Antigravity's service notes every few seconds that it is alive. */
+const AGY_BEAT_MS = 2 * 60_000;
 const MODELS_TTL_MS = 6 * 3600_000;
 const FOLDERS_TTL_MS = 30_000;
 /** The refresh button asks Claude Code for its limits again when the last answer is older than this. */
@@ -192,8 +197,14 @@ export class Agents extends EventEmitter {
     let message: string;
     if (id === 'codex' || id === 'antigravity') {
       const r = await this.run(exe, ['remote-control', on ? 'start' : 'stop'], 90_000);
-      const out = clean(`${r.stdout}\n${r.stderr}`);
-      if (r.code !== 0) throw new Error(out || r.error || `${AGENTS[id].name} could not ${on ? 'start' : 'stop'} remote control.`);
+      if (r.code !== 0) {
+        // Codex starts its service and still fails when the ChatGPT app holds the connection: look what came of it.
+        await this.refresh();
+        if (on && id === 'codex' && this.get(id)?.remote.state === 'standby') return CODEX_STANDBY;
+        // Codex also prints its steps, one JSON object per line.
+        const out = clean(`${r.stdout}\n${r.stderr}`.replace(/^\s*\{".*$/gm, ''));
+        throw new Error(out || r.error || `${AGENTS[id].name} could not ${on ? 'start' : 'stop'} remote control.`);
+      }
       message = on ? `${AGENTS[id].name} remote control is starting.` : `${AGENTS[id].name} remote control is off.`;
     } else if (id === 'opencode') {
       const ts = this.d.tailscale;
@@ -214,7 +225,7 @@ export class Agents extends EventEmitter {
       throw new Error('Claude Code turns Remote Control on per session: start a session with Remote Control on.');
     }
     await this.refresh();
-    return message;
+    return on && id === 'codex' && this.get(id)?.remote.state === 'standby' ? CODEX_STANDBY : message;
   }
 
   /** A one-time link (5 minutes) that opens opencode's web app on the phone. */
@@ -479,7 +490,7 @@ export class Agents extends EventEmitter {
 
     // The shared daemon is what remote control runs on. When it isn't running, ask a private server for the limits.
     let probe = await this.probe(exe, ['app-server', 'proxy'], 15_000);
-    const daemon = probe.connected;
+    const { connected: daemon, silent } = probe;
     if (!daemon && s.signedIn !== false) probe = await this.probe(exe, ['app-server'], 20_000);
     if (probe.rateLimits) {
       const { quota, plan } = parseCodexRateLimits(probe.rateLimits);
@@ -493,8 +504,13 @@ export class Agents extends EventEmitter {
     const remote: AgentRemote = { kind: 'daemon', state: 'off', url: AGENTS.codex.remoteApp!.url, app: 'ChatGPT' };
     if (daemon) {
       remote.state = codexRemoteState(probe.remoteStatus);
+      // ChatGPT takes one connection per PC. While its app here has it, the service is refused ("Remote app server
+      // already online"), says "errored" and keeps trying. Codex is reachable all the same, through the app.
+      if (remote.state === 'error' && this.d.codexAppOpen?.()) remote.state = 'standby';
       remote.detail =
-        remote.state === 'on'
+        remote.state === 'standby'
+          ? 'The ChatGPT app open on this PC connects Codex to your phone. This connection takes over when that app closes.'
+          : remote.state === 'on'
           ? `Connected${probe.serverName ? ` as ${probe.serverName}` : ''}. Open Codex in the ChatGPT app.`
           : remote.state === 'off'
             ? 'The Codex service runs without remote control.'
@@ -503,10 +519,15 @@ export class Agents extends EventEmitter {
               : remote.state === 'error'
                 ? 'Remote control has an error. Turn it off and on again.'
                 : `Status: ${probe.remoteStatus ?? 'unknown'}`;
+    } else if (silent) {
+      remote.state = 'unknown';
+      remote.detail = 'The Codex service is running but did not answer.';
     } else {
       remote.detail = old
         ? `Off. Codex ${s.version} can’t start remote control on Windows: update it to ${CODEX_REMOTE_MIN} or later (codex update).`
-        : 'Off. Turn it on to reach Codex from the ChatGPT app.';
+        : this.d.codexAppOpen?.()
+          ? 'Off. The ChatGPT app open on this PC can connect Codex to your phone by itself. Turn this on to reach Codex when that app is closed too.'
+          : 'Off. Turn it on to reach Codex from the ChatGPT app.';
     }
     s.remote = remote;
     s.actions = ['refresh'];
@@ -528,6 +549,9 @@ export class Agents extends EventEmitter {
       else s.quotaNote = text ? `could not be read (${text.split('\n')[0]})` : 'could not be read.';
     }
     const parsed = parseAgyRemote(`${rc.stdout}\n${rc.stderr}`);
+    // Without administrator rights the service starts at sign-in instead of at boot, and `status` (which looks for the
+    // boot task) says "not registered" while it runs. What the service itself writes down settles it.
+    if (parsed.state === 'off' && agyServiceRuns(this.d.cfg.paths.agyHome)) parsed.state = 'on';
     s.remote = {
       kind: 'daemon',
       state: parsed.state,
@@ -593,6 +617,21 @@ export class Agents extends EventEmitter {
     // A failed fetch keeps the last list and tries again next check.
     if (list.length) this.models.set(id, { at: Date.now(), list });
     return list.length ? list : (c?.list ?? []);
+  }
+}
+
+/** Antigravity's remote-control service is alive: its process is there, and it said so moments ago. */
+export function agyServiceRuns(home: string, now = Date.now()): boolean {
+  const dir = path.join(home, 'daemon');
+  const server = readJsonFile<{ pid?: number; mode?: string }>(path.join(dir, 'cli-server.json'));
+  const claim = readJsonFile<{ ownerPid?: number; heartbeatAtNano?: number }>(path.join(dir, 'remote_control_v2.json'));
+  if (server?.mode !== 'remote-control' || !server.pid || claim?.ownerPid !== server.pid) return false;
+  if (!(now - (claim.heartbeatAtNano ?? 0) / 1e6 < AGY_BEAT_MS)) return false;
+  try {
+    process.kill(server.pid, 0); // only asks whether it exists
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

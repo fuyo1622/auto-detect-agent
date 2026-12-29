@@ -102,6 +102,18 @@ test('start: what the phone is told depends on the agent’s remote control', as
   assert.match(oc.message, /Agents tab/);
 });
 
+test('Codex on standby: turning it on says who has the connection, and a session here runs on the PC only', async (t) => {
+  const remote: AgentStatus['remote'] = { kind: 'daemon', state: 'standby', url: 'https://chatgpt.com/codex', app: 'ChatGPT' };
+  const { actions, opened, known } = setup(t, { statuses: [status('codex', { remote, actions: ['refresh', 'remote-on'] })] });
+  const on = await actions.agent('codex', 'remote-on', { by: 'iPhone' });
+  assert.equal(on.ok, true);
+  assert.equal(on.message, 'ok', 'what the agent’s switch said, not "is on"');
+  assert.equal(on.link?.url, 'https://chatgpt.com/codex');
+  const r = await actions.start({ agent: 'codex', cwd: known, remote: true }, { by: 'iPhone' });
+  assert.match(r.message, /PC only: the ChatGPT app has/);
+  assert.ok(opened[0].command.includes('--no-daemon'));
+});
+
 test('start: Codex with its remote control off says so, and runs without the daemon', async (t) => {
   const { actions, opened, known } = setup(t, { statuses: [status('codex')] });
   const r = await actions.start({ agent: 'codex', cwd: known, remote: true }, { by: 'PC', admin: true });
