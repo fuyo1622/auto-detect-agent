@@ -219,8 +219,12 @@ what comes, `BootReceiver` starts it again after a restart. The page finds the a
 - Android's own rule: an app that listens all the time shows a silent, permanent notification.
 - The app is part of `AgentMonitor.exe` only if `web/agent-monitor.apk` was there when it was built (`npm run android`).
 - Waits stand still while the phone sleeps, so an alarm checks the connection every 15 minutes as well.
-- `npm run live:android` runs the app's compiled `PushService` in plain Java, with stand-ins for Android's classes, against
-  a real copy of Agent Monitor. The window (`MainActivity`) has been compiled but not run on a phone or an emulator yet.
+- Several messages stand under a heading of the app's own that leads to the newest one: under Android's, a tap only opens
+  the app.
+- `.github/workflows/android.yml` tries every change on emulators of Android 14 and 16 (`test/e2e/android.mjs`): pairing,
+  notifications in deep sleep, approvals, files, a web view that Android ends, a PC that is off, a restart of the phone.
+- `npm run live:android` runs only the connection, in plain Java with stand-ins for Android's classes. Both use a real copy of
+  Agent Monitor. The test version differs from the real one in two ways: it may go without https, and its page can be debugged.
 
 ## Security model (summary)
 

@@ -105,7 +105,11 @@ public class PushService extends Service {
 
   @Override
   public void onDestroy() {
-    stopped = true;
+    synchronized (pause) {
+      stopped = true;
+    }
+    stopForeground(STOP_FOREGROUND_REMOVE);
+    notifications.cancel(ONGOING); // if the loop has just shown it again, Android would keep it for good
     network.unregisterNetworkCallback(onNetwork);
     checkLater();
     again();
@@ -137,12 +141,13 @@ public class PushService extends Service {
           return;
         }
         if (status == 200) wait = FIRST_WAIT_MS;
-      } catch (IOException e) {
-        // the PC sleeps, or there is no network: below
+      } catch (IOException | RuntimeException e) {
+        // The PC sleeps, or there is no network: below. The other kind comes from a connection that again() closes while it
+        // is being made, and would end the app.
       }
       synchronized (pause) {
         if (!hurry && !stopped) {
-          notifications.notify(ONGOING, ongoing(false));
+          status(false);
           try {
             pause.wait(wait);
           } catch (InterruptedException e) {
@@ -152,6 +157,13 @@ public class PushService extends Service {
         wait = hurry ? FIRST_WAIT_MS : Math.min(wait * 2, LAST_WAIT_MS);
         hurry = false;
       }
+    }
+  }
+
+  /** Not once the service has ended: nothing would take the notification away again. */
+  private void status(boolean connected) {
+    synchronized (pause) {
+      if (!stopped) notifications.notify(ONGOING, ongoing(connected));
     }
   }
 
@@ -172,7 +184,7 @@ public class PushService extends Service {
       int status = c.getResponseCode();
       if (status != 200) return status;
       heardAt = SystemClock.elapsedRealtime();
-      if (!stopped) notifications.notify(ONGOING, ongoing(true));
+      status(true);
       BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
       String id = null;
       String data = null;

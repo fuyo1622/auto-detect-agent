@@ -61,7 +61,9 @@ try {
   const push = () => ask(PHONE, 'POST', '/api/push/test', {}, token);
   await ask(PHONE, 'POST', '/api/push/subscribe', { app: true }, token);
 
-  phone = spawn(path.join(jdk, 'bin', `java${EXE}`), ['-cp', [path.join(HERE, 'stand-ins'), classes, androidJar].join(path.delimiter), 'Phone', PHONE], { stdio: ['pipe', 'pipe', 'inherit'] });
+  phone = spawn(path.join(jdk, 'bin', `java${EXE}`), ['-cp', [path.join(HERE, 'stand-ins'), classes, androidJar].join(path.delimiter), 'Phone', PHONE], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let errors = '';
+  phone.stderr.setEncoding('utf8').on('data', (d) => (errors += d));
   const said = [];
   let rest = '';
   phone.stdout.setEncoding('utf8').on('data', (d) => {
@@ -100,16 +102,25 @@ try {
   m = await arrives(2000);
   check('after a change of network it listens again without waiting', m, all());
 
+  for (let i = 0; i < 300 && !errors; i++) {
+    tell('network');
+    await sleep(i % 8); // closes the new connection at every stage of being made
+  }
+  await sleep(1500);
+  m = await arrives(3000);
+  check('nor do many changes in a row end it', m && !errors, `${errors.slice(0, 400)} ${all()}`);
+
   tell('start'); // what opening the app does
   await sleep(1500);
   m = await arrives(2000);
   check('opening the app doesn’t lose the connection', m, all());
 
+  const lastStatus = () => said.filter((l) => /^ONGOING (?!heading)/.test(l)).at(-1);
   tell('stop');
   tell('state');
   check('stopped, it asks for no more alarms', /alarm=false stopped=true/.test(await hears('STATE')), all());
   await push();
-  check('and shows nothing', !(await hears('MESSAGE', 1500)), all());
+  check('and shows nothing', !(await hears('MESSAGE', 1500)) && /gone/.test(lastStatus()), all());
   tell('start');
   check('started again, it gets what it missed', await hears('MESSAGE', 4000), all());
   check('but not what it showed before', !(await hears('MESSAGE', 1500)), all());
@@ -134,7 +145,20 @@ try {
   await ask(PHONE, 'POST', '/api/push/unsubscribe', {}, token);
   await sleep(6500);
   tell('state');
-  check('turned off on the PC, the app forgets its access and stops', /token=null alarm=false stopped=true/.test(await hears('STATE')), all());
+  check('turned off on the PC, the app forgets its access and stops', /token=null alarm=false stopped=true/.test(await hears('STATE')) && /gone/.test(lastStatus()), all());
+  // The app is told to stop just when the PC ends the connection.
+  for (let i = 0; i < 10; i++) {
+    await ask(PHONE, 'POST', '/api/push/subscribe', { app: true }, token);
+    tell(`token ${token}`);
+    tell('start');
+    await hears('ONGOING listening');
+    await sleep(500);
+    await ask(PHONE, 'POST', '/api/push/unsubscribe', {}, token);
+    tell('stop');
+    await hears('OK stop');
+  }
+  await sleep(300);
+  check('stopped at that moment, it leaves no notification behind', /gone/.test(lastStatus()), all());
 
   await ask(PHONE, 'POST', '/api/push/subscribe', { app: true }, token);
   tell(`token ${token}`);
@@ -145,6 +169,7 @@ try {
   await sleep(6500);
   tell('state');
   check('unpaired on the PC, too', /token=null alarm=false stopped=true/.test(await hears('STATE')), all());
+  check('nothing in it failed on the way', !errors, errors.slice(0, 600));
 } catch (e) {
   check('no error in the test', false, e.stack);
 } finally {

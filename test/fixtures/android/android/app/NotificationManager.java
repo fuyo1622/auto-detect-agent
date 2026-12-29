@@ -11,6 +11,12 @@ public class NotificationManager {
     show("MESSAGE", n);
   }
 
+  public void cancel(int id) {
+    Notification none = new Notification();
+    none.title = "gone";
+    show("ONGOING", none);
+  }
+
   private static void show(String what, Notification n) {
     try {
       Class.forName("Phone").getMethod("say", String.class, String.class).invoke(null, what, n.title + " | " + n.text + " | " + n.opens);

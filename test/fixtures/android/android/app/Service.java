@@ -13,6 +13,8 @@ public class Service extends Context {
     getSystemService(NotificationManager.class).notify(id, n);
   }
 
+  public final void stopForeground(int how) {}
+
   public final void stopSelf() {
     if (ended) return;
     ended = true;
