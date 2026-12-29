@@ -49,11 +49,12 @@ export async function noteFor(exe: string, dir: string, known: string[], protect
   return { version, text };
 }
 
-function exeVersion(bytes: Buffer): string {
+/** Windows writes versions with four numbers (0.10.9.0), the rest of the app with three. */
+export function exeVersion(bytes: Buffer): string {
   const res = ResEdit.NtExecutableResource.from(ResEdit.NtExecutable.from(bytes, { ignoreCert: true }));
   const [info] = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   const [lang] = info.getAllLanguagesForStringValues();
-  return info.getStringValues(lang).ProductVersion;
+  return info.getStringValues(lang).ProductVersion.replace(/^(\d+\.\d+\.\d+)\.0$/, '$1');
 }
 
 if (import.meta.main) {

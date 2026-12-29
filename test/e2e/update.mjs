@@ -9,6 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { exeVersion } from '../../scripts/release.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const BUILT = path.join(ROOT, 'dist', 'AgentMonitor.exe');
@@ -42,6 +43,8 @@ const exe = fs.readFileSync(BUILT);
 // The same program with a few bytes after its end: another file, and it still runs.
 const next = Buffer.concat([exe, Buffer.from('newer')]);
 const broken = Buffer.concat([exe, Buffer.from('newest')]);
+const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+check('the release script reads the version of the exe', exeVersion(exe) === version, exeVersion(exe));
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 const note = (file, version) => {

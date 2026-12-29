@@ -8,7 +8,7 @@ Evidence column: **U** unit or integration test (`npm test`), **B** browser test
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
 Last updated 2026-12-29, version 0.10.9. `npm test`: 426/426. `npm run e2e:workspace:exe`: 111/111. `npm run e2e:providers:exe`: 36/36.
-`npm run e2e:update`: 15/15. `npm run e2e:hosts:exe`: 49/49. `npm run e2e:window:exe`: 36/36. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
+`npm run e2e:update`: 16/16. `npm run e2e:hosts:exe`: 49/49. `npm run e2e:window:exe`: 36/36. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
 another test that starts Edge, Microsoft's push service accepts the "Stopped unexpectedly" push but doesn't deliver it.
 
 ## Phase A — Foundation
