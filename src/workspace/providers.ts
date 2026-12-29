@@ -113,6 +113,36 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
       'One login per Windows user: separate accounts are not possible.',
     ],
   },
+  opencode: {
+    id: 'opencode',
+    name: 'opencode',
+    vendor: 'opencode',
+    serviceId: 'opencode-acp',
+    authType: 'external_cli',
+    billingType: 'subscription',
+    agentId: 'opencode',
+    loginArgs: ['auth', 'login', '--standalone'],
+    isolatedLogin: true,
+    approvals: {
+      ask: 'Ask before each command, file change, web request or MCP tool',
+      auto: 'Let opencode change files in the chosen folder on its own; still ask before everything else',
+    },
+    officialApp: { name: 'opencode', url: 'https://opencode.ai/' },
+    capabilities: {
+      chat: true, agent: true, streaming: true, interrupt: true, steer: true, resume: true, fork: false,
+      images: true, pdf: 'pages', permissions: true, diff: true, usage: 'tokens', models: 'live',
+    },
+    about:
+      'Runs your own opencode through its official ACP server (opencode acp) with the sign-ins it already has. OpenCode Go counts against that plan; opencode’s free models need no sign-in.',
+    limits: [
+      'Only models of a plan (OpenCode Go, GitHub Copilot), free ones and those on this PC are offered. Every other model may be billed per use: allow that on the profile to use them.',
+      'opencode doesn’t tell other programs how much of OpenCode Go is left: see the OpenCode Console. If you turned on “Use balance” there, usage beyond the plan is paid from it.',
+      'It runs with the workspace’s own rules: settings, plugins and MCP servers that come with a project are not loaded. Your own settings are read, never changed.',
+      'What you always allowed in opencode itself for a project stays allowed here. From here, approvals are for one action, and declining one ends the turn.',
+      'opencode’s helper agents are off here: they go on in the background when the turn has ended.',
+      'Chat mode runs an agent without any tools, which opencode’s free models don’t answer. Changing between chat and agent mode starts a new opencode session with the conversation’s text.',
+    ],
+  },
   'gemini-web': {
     id: 'gemini-web',
     name: 'Gemini (web)',
@@ -131,6 +161,25 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
       'Copying the question and pasting the answer is up to you: Google offers no way for other programs to use the Gemini app’s plan, and the workspace does not automate the site or touch your Google login.',
       'It counts against the Gemini app’s own limits. Only Gemini shows them: gemini.google.com → Settings → Usage limits.',
       'Chat only (no tools or file access). The model is chosen in Gemini, and images are attached there.',
+    ],
+  },
+  ollama: {
+    id: 'ollama',
+    name: 'Ollama',
+    vendor: 'Ollama',
+    serviceId: 'ollama-chat',
+    authType: 'local',
+    billingType: 'local',
+    capabilities: {
+      chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
+      images: true, pdf: 'pages', permissions: false, diff: false, usage: 'tokens', models: 'live',
+    },
+    about: 'Models that run on this PC with Ollama. No account and no costs: what you write stays on this PC.',
+    limits: [
+      'Chat only (no tools or file access).',
+      'Install Ollama and get a model first (“ollama pull”). How well and how fast it answers depends on the model and on this PC.',
+      'A model reads only part of a long conversation: Ollama leaves out the oldest messages that don’t fit. The workspace says so when that happens; a larger context length can be set in the profile.',
+      'Ollama also offers models that run in its cloud. They are left out unless you allow them in the profile, because your text then goes to Ollama and counts against your plan or credits there.',
     ],
   },
   'openai-api': {
@@ -161,6 +210,24 @@ export const PROVIDERS: Record<ProviderId, ProviderDef> = {
     about: 'Your own Claude Console API key, billed per token to that Console organization (not to a claude.ai plan).',
     limits: ['Chat only (no tools or file access).', 'Every request is billed to the API account. Off until you allow API usage on the profile.'],
   },
+  'gemini-api': {
+    id: 'gemini-api',
+    name: 'Gemini API',
+    vendor: 'Google',
+    serviceId: 'gemini-generate-content',
+    authType: 'api_key',
+    billingType: 'pay_as_you_go',
+    capabilities: {
+      chat: true, agent: false, streaming: true, interrupt: true, steer: false, resume: false, fork: false,
+      images: true, pdf: 'native', permissions: false, diff: false, usage: 'tokens', models: 'live',
+    },
+    about: 'Your own Gemini API key from Google AI Studio, billed per token to its Google Cloud project (not to a Google AI plan, and apart from Antigravity).',
+    limits: [
+      'Chat only (no tools or file access).',
+      'Every request is billed to the API account. Off until you allow API usage on the profile.',
+      'Some models can be used on Google’s free tier. Google says that it uses what is sent on the free tier to improve its products: don’t send anything private with such a key. Google doesn’t tell the workspace which tier a key has.',
+    ],
+  },
 };
 
 /** Runs one of the vendors' own programs, with that program's login. */
@@ -171,6 +238,11 @@ export function isCli(id: ProviderId): boolean {
 /** The vendor's own web app, used by hand: the user sends the questions there and pastes the answers back. */
 export function isWeb(id: ProviderId): boolean {
   return PROVIDERS[id].authType === 'web';
+}
+
+/** Runs on this PC by itself: no account, no key, nothing billed. */
+export function isLocal(id: ProviderId): boolean {
+  return PROVIDERS[id].authType === 'local';
 }
 
 /** Billing as a short label for the UI. */

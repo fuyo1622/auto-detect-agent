@@ -20,6 +20,8 @@ export interface AcpClientOptions {
   log: Logger;
   timeouts?: Partial<AcpTimeouts>;
   spawn?: Spawner;
+  /** The user can be shown forms: they go to the session's `form` handler. */
+  forms?: boolean;
   onExit?: (why: string) => void;
 }
 
@@ -47,7 +49,14 @@ export class AcpClient {
     this.transport = new AcpTransport({ name: o.name, command: o.command, env: o.env, cwd: o.cwd, shutdownMs: this.timeouts.shutdown, spawn: o.spawn });
     // No file or terminal access is offered: the agent uses its own tools, under its own permission rules, and asks.
     // Anything it still requests is answered with "method not found" by the SDK.
-    this.conn = client({ name: o.clientInfo.name })
+    const app = client({ name: o.clientInfo.name });
+    if (o.forms) {
+      app.onRequest(methods.client.elicitation.create, sessionParams, async ({ params }) => {
+        const answer = await this.sessions.get(params.sessionId)?.form?.(params).catch(() => undefined);
+        return (answer ?? { action: 'cancel' }) as { action: 'cancel' };
+      });
+    }
+    this.conn = app
       .onNotification(methods.client.session.update, sessionParams, ({ params }) => {
         if (isObject(params.update)) this.sessions.get(params.sessionId)?.update(params.update);
       })
@@ -75,7 +84,7 @@ export class AcpClient {
     this.conn.closed.catch(() => {});
     this.ready = this.request('initialize', {
       protocolVersion: SUPPORTED_PROTOCOL,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...(o.forms ? { elicitation: { form: {} } } : {}) },
       clientInfo: o.clientInfo,
     }, this.timeouts.initialize).then(readCapabilities);
     this.ready.catch(() => {});
@@ -193,6 +202,16 @@ export class AcpClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     await this.request('session/set_mode', { sessionId, modeId });
+  }
+
+  /** Changes one option of a session. The answer has all of them: another model can have other levels. */
+  async setOption(sessionId: string, configId: string, value: string): Promise<AcpSessionInfo> {
+    return readSession(await this.request('session/set_config_option', { sessionId, configId, value }), sessionId);
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    const caps = await this.ready;
+    if (caps.deleteSession) await this.request('session/delete', { sessionId });
   }
 
   /** One user message. No time limit: it ends with the turn, with cancel(), or with the process. */

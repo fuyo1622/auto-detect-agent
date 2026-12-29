@@ -1,8 +1,10 @@
 // Moving a conversation to another profile, provider or account. The receiving model gets text only: a transcript
 // (replay) or a structured checkpoint. Nothing internal to a model (its hidden reasoning, a provider-side cache,
 // a tool sandbox) moves with it, and the preview says so. The user sees and can edit the exact text before it is sent.
+import fs from 'node:fs';
 import { collectConstraints } from './constraints.ts';
 import { gitState, gitSummary } from './git.ts';
+import { isMetered } from './providers.ts';
 import { questionText } from './questions.ts';
 import { redactText } from './redact.ts';
 import type { Repo } from './repo.ts';
@@ -167,7 +169,7 @@ export async function previewHandoff(repo: Repo, conv: Conversation, from: Profi
     warnings.push(`Only this text goes to ${to.displayName}. The earlier model's hidden reasoning, caches and tool state stay where they were.`);
     if (crossProvider) warnings.push(`This sends conversation content to a different provider (${to.displayName}).`);
     else if (crossAccount) warnings.push('This sends conversation content to a different account.');
-    if (to.billingType !== 'subscription') warnings.push(`${to.displayName} is billed per token: the context below counts as input on the next turn.`);
+    if (isMetered(to.billingType)) warnings.push(`${to.displayName} is billed per token: the context below counts as input on the next turn.`);
   }
   return { strategy: pick, strategies, text, chars: text.length, crossProvider, crossAccount, needsConsent: pick !== 'native', warnings, checkpoint };
 }
@@ -178,12 +180,14 @@ export interface TransferPreview {
   strategies: HandoffStrategy[];
   text: string;
   pins: string[];
+  /** Files of the conversation that can go along, the newest first. The user picks which ones do. */
+  files: { id: string; name: string; mime: string; size: number }[];
   warnings: string[];
 }
 
 /**
- * What a conversation would hand over to a new one on another computer: this text and the pins, nothing else. The user
- * sees and can edit it before anything leaves this computer. Things that look like keys are blanked out.
+ * What a conversation would hand over to a new one on another computer: this text, the pins, and the attached files the
+ * user picks. They see and can edit it before anything leaves this computer. Things that look like keys are blanked out.
  */
 export async function previewTransfer(repo: Repo, conv: Conversation, strategy: HandoffStrategy | undefined): Promise<TransferPreview> {
   const messages = repo.listMessages(conv.id);
@@ -191,9 +195,17 @@ export async function previewTransfer(repo: Repo, conv: Conversation, strategy: 
   const pick = strategy === 'replay' || strategy === 'checkpoint' ? strategy : messages.length > 20 ? 'checkpoint' : 'replay';
   const text = redactText(pick === 'checkpoint' ? renderCheckpoint(await buildCheckpoint(repo, conv, messages)) : buildReplay(messages, pins));
   const warnings = [
-    'Only the text below goes to the other computer. Files, uncommitted changes, logins, keys, environment variables and running programs stay here.',
+    'Only what you see below goes to the other computer. The project’s files, uncommitted changes, logins, keys, environment variables and running programs stay here.',
     ...(conv.mode === 'agent' ? ['The project has to exist on the other computer already: get your changes there yourself, for example with git.'] : []),
-    ...(messages.some((m) => m.content.some((b) => b.type === 'image')) ? ['Pictures in this conversation are not included.'] : []),
   ];
-  return { title: conv.title, strategy: pick, strategies: ['replay', 'checkpoint'], text, pins, warnings };
+  return { title: conv.title, strategy: pick, strategies: ['replay', 'checkpoint'], text, pins, files: filesOf(repo, messages), warnings };
+}
+
+function filesOf(repo: Repo, messages: Message[]): TransferPreview['files'] {
+  const ids = new Set(messages.toReversed().flatMap((m) => (m.role === 'user' || m.role === 'event' ? m.content.flatMap((b) => ((b.type === 'image' || b.type === 'attachment') && b.attachmentId ? [b.attachmentId] : [])) : [])));
+  return [...ids]
+    .map((id) => repo.getAttachment(id))
+    .filter((a) => !!a && fs.existsSync(a.path))
+    .slice(0, 40)
+    .map((a) => ({ id: a!.id, name: a!.name, mime: a!.mime, size: a!.size }));
 }

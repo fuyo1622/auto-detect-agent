@@ -505,7 +505,7 @@ export class CodexAdapter implements AgentAdapter {
             break;
           case 'thread/tokenUsage/updated': {
             const last = p.tokenUsage?.last ?? p.tokenUsage?.total;
-            if (last) emit({ type: 'usage.updated', usage: { inputTokens: last.inputTokens, outputTokens: last.outputTokens, cachedTokens: last.cachedInputTokens } });
+            if (last) emit({ type: 'usage.updated', usage: { inputTokens: last.inputTokens, outputTokens: last.outputTokens, cachedTokens: last.cachedInputTokens, context: { used: (last.inputTokens ?? 0) + (last.outputTokens ?? 0), size: p.tokenUsage.modelContextWindow ?? undefined } } });
             break;
           }
           case 'account/rateLimits/updated': {

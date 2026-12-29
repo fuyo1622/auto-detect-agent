@@ -22,6 +22,7 @@ export function readCapabilities(init: any): AcpCapabilities {
     resumeSession: yes(s.resume),
     listSessions: yes(s.list),
     closeSession: yes(s.close),
+    deleteSession: yes(s.delete),
     forkSession: yes(s.fork),
     images: c.promptCapabilities?.image === true,
     authMethods: (Array.isArray(init.authMethods) ? init.authMethods : []).filter((m: any) => typeof m?.id === 'string').map((m: any) => ({ id: m.id, name: String(m.name ?? m.id) })),
@@ -39,13 +40,17 @@ export function readSession(r: any, sessionId?: string): AcpSessionInfo {
   if (!models.length && Array.isArray(modelOption?.options)) {
     models = modelOption.options.filter((o: any) => typeof o?.value === 'string').map((o: any) => ({ id: o.value, label: String(o.name ?? o.value) }));
   }
-  const modes = (Array.isArray(r?.modes?.availableModes) ? r.modes.availableModes : []).map((m: any) => m?.id).filter((x: unknown): x is string => typeof x === 'string');
+  const values = (o: any): string[] => (Array.isArray(o?.options) ? o.options : []).map((x: any) => x?.value).filter((x: unknown) => typeof x === 'string');
+  const modeOption = option('mode');
+  const modes = Array.isArray(r?.modes?.availableModes) ? r.modes.availableModes.map((m: any) => m?.id).filter((x: unknown): x is string => typeof x === 'string') : values(modeOption);
+  const effortOption = option('thought_level');
   return {
     sessionId: id,
     models,
     currentModel: r?.models?.currentModelId ?? modelOption?.currentValue ?? undefined,
     modes,
-    currentMode: r?.modes?.currentModeId ?? undefined,
+    currentMode: r?.modes?.currentModeId ?? modeOption?.currentValue ?? undefined,
+    ...(effortOption ? { efforts: values(effortOption), currentEffort: effortOption.currentValue ?? undefined } : {}),
     meta: r?._meta && typeof r._meta === 'object' ? r._meta : undefined,
   };
 }

@@ -3,15 +3,17 @@
 //
 // One computer is viewed at a time (W.hostId, empty for the PC that serves this page). hapi() and at() address it; what
 // belongs to another computer reaches this page through the PC, never directly.
-import { api, ApiError, blobUrl, download, fetchText, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
+import { api, ApiError, blobUrl, download, fetchBlob, fetchText, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { answersOf, applyInput, askHtml, newDraft } from './ask.js';
 import { backupsHtml, restoreModal } from './backups.js';
 import { accepted, attachmentHtml, changesHtml, diffHtml, MAX_FILES, readyFiles, refusal, takesAny, textFileModal, undoModal, undoProblemHtml } from './files.js';
-import { activeHtml, addHostModal, hostsHtml, moveModal, STATUS } from './hosts.js';
+import { contextText, freshBannerHtml, freshModal, summaryOf, summaryRequest } from './fresh.js';
+import { activeHtml, addHostModal, hostsHtml, moveFiles, moveModal, STATUS } from './hosts.js';
 import { chosen as chosenLocal, keyOf as localKey, localBarHtml, localHtml, localListHtml, newLocal, pickable } from './import.js';
 import { shortLimits } from './limits.js';
 import { esc, renderMarkdown } from './markdown.js';
 import { chosenLevel, keepLevel, levelName, levelsOf } from '../efforts.js';
+import { updateHtml, updateNoteHtml } from './update.js';
 import { action, choose, chosen, fromPC, LANGUAGES, LOCALE, note, reason, T, tr } from '../i18n/index.js';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -112,8 +114,8 @@ const ICON = {
   close: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   down: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>',
 };
-const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', 'gemini-web': '✦', 'openai-api': 'O', 'anthropic-api': 'A' };
-const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', 'gemini-web': tr('Gemini (web)'), 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API' };
+const LOGO = { codex: 'X', 'claude-code': 'C', antigravity: 'G', opencode: 'o', 'gemini-web': '✦', ollama: '◍', 'openai-api': 'O', 'anthropic-api': 'A', 'gemini-api': 'g' };
+const PROVIDER_NAME = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', opencode: 'opencode', 'gemini-web': tr('Gemini (web)'), ollama: 'Ollama', 'openai-api': 'OpenAI API', 'anthropic-api': 'Anthropic API', 'gemini-api': 'Gemini API' };
 const AGENT_NAME = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'opencode' };
 /** What a profile can do, by the names the PC uses. */
 const CAPS = { chat: tr('chat'), agent: tr('agent'), streaming: tr('streaming'), interrupt: tr('interrupt'), steer: tr('steer'), resume: tr('resume'), images: tr('images'), pdf: tr('PDFs'), permissions: tr('permissions'), diff: tr('diff') };
@@ -663,6 +665,7 @@ function onEvent(e, again = false) {
         W.list.sort((a, b) => b.pinned - a.pinned || b.updatedAt - a.updatedAt);
       }
       if (mine && e.sessions) W.conv.sessions = e.sessions;
+      if (mine && 'context' in e) W.conv.context = e.context;
       if (mine && e.conversation) {
         const profileChanged = W.conv.conversation.activeProfileId !== e.conversation.activeProfileId;
         W.conv.conversation = e.conversation;
@@ -872,6 +875,7 @@ function renderMainSoft() {
       renderHeaderOnly();
       renderComposerBar();
     } else if (!typing) renderMain();
+    else if (!$('#ws-composer-bar')?.contains(document.activeElement)) renderComposerBar(); // a list of models came in
   }
 }
 
@@ -921,7 +925,7 @@ function renderSide() {
       ${!list.length ? `<p class="ws-muted ws-pad">${W.down ? tr('Its conversations show here when it is back.') : W.query ? tr('Nothing matches.') : W.archived ? tr('No archived conversations.') : tr('No conversations yet.')}</p>` : ''}
       ${all || W.down ? '' : `<button class="ws-link ws-pad" data-w="archived">${W.archived ? tr('← Back to conversations') : tr('Archived conversations')}</button>`}
     </div>
-    <div id="ws-side-net">${netHtml()}</div>
+    <div id="ws-side-net">${netHtml()}${updateNote()}</div>
     <div id="ws-side-limits" class="ws-side-limits">${sideLimitsHtml()}</div>
     <nav class="ws-side-nav" aria-label="Workspace">
       ${multi() ? navBtn('active', tr('Running now'), running ? `<span class="ws-tag">${running}</span>` : '') : ''}
@@ -948,7 +952,7 @@ function netHtml() {
 
 function paintNet() {
   const el = $('#ws-side-net');
-  const html = netHtml();
+  const html = netHtml() + updateNote();
   if (el && el.innerHTML !== html) el.innerHTML = html;
 }
 
@@ -958,14 +962,70 @@ async function checkNet() {
   if (!W.localAdmin) return;
   if (document.visibilityState === 'visible') {
     try {
-      W.net = await api('/api/admin/tailscale');
-      paintNet();
+      [W.net, W.update] = await Promise.all([api('/api/admin/tailscale'), api('/api/admin/update')]);
+      paintUpdate();
+      if (['downloading', 'installing'].includes(W.update.state)) void followUpdate(); // started before this page was opened
     } catch {
       /* the page says by itself when the PC doesn't answer */
     }
   }
   clearTimeout(netTimer);
   netTimer = setTimeout(checkNet, W.net?.installed && !W.net.running ? 10_000 : 60_000);
+}
+
+const updateNote = () => updateNoteHtml(W.localAdmin ? W.update : null, store.get('ws.update', ''));
+
+function paintUpdate() {
+  const el = $('#ws-update');
+  if (el) el.innerHTML = updateHtml(W.update);
+  paintNet();
+}
+
+async function checkUpdate() {
+  W.update = { ...W.update, state: 'checking' };
+  paintUpdate();
+  try {
+    W.update = await api('/api/admin/update/check', { method: 'POST', body: {} });
+  } catch (e) {
+    W.update = { ...W.update, state: 'idle' };
+    fail(e);
+  }
+  paintUpdate();
+}
+
+function askUpdate() {
+  const n = W.runs.length;
+  openModal({
+    type: 'confirm',
+    title: T`Update to Agent Monitor ${W.update.latest}?`,
+    text: `${tr('It is downloaded, checked, and takes the place of this version. Agent Monitor closes and opens again. Conversations, settings and paired phones stay.')}${n ? ` ${n === 1 ? tr('One reply is running and is stopped.') : T`${n} replies are running and are stopped.`}` : ''}`,
+    ok: tr('Update'),
+    danger: n > 0,
+    onOk: async () => {
+      W.update = await api('/api/admin/update/install', { method: 'POST', body: { stopRuns: n > 0 } });
+      paintUpdate();
+      void followUpdate();
+    },
+  });
+}
+
+/** While an update is downloaded and installed. In a browser the page stays open: it loads again once the new version answers. */
+async function followUpdate() {
+  if (W.updating) return;
+  W.updating = true;
+  let gone = false;
+  while (['downloading', 'installing'].includes(W.update.state) || gone) {
+    await new Promise((r) => setTimeout(r, 700));
+    try {
+      W.update = await api('/api/admin/update');
+      if (gone) return location.reload();
+    } catch {
+      gone ||= W.update.state === 'installing';
+    }
+    paintUpdate();
+  }
+  W.updating = false;
+  if (W.update.error) toast(fromPC(W.update.error), 'error');
 }
 
 async function startTailscale() {
@@ -1118,7 +1178,7 @@ function messageHtml(m, old = false) {
   if (m.role === 'user') meta = T`<span>You</span>`;
   else if (m.role === 'assistant') {
     const u = m.usage;
-    const usage = u ? T`<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? tr(', cost reported by the provider') : tr(', cost estimated from your prices')) : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered ? tr(' (API-equivalent, not billed on a plan)') : ''}` : ''}</span>` : '';
+    const usage = u ? T`<span class="ws-muted" title="Tokens in / out${u.costUsd != null ? (u.costSource === 'provider' ? tr(', cost reported by the provider') : tr(', cost estimated from your prices')) : ''}">${num(u.inputTokens)} in · ${num(u.outputTokens)} out${u.costUsd != null ? ` · ${usd(u.costUsd)}${p && !p.metered && p.providerId !== 'opencode' ? tr(' (API-equivalent, not billed on a plan)') : ''}` : ''}</span>` : '';
     const from = W.conv.conversation.source?.split(':')[1]; // a copy knows whose conversation it was
     const pid = m.providerId ?? p?.providerId ?? (PROVIDER_NAME[from] ? from : undefined);
     meta = `${logo(pid)}<span>${esc(p?.displayName ?? PROVIDER_NAME[pid] ?? tr('Assistant'))}</span>${m.model ? `<span class="ws-muted">${esc(m.model)}${m.effort ? ` · ${esc(levelName(m.effort))}` : ''}</span>` : ''}${p ? `<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span>` : ''}${usage}`;
@@ -1205,6 +1265,7 @@ function blockHtml(m, b, i, old = false) {
     case 'notice':
       return `<div class="ws-notice" ${attrs}>${esc(fromPC(b.text))}</div>`;
     case 'handoff':
+      if (b.fromProfileId && b.fromProfileId === b.toProfileId) return T`<div class="ws-handoff" ${attrs}><strong>A new session starts here</strong> · ${b.strategy === 'checkpoint' ? tr('with the key points') : tr('with the recent conversation')}<div class="ws-muted ws-small">${esc(fromPC(b.note))}</div></div>`;
       return T`<div class="ws-handoff" ${attrs}><strong>Switched to ${esc(profileName(b.toLabel))}</strong>${b.fromLabel ? T` from ${esc(profileName(b.fromLabel))}` : ''} · ${b.strategy === 'checkpoint' ? tr('checkpoint summary') : b.strategy === 'replay' ? tr('recent conversation') : tr('same session')}<div class="ws-muted ws-small">${esc(fromPC(b.note))}</div></div>`;
     default:
       return '';
@@ -1439,6 +1500,7 @@ function composerHtml(isNew = false) {
   const name = p?.displayName ?? tr('the assistant');
   return T`<form class="ws-composer" id="ws-composer" data-w-form="send">
     <div id="ws-line-limits" class="ws-line-limits">${lineLimitsHtml()}</div>
+    <div id="ws-fresh">${freshHtml()}</div>
     <div id="ws-editing">${editingHtml()}</div>
     <div class="ws-attach-list" id="ws-attach-list">${attachHtml()}</div>
     <label class="ws-sr" for="ws-input">Message</label>
@@ -1454,6 +1516,13 @@ function levelOptions(levels, effort, line = (x) => x) {
   return `<option value="">${esc(line(byDefault))}</option>${[...levels.efforts, ...(effort && !levels.efforts.includes(effort) ? [effort] : [])]
     .map((e) => `<option value="${esc(e)}" ${e === effort ? 'selected' : ''}>${esc(line(levelName(e)))}</option>`)
     .join('')}`;
+}
+
+/** Above the message box when the conversation has become long: the suggestion to go on with the key points. */
+function freshHtml() {
+  const id = W.conv?.conversation.id;
+  if (!id || W.editing || needsImportProfile() || WEB_APP[profileById(W.conv.conversation.activeProfileId)?.providerId]) return '';
+  return freshBannerHtml({ ctx: W.conv.context, summary: summaryOf(W.conv.messages), not: store.get(`ws.fresh.${id}`), running: runOf(id) });
 }
 
 /** Above the message box while an earlier message is being changed. */
@@ -1472,6 +1541,7 @@ function editingHtml() {
 function renderEditing() {
   const el = $('#ws-editing');
   if (el) el.innerHTML = editingHtml();
+  paintFresh();
   const list = $('#ws-attach-list');
   if (list) list.innerHTML = attachHtml();
   $$('.ws-msg.editing').forEach((x) => x.classList.remove('editing'));
@@ -1556,9 +1626,16 @@ function composerBarHtml(isNew = false) {
       : `<button type="submit" class="ws-btn primary" ${!p ? 'disabled' : ''}>${W.editing ? tr('Send again') : tr('Send')}</button>`}`;
 }
 
+function paintFresh() {
+  const el = $('#ws-fresh');
+  const html = el ? freshHtml() : '';
+  if (el && el.innerHTML !== html) el.innerHTML = html;
+}
+
 function renderComposerBar() {
   const el = $('#ws-composer-bar');
   if (el) el.innerHTML = composerBarHtml(!W.conv);
+  paintFresh();
   paintLimits();
   const input = $('#ws-input');
   const p = needsImportProfile() ? undefined : profileById(W.conv?.conversation.activeProfileId ?? W.newForm.profileId);
@@ -1717,7 +1794,7 @@ function newConvHtml() {
         <option value="">Choose a folder…</option>
         ${folders.map((d) => `<option value="${esc(d.path)}" ${f.folder === d.path ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}
       </select>
-      ${W.admin ? T`<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(folders.some((d) => d.path === f.folder) ? '' : f.folder)}"><button class="ws-btn" data-w="add-folder">Use</button></div>` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? tr('that computer') : tr('the PC')} itself.</p>`}
+      ${W.localAdmin ? T`<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(f.typed ?? (folders.some((d) => d.path === f.folder) ? '' : f.folder))}"><button class="ws-btn" data-w="add-folder">Use</button></div>${W.hostId ? T`<p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : ''}` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? tr('that computer') : tr('the PC')} itself.</p>`}
     </div>` : ''}
     ${p && p.metered ? T`<div class="ws-callout warn">${esc(p.displayName)} is billed per token by the API account${p.settings.apiEnabled ? '' : tr(', and API usage is off for it. Switch it on in Agents & accounts to use it')}.</div>` : ''}`;
 }
@@ -1771,6 +1848,7 @@ function panelBody() {
       <dt>Model</dt><dd>${esc(sel.model ? fromPC(models.find((x) => x.id === sel.model)?.label) || sel.model : tr('Default'))}</dd>
       ${levels.efforts.length || sel.effort ? T`<dt>Thinking level</dt><dd>${esc(sel.effort ? levelName(sel.effort) : levels.byDefault ? T`Default (${levelName(levels.byDefault)})` : tr('Default'))}</dd>` : ''}
       <dt>Mode</dt><dd>${c.mode === 'agent' ? T`Agent in <code>${esc(c.workingDir)}</code>` : tr('Chat')}</dd>
+      ${W.conv.context ? T`<dt>Context</dt><dd>${esc(contextText(W.conv.context))}${W.conv.context.long ? T` <button class="ws-link" data-w="fresh">Go on with the key points…</button>` : ''}</dd>` : ''}
       <dt>Native session</dt><dd>${cur?.nativeSessionId ? `<code class="ws-break">${esc(cur.nativeSessionId)}</code>` : T`<span class="ws-muted">Not started yet</span>`}</dd>
       <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(SESSION_STATUS[s.status] ?? s.status)}${s.seedChars ? T` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : T`<span class="ws-muted">None</span>`}</dd>
       <dt>Can</dt><dd class="ws-caps">${capList}</dd>
@@ -1857,7 +1935,7 @@ function accountsHtml() {
   const byProvider = (W.boot.providers ?? []).map((prov) => {
     const list = profiles.filter((p) => p.providerId === prov.id);
     return T`<section class="ws-section">
-      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(profileName(prov.name))}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.web ? tr('you ask on its website and paste the answers') : prov.billingType === 'subscription' ? tr('uses your plan through the official program') : tr('API key, billed per token')}</span></div>
+      <div class="ws-section-h">${logo(prov.id)}<h2>${esc(profileName(prov.name))}</h2><span class="ws-muted ws-small">${esc(prov.vendor)} · ${prov.web ? tr('you ask on its website and paste the answers') : prov.local ? tr('runs on this PC, no costs') : prov.billingType === 'subscription' ? tr('uses your plan through the official program') : tr('API key, billed per token')}</span></div>
       <p class="ws-small">${esc(fromPC(prov.about))}</p>
       <details class="ws-limits"><summary>Limits of this integration</summary><ul>${prov.limits.map((l) => `<li>${esc(fromPC(l))}</li>`).join('')}</ul></details>
       ${list.map(profileCard).join('') || T`<p class="ws-muted">No profile.</p>`}
@@ -1950,11 +2028,11 @@ function projectsHtml() {
 function profileCard(p) {
   const st = W.statuses.get(p.id);
   const prov = providerOf(p.providerId);
-  const login = prov?.web ? tr('In your own browser: the workspace can’t see it') : !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
+  const login = prov?.web ? tr('In your own browser: the workspace can’t see it') : prov?.local ? (!st ? tr('Checking…') : st.signedIn ? T`None needed. Running${st.version ? ` · ${esc(st.version)}` : ''}` : tr('None needed. Not running')) : !st ? tr('Checking…') : st.installed === false ? tr('Not installed') : st.signedIn ? T`Signed in${st.plan ? ` · ${esc(fromPC(st.plan))}` : ''}` : st.signedIn === false ? tr('Not signed in') : tr('Unknown');
   const mismatch = st && st.billing !== 'unknown' && st.billing !== p.billingType;
   const s = p.settings;
   const cli = !!prov?.cli;
-  const keyed = !cli && !prov?.web;
+  const keyed = !cli && !prov?.web && !prov?.local;
   return T`<article class="ws-card" data-pid="${esc(p.id)}">
     <header class="ws-card-h"><strong>${esc(p.displayName)}</strong>${p.isDefault ? T`<span class="ws-tag">Default</span>` : ''}${p.enabled ? '' : T`<span class="ws-tag bad">Off</span>`}<span class="ws-tag ${p.metered ? 'warn' : ''}">${esc(fromPC(p.billingLabel))}</span></header>
     <dl class="ws-dl">
@@ -1963,6 +2041,7 @@ function profileCard(p) {
       ${cli ? T`<dt>Config</dt><dd>${p.isolated ? tr('Its own config folder and login (separate from your other profiles)') : T`Your normal ${esc(PROVIDER_NAME[p.providerId])} login, used as it is (never changed by the workspace)`}${prov.isolationNote ? `<div class="ws-small ws-muted">${esc(fromPC(prov.isolationNote))}</div>` : ''}</dd>` : ''}
       ${keyed ? T`<dt>Key</dt><dd>${p.hasKey ? tr('Saved (encrypted for your Windows account)') : tr('None')}</dd>` : ''}
       ${keyed ? T`<dt>API usage</dt><dd>${s.apiEnabled ? tr('On') : tr('Off: nothing is sent')}</dd>` : ''}
+      ${prov?.local ? T`<dt>Context length</dt><dd>${s.contextTokens ? T`${num(s.contextTokens)} tokens` : tr('As set in Ollama')}</dd>` : ''}
       ${s.baseUrl ? T`<dt>Endpoint</dt><dd><code>${esc(s.baseUrl)}</code></dd>` : ''}
       ${s.dailyBudgetUsd != null || s.monthlyBudgetUsd != null ? T`<dt>Budget</dt><dd>${s.dailyBudgetUsd != null ? T`${usd(s.dailyBudgetUsd)}/day ` : ''}${s.monthlyBudgetUsd != null ? T`${usd(s.monthlyBudgetUsd)}/month` : ''}</dd>` : ''}
       ${cli ? T`<dt>Approvals</dt><dd>${esc((s.agentApprovals === 'auto' ? fromPC(prov.approvals?.auto) : fromPC(prov.approvals?.ask)) ?? tr('Asks first'))}</dd>` : ''}
@@ -2096,19 +2175,23 @@ function usageCard(u) {
     ? u.month.unknownCost
       ? T`${Number(u.month.unknownCost)} turn(s) this month have no price, so they are not counted`
       : tr('estimated from your prices or reported by the provider')
-    : u.providerId === 'claude-code'
+    : u.billingType === 'local'
+      ? tr('it runs on this PC, so nothing is billed')
+      : u.providerId === 'opencode'
+        ? tr('plans and free models are not billed per use; for other models, opencode reports the cost')
+        : u.providerId === 'claude-code'
       ? tr('not billed per token on a plan; Claude Code reports what the same use would cost on the API')
       : tr('not billed per token on a plan; the provider reports no cost (unavailable)');
   const cost = (p) => (p.events && p.unknownCost < p.events ? `${usd(p.costUsd)}${p.unknownCost ? '+' : ''}` : '—');
   return T`<article class="ws-card">
-    <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag ${u.metered ? 'warn' : ''}">${u.metered ? (u.apiEnabled ? tr('API on') : tr('API off')) : tr('Subscription')}</span></header>
+    <header class="ws-card-h">${logo(u.providerId)}<strong>${esc(u.name)}</strong><span class="ws-tag ${u.metered ? 'warn' : ''}">${u.metered ? (u.apiEnabled ? tr('API on') : tr('API off')) : (BILLING[u.billingType] ?? tr('Subscription'))}</span></header>
     <table class="ws-table"><thead><tr><th></th><th>Input</th><th>Output</th><th>Cost</th><th>Turns</th></tr></thead><tbody>
       <tr><td>Today</td><td>${num(u.today.inputTokens)}</td><td>${num(u.today.outputTokens)}</td><td>${cost(u.today)}</td><td>${Number(u.today.events)}</td></tr>
       <tr><td>This month</td><td>${num(u.month.inputTokens)}</td><td>${num(u.month.outputTokens)}</td><td>${cost(u.month)}</td><td>${Number(u.month.events)}</td></tr>
     </tbody></table>
     <p class="ws-muted ws-small">Cost: ${esc(costNote)}.</p>
     ${budget(u.today.costUsd, u.dailyBudgetUsd, tr('Daily'))}${budget(u.month.costUsd, u.monthlyBudgetUsd, tr('Monthly'))}
-    ${u.rateLimits?.windows?.length ? u.rateLimits.windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('') : kind === 'quota' ? T`<p class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</p>` : T`<p class="ws-muted ws-small">This provider does not report plan limits: unavailable.</p>`}
+    ${u.rateLimits?.windows?.length ? u.rateLimits.windows.map((w) => bar(fromPC(w.label), w.usedPercent, w.resetsAt)).join('') : u.billingType === 'local' ? '' : kind === 'quota' ? T`<p class="ws-muted ws-small">Plan limits show after the first turn or a sign-in check.</p>` : T`<p class="ws-muted ws-small">This provider does not report plan limits: unavailable.</p>`}
     ${u.rateLimits?.reached ? T`<div class="ws-row"><span class="ws-bad ws-small">Limit reached: new turns on this profile are paused.</span><button class="ws-btn sm" data-w="resume-profile" data-id="${esc(u.profileId)}">It has reset: resume</button></div>` : ''}
   </article>`;
 }
@@ -2229,7 +2312,7 @@ function settingsHtml() {
       <p class="ws-muted ws-small">For this device. What the agents write is not translated.</p>
     </section>
     <section class="ws-section"><div class="ws-section-h"><h2>Notifications</h2></div>
-      <p class="ws-small">On the iPhone app, approvals, finished replies and usage limits arrive as push notifications. Turn them on in <button class="ws-link" data-w="monitor">Monitor → Settings</button> (the “Workspace” category is on unless you turn it off).</p>
+      <p class="ws-small">On your phone, approvals, finished replies and usage limits arrive as push notifications, also from computers you added. Turn them on in <button class="ws-link" data-w="monitor">Monitor → Settings</button> (the “Workspace” category is on unless you turn it off).</p>
     </section>
     ${W.admin ? T`<section class="ws-section"><div class="ws-section-h"><h2>Files that agents change</h2></div>
       <label class="ws-check"><input type="checkbox" data-w-change="keep-files" ${W.boot.keepFiles ? 'checked' : ''}> <span>Keep a copy of the files as they were before each reply in agent mode, so you can put them back.<span class="ws-muted ws-small ws-block">The copies stay on this PC, next to the conversations, for 30 days. Files that Git ignores and files over 10 MB are left out.</span></span></label>
@@ -2237,6 +2320,7 @@ function settingsHtml() {
     <section class="ws-section"><div class="ws-section-h"><h2>Backup and restore</h2></div><div id="ws-backups">${backupsHtml(W.backups)}</div></section>` : ''}
     <section class="ws-section"><div class="ws-section-h"><h2>Keyboard</h2></div>${shortcutsHtml()}</section>
     <section class="ws-section"><div class="ws-section-h"><h2>About</h2></div>
+      ${W.admin ? `<div id="ws-update">${updateHtml(W.update)}</div>` : ''}
       <p class="ws-small">${W.hostId ? T`You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? T` <strong>This copy runs in dry-run mode.</strong>` : ''}</p>
     </section>`;
 }
@@ -2318,6 +2402,7 @@ function renderModal() {
       <button role="menuitem" data-w="act-archive">${c.archived ? tr('Move out of archive') : tr('Archive')}</button>
       <button role="menuitem" data-w="act-export">Export as Markdown</button>
       <button role="menuitem" data-w="switch">Switch profile or model…</button>
+      ${canFresh() ? T`<button role="menuitem" data-w="fresh">Go on in a new session…</button>` : ''}
       ${multi() ? T`<button role="menuitem" data-w="move">Move to another computer…</button>` : ''}
       <button role="menuitem" data-w="pin-text">Keep something in mind…</button>
       <button role="menuitem" data-w="mode">${c.mode === 'agent' ? tr('Back to chat mode') : tr('Agent mode…')}</button>
@@ -2325,6 +2410,7 @@ function renderModal() {
       <button role="menuitem" class="danger" data-w="act-delete">Delete…</button>
     </div>`;
   } else if (m.type === 'switch') body = switchModalHtml(m);
+  else if (m.type === 'fresh') body = freshModal(m, profileById(W.conv.conversation.activeProfileId));
   else if (m.type === 'agent') body = agentModalHtml(m);
   else if (m.type === 'host-add') body = addHostModal(m);
   else if (m.type === 'move') body = moveModal(m, hostName());
@@ -2523,7 +2609,7 @@ function agentModalHtml(m) {
     <p>In agent mode, ${esc(profileById(W.conv.conversation.activeProfileId)?.displayName ?? tr('the agent'))} can read files, change files and run commands in one folder. It asks you before running commands or changing files; you can allow once, allow for the session, or deny. The conversation so far stays.</p>
     <div class="ws-field"><label class="ws-label" for="ws-ag-folder">Folder</label>
       <select id="ws-ag-folder" class="ws-select"><option value="">Choose a folder…</option>${folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select>
-      ${W.admin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
+      ${W.admin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">` : W.localAdmin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on that computer"><p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
     </div>
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="agent-go">Allow agent mode</button></div>`;
 }
@@ -2533,7 +2619,7 @@ function profileModalHtml(m) {
   const providerId = p?.providerId ?? m.providerId ?? 'codex';
   const prov = providerOf(providerId);
   const cli = !!prov?.cli;
-  const keyed = !cli && !prov?.web;
+  const keyed = !cli && !prov?.web && !prov?.local;
   const s = p?.settings ?? {};
   const prices = Object.entries(s.pricing ?? {}).map(([k, v]) => `${k} ${v.input} ${v.output}`).join('\n');
   return T`<h2 id="ws-modal-title">${p ? T`Edit ${esc(p.displayName)}` : tr('Add profile')}</h2>
@@ -2545,10 +2631,10 @@ function profileModalHtml(m) {
       ${!p && cli && prov.isolatedLogin ? T`<label class="ws-check"><input type="checkbox" name="isolated" checked> Separate login (its own config folder). Leave on to keep this account apart from your normal ${esc(PROVIDER_NAME[providerId])} login.</label>` : ''}
       ${keyed ? T`
         <label class="ws-label" for="pf-key">API key ${p?.hasKey ? tr('(saved — leave empty to keep it)') : ''}</label>
-        <input id="pf-key" name="key" type="password" class="ws-input" autocomplete="off" spellcheck="false" placeholder="${providerId === 'anthropic-api' ? 'sk-ant-…' : 'sk-…'}">
+        <input id="pf-key" name="key" type="password" class="ws-input" autocomplete="off" spellcheck="false" placeholder="${providerId === 'anthropic-api' ? 'sk-ant-…' : providerId === 'gemini-api' ? 'AIza…' : 'sk-…'}">
         <p class="ws-muted ws-small">Stored encrypted for your Windows account (DPAPI), never in the database and never sent back to this page.</p>
         ${providerId === 'openai-api' ? T`<label class="ws-label" for="pf-base">Endpoint (OpenAI-compatible)</label><input id="pf-base" name="baseUrl" class="ws-input" value="${esc(s.baseUrl ?? '')}" placeholder="https://api.openai.com/v1">` : ''}
-        <label class="ws-label" for="pf-model">Default model</label><input id="pf-model" name="defaultModel" class="ws-input" value="${esc(s.defaultModel ?? '')}" placeholder="${providerId === 'anthropic-api' ? 'claude-opus-5-5' : tr('a model id')}">
+        <label class="ws-label" for="pf-model">Default model</label><input id="pf-model" name="defaultModel" class="ws-input" value="${esc(s.defaultModel ?? '')}" placeholder="${providerId === 'anthropic-api' ? 'claude-opus-5-5' : providerId === 'gemini-api' ? 'gemini-3.8-flash' : tr('a model id')}">
         <label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Allow API usage (billed per token to this key’s account)</label>
         ${providerId === 'anthropic-api' ? T`<label class="ws-check"><input type="checkbox" name="serverFallback" ${s.serverFallback !== false ? 'checked' : ''}> If the model declines a request, let Anthropic retry it on a fallback model (beta; the reply shows which model answered)</label>` : ''}
         <div class="ws-row"><label class="ws-field-inline">Daily budget $<input name="dailyBudgetUsd" type="number" min="0" step="0.01" class="ws-input sm" value="${s.dailyBudgetUsd ?? ''}"></label>
@@ -2556,9 +2642,15 @@ function profileModalHtml(m) {
         <label class="ws-label" for="pf-prices">Prices (one model per line: <code>model input output</code>, USD per million tokens)</label>
         <textarea id="pf-prices" name="pricing" class="ws-textarea" rows="3" placeholder="model-id 2.00 10.00">${esc(prices)}</textarea>
         <p class="ws-muted ws-small">Budgets are enforced from these prices. With a budget and no price for a model, that model is not used. Check prices on the provider’s pricing page.</p>` : ''}
+      ${prov?.local ? T`
+        <label class="ws-label" for="pf-base">Address of Ollama</label><input id="pf-base" name="baseUrl" class="ws-input" value="${esc(s.baseUrl ?? '')}" placeholder="http://127.0.0.1:11434">
+        <label class="ws-label" for="pf-ctx">Context length in tokens (empty: as set in Ollama)</label><input id="pf-ctx" name="contextTokens" type="number" min="2048" max="2000000" step="1" class="ws-input" value="${s.contextTokens ?? ''}" placeholder="e.g. 32768">
+        <p class="ws-muted ws-small">How much of a conversation the model reads at a time. More needs more memory, and makes it slower when the graphics card runs out.</p>
+        ${p ? T`<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also offer models that run in Ollama’s cloud (your text leaves this PC)</label>` : ''}` : ''}
       ${providerId === 'claude-code' ? T`<label class="ws-check"><input type="checkbox" name="allowHeadless" ${s.allowHeadless ? 'checked' : ''}> Let the workspace run my Claude Code headless (claude -p) with its own login</label>
         <p class="ws-muted ws-small">Your unmodified Claude Code runs on this PC; the workspace never sees its credentials. With a claude.ai plan, Anthropic says this usage counts against your plan limits. Anthropic does not allow third-party apps to offer claude.ai login or route requests through plan credentials, which is why this is off by default and the terminal is offered instead.</p>` : ''}
       ${providerId === 'codex' && p ? T`<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also allow Codex when it is signed in with an API key (billed per token)</label>` : ''}
+      ${providerId === 'opencode' && p ? T`<label class="ws-check"><input type="checkbox" name="apiEnabled" ${s.apiEnabled ? 'checked' : ''}> Also offer models that may be billed per use (OpenCode Zen, API keys)</label>` : ''}
       ${cli ? T`<span class="ws-label">Agent mode approvals</span>
         <div class="ws-radio-list" role="radiogroup" aria-label="Agent mode approvals">
           <label class="ws-radio"><input type="radio" name="agentApprovals" value="ask" ${s.agentApprovals !== 'auto' ? 'checked' : ''}> <span>${esc(fromPC(prov.approvals?.ask) ?? tr('Ask first'))} <span class="ws-muted ws-small">(recommended)</span></span></label>
@@ -2608,6 +2700,64 @@ async function refreshPreview(m, strategy) {
   if (W.modal === m) renderModal();
 }
 
+// ------------------------------------------------------------------ going on in a new session
+
+function canFresh() {
+  const p = profileById(W.conv?.conversation.activeProfileId);
+  return !!p && !WEB_APP[p.providerId] && W.conv.messages.some((m) => m.role === 'assistant');
+}
+
+async function openFresh() {
+  if (runOf(W.conv.conversation.id)) return toast(tr('Wait for the reply to finish, or stop it.'), 'warn');
+  const summary = summaryOf(W.conv.messages);
+  const m = { type: 'fresh', summary, source: summary ? 'summary' : 'checkpoint', preview: null, text: null };
+  openModal(m);
+  await loadFresh(m);
+}
+
+/** The text of the chosen source. What the user pinned always goes along. */
+async function loadFresh(m) {
+  const source = m.source;
+  m.preview = m.text = null;
+  renderModal();
+  try {
+    const c = W.conv.conversation;
+    const preview = await hapi(`/api/ws/conversations/${c.id}/handoff/preview`, { method: 'POST', body: { toProfileId: c.activeProfileId, strategy: source === 'replay' ? 'replay' : 'checkpoint' } });
+    if (W.modal !== m || m.source !== source) return;
+    const pins = (W.conv.pins ?? []).map((p) => `- ${p.text}`).join('\n');
+    m.preview = preview;
+    m.text = source === 'summary' ? `${pins ? `Pinned by the user (always applies):\n${pins}\n\n` : ''}${m.summary}` : preview.text;
+  } catch (e) {
+    if (W.modal !== m || m.source !== source) return;
+    fail(e);
+    return closeModal();
+  }
+  renderModal();
+}
+
+async function freshGo(el) {
+  const m = W.modal;
+  const c = W.conv.conversation;
+  if (!m.preview) return;
+  const text = $('#ws-sw-text').value;
+  if (!text.trim()) return toast(tr('The new session needs a text to start from.'), 'warn');
+  await act(async () => {
+    await hapi(`/api/ws/conversations/${c.id}/handoff`, { method: 'POST', body: { toProfileId: c.activeProfileId, strategy: m.preview.strategy, text, model: c.model || undefined, effort: c.effort || undefined, confirm: true } });
+    store.set(`ws.fresh.${c.id}`, null);
+    closeModal();
+    toast(tr('A new session starts with your next message. The key points go with it.'));
+  }, el);
+}
+
+async function freshAsk(el) {
+  const c = W.conv.conversation;
+  await act(async () => {
+    await hapi(`/api/ws/conversations/${c.id}/messages`, { method: 'POST', body: { text: summaryRequest() } });
+    closeModal();
+    scrollToEnd(true);
+  }, el);
+}
+
 async function switchGo(el) {
   const m = W.modal;
   const pv = m.preview;
@@ -2634,9 +2784,11 @@ async function modeToggle() {
 }
 
 async function agentGo(el) {
-  const folder = ($('#ws-ag-path')?.value ?? '').trim() || $('#ws-ag-folder').value;
-  if (!folder) return toast(tr('Choose a folder.'), 'warn');
+  const path = ($('#ws-ag-path')?.value ?? '').trim();
+  if (!path && !$('#ws-ag-folder').value) return toast(tr('Choose a folder.'), 'warn');
   await act(async () => {
+    // On another computer a new folder is added first: whether this one may do that is decided there.
+    const folder = path && W.hostId ? (await hapi('/api/ws/projects', { method: 'POST', body: { path } })).path : path || $('#ws-ag-folder')?.value;
     await hapi(`/api/ws/conversations/${W.conv.conversation.id}/mode`, { method: 'POST', body: { mode: 'agent', workingDir: folder, confirm: true } });
     closeModal();
   }, el);
@@ -2660,9 +2812,14 @@ async function saveProfile(form) {
   const fd = new FormData(form);
   const p = m.id ? profileById(m.id) : null;
   const providerId = p?.providerId ?? fd.get('providerId');
-  const cli = !!providerOf(providerId)?.cli;
+  const prov = providerOf(providerId);
+  const cli = !!prov?.cli;
   const settings = {};
-  if (!cli && !providerOf(providerId)?.web) {
+  if (prov?.local) {
+    settings.baseUrl = fd.get('baseUrl') || null;
+    settings.contextTokens = fd.get('contextTokens') ? Number(fd.get('contextTokens')) : null;
+    if (p) settings.apiEnabled = fd.get('apiEnabled') === 'on';
+  } else if (!cli && !prov?.web) {
     settings.baseUrl = fd.get('baseUrl') || null;
     settings.defaultModel = fd.get('defaultModel') || null;
     settings.apiEnabled = fd.get('apiEnabled') === 'on';
@@ -2673,10 +2830,14 @@ async function saveProfile(form) {
   }
   if (providerId === 'claude-code') settings.allowHeadless = fd.get('allowHeadless') === 'on';
   if (cli) settings.agentApprovals = fd.get('agentApprovals') === 'auto' ? 'auto' : 'ask';
-  if (providerId === 'codex' && p) settings.apiEnabled = fd.get('apiEnabled') === 'on';
+  if ((providerId === 'codex' || providerId === 'opencode') && p) settings.apiEnabled = fd.get('apiEnabled') === 'on';
   const turningOn = (k) => settings[k] && !(p?.settings?.[k]);
   const confirmText = turningOn('apiEnabled')
-    ? tr('This profile may then send requests that are billed per token to the API account. Continue?')
+    ? providerId === 'opencode'
+      ? tr('Models billed per use can then be picked in this profile. They are paid by the accounts opencode is signed in to. Continue?')
+      : prov?.local
+        ? tr('Ollama’s cloud models can then be picked in this profile. What you write to them is sent to Ollama, and counts against your plan or credits there. Continue?')
+        : tr('This profile may then send requests that are billed per token to the API account. Continue?')
     : turningOn('allowHeadless')
       ? tr('The workspace will run your own Claude Code (claude -p) with its own login. With a claude.ai plan this counts against your plan limits. Continue?')
       : settings.agentApprovals === 'auto' && p?.settings?.agentApprovals !== 'auto'
@@ -2694,8 +2855,8 @@ async function saveProfile(form) {
   if (key) await hapi(`/api/ws/profiles/${id}/key`, { method: 'PUT', body: { key } });
   await hapi(`/api/ws/profiles/${id}`, { method: 'PATCH', body: { displayName, settings, confirm: !!confirmText } });
   closeModal();
+  W.models.delete(id); // before the wait: somebody quick may have opened a new conversation with it by the end of it
   await loadStatuses(true);
-  W.models.delete(id);
   render();
   toast(p ? tr('Saved.') : tr('Profile added.'));
 }
@@ -2782,7 +2943,7 @@ async function openMove() {
     return toast(tr('No other computer can be reached right now.'), 'warn');
   }
   const c = W.conv.conversation;
-  const m = { type: 'move', id: c.id, hosts, to: hosts[0].key, dest: null, mode: c.mode, profileId: '', folder: '', preview: null, text: null };
+  const m = { type: 'move', id: c.id, hosts, to: hosts[0].key, dest: null, mode: c.mode, profileId: '', folder: '', path: '', admin: W.localAdmin, picked: null, preview: null, text: null };
   openModal(m);
   await Promise.all([loadDest(m), movePreview(m)]);
 }
@@ -2790,6 +2951,8 @@ async function openMove() {
 const keepMoveText = () => {
   const t = $('#mv-text');
   if (t && W.modal) W.modal.text = t.value;
+  const p = $('#mv-path');
+  if (p && W.modal) W.modal.path = p.value;
 };
 
 async function loadDest(m) {
@@ -2803,11 +2966,11 @@ async function loadDest(m) {
     if (W.modal !== m || m.to !== to) return;
     const seen = new Set();
     const folders = [...b.projects, ...pr.folders].filter((f) => !seen.has(f.path.toLowerCase()) && seen.add(f.path.toLowerCase()));
-    m.dest = { profiles: b.profiles.filter((p) => p.enabled && (!p.metered || p.settings.apiEnabled)), folders };
+    m.dest = { profiles: b.profiles.filter((p) => p.enabled && (!p.metered || p.settings.apiEnabled)), folders, files: !!(to ? hostOf(to) : W.hosts.find((h) => h.type === 'local'))?.capabilities?.includes('transfer-files') };
     const same = profileById(W.conv?.conversation.activeProfileId)?.providerId;
     const pick = m.dest.profiles.find((p) => p.providerId === same) ?? m.dest.profiles[0];
     m.profileId = pick?.id ?? '';
-    m.folder = '';
+    m.folder = m.path = '';
     if (!pick?.capabilities?.agent) m.mode = 'chat';
   } catch (e) {
     if (W.modal !== m) return;
@@ -2835,13 +2998,22 @@ async function moveGo(el) {
   const m = W.modal;
   keepMoveText();
   if (!m.profileId) return toast(tr('That computer has no profile to continue with.'), 'warn');
-  if (m.mode === 'agent' && !m.folder) return toast(tr('Choose the folder the agent works in there.'), 'warn');
+  const path = m.mode === 'agent' ? (m.path ?? '').trim() : '';
+  if (m.mode === 'agent' && !m.folder && !path) return toast(tr('Choose the folder the agent works in there.'), 'warn');
   if (!$('#mv-consent')?.checked) return toast(tr('Tick the box to confirm sending this text.'), 'warn');
   await act(async () => {
     const pv = m.preview;
-    const c = await api(at('/api/ws/conversations/transfer', m.to), { method: 'POST', body: { title: pv.title, text: m.text, pins: pv.pins, strategy: pv.strategy, fromHost: hostName(), profileId: m.profileId, mode: m.mode, workingDir: m.mode === 'agent' ? m.folder : undefined, confirm: true } });
+    const files = moveFiles(m);
+    const from = W.hostId;
+    const workingDir = path ? (await api(at('/api/ws/projects', m.to), { method: 'POST', body: { path } })).path : m.mode === 'agent' ? m.folder : undefined;
+    const attachmentIds = [];
+    for (const f of files) {
+      const data = await fetchBlob(at(`/api/ws/attachments/${f.id}`, from));
+      attachmentIds.push((await upload(at(`/api/ws/attachments?name=${encodeURIComponent(f.name)}`, m.to), new Blob([data], { type: f.mime }))).id);
+    }
+    const c = await api(at('/api/ws/conversations/transfer', m.to), { method: 'POST', body: { title: pv.title, text: m.text, pins: pv.pins, attachmentIds, strategy: pv.strategy, fromHost: hostName(), profileId: m.profileId, mode: m.mode, workingDir, confirm: true } });
     closeModal();
-    toast(T`Moved to ${hostName(m.to)}. The text goes to the model with your next message.`);
+    toast(files.length ? T`Moved to ${hostName(m.to)}. The text and the files go to the model with your next message.` : T`Moved to ${hostName(m.to)}. The text goes to the model with your next message.`);
     await viewHost(m.to, { conv: c.id, view: 'chat' });
   }, el);
 }
@@ -2895,6 +3067,16 @@ document.addEventListener('click', async (e) => {
       break;
     case 'tailscale':
       void startTailscale();
+      break;
+    case 'update-go':
+      askUpdate();
+      break;
+    case 'update-not':
+      store.set('ws.update', W.update.latest);
+      paintNet();
+      break;
+    case 'update-check':
+      void checkUpdate();
       break;
     case 'monitor':
       showMonitor(true);
@@ -3066,6 +3248,19 @@ document.addEventListener('click', async (e) => {
     case 'switch':
       if (W.conv) await openSwitch();
       break;
+    case 'fresh':
+      if (W.conv) await openFresh();
+      break;
+    case 'fresh-not':
+      store.set(`ws.fresh.${W.conv.conversation.id}`, W.conv.context.used);
+      paintFresh();
+      break;
+    case 'fresh-ask':
+      await freshAsk(el);
+      break;
+    case 'fresh-go':
+      await freshGo(el);
+      break;
     case 'mode':
       if (W.modal?.type === 'menu') closeModal();
       await modeToggle();
@@ -3211,6 +3406,7 @@ document.addEventListener('click', async (e) => {
         const proj = await hapi('/api/ws/projects', { method: 'POST', body: { path: v } });
         await loadFolders();
         W.newForm.folder = proj.path;
+        W.newForm.typed = undefined;
         useProjectProfile(proj.path);
         renderMain();
       }, el);
@@ -3367,6 +3563,24 @@ document.addEventListener('change', async (e) => {
     case 'new-host':
       await viewHost(el.value, { view: 'chat', fresh: true });
       break;
+    case 'mv-file': {
+      keepMoveText();
+      const m = W.modal;
+      const picked = new Set(moveFiles(m).map((f) => f.id));
+      if (el.checked && picked.size >= MAX_FILES) toast(T`At most ${MAX_FILES} files fit in one message.`, 'warn');
+      else if (el.checked) picked.add(el.dataset.id);
+      else picked.delete(el.dataset.id);
+      m.picked = picked;
+      renderModal();
+      break;
+    }
+    case 'device-folders':
+      await act(async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(el.dataset.id)}`, { method: 'PATCH', body: { folders: el.checked } });
+        toast(el.checked ? tr('It may add folders of this computer now.') : tr('It may no longer add folders.'));
+      });
+      await loadHosts();
+      break;
     case 'device-hosts':
       await act(async () => {
         await api(`/api/admin/devices/${encodeURIComponent(el.dataset.id)}`, { method: 'PATCH', body: { hosts: el.checked } });
@@ -3442,6 +3656,10 @@ document.addEventListener('change', async (e) => {
     case 'sw-effort':
       Object.assign(W.modal, { model: $('#ws-sw-model').value, effort: el.value });
       break;
+    case 'fresh-source':
+      W.modal.source = el.value;
+      await loadFresh(W.modal);
+      break;
     case 'sw-strategy':
       await refreshPreview(W.modal, el.value);
       break;
@@ -3474,6 +3692,8 @@ document.addEventListener('input', (e) => {
     if (b && W.askDrafts.has(b.id)) applyInput(b, W.askDrafts.get(b.id), el);
   } else if (el.dataset?.webAnswer) {
     W.webDrafts.set(el.dataset.webAnswer, el.value);
+  } else if (el.id === 'ws-new-path') {
+    W.newForm.typed = el.value; // the page may be drawn again before it is used
   } else if (el.id === 'ws-search') {
     W.query = el.value;
     clearTimeout(searchTimer);

@@ -2,7 +2,7 @@
 
 ## Principles
 
-1. **Subscriptions are used only through the vendor's own program.** For Codex, Claude Code and Antigravity the workspace starts
+1. **Subscriptions are used only through the vendor's own program.** For Codex, Claude Code, Antigravity and opencode the workspace starts
    the user's installed CLI, which signs in and talks to its vendor by itself. The workspace never reads, copies,
    stores or forwards those logins. It has no private API clients and does not reuse browser cookies.
 2. **Paid API usage is opt-in, per profile, with a confirmation.** A new API profile always starts with API usage
@@ -22,11 +22,15 @@
 | Codex (your login) | `external_cli` | Codex's own store (`~/.codex`, or the profile's `CODEX_HOME`) | Subscription (ChatGPT plan's Codex limits) |
 | Claude Code (your login) | `external_cli` | Claude Code's own store (`~/.claude`, or the profile's `CLAUDE_CONFIG_DIR`) | Subscription (claude.ai plan limits) |
 | Antigravity (your login) | `external_cli` | Antigravity's own store. One login per Windows user, so no separate accounts | Subscription (your Google plan's Antigravity limits); paid AI credits are switched off |
+| opencode (your login) | `external_cli` | opencode's own store, or the profile's `XDG_DATA_HOME` | Subscription (OpenCode Go or GitHub Copilot), or free models. Models that may be billed per use are off until allowed on the profile |
+| Ollama | `local` | none needed | None: it runs on this PC. Models in Ollama's cloud are off until allowed on the profile |
 | Gemini (web), hidden unless `geminiWeb` is on | `web` | Only in the user's own browser. The workspace never sees it | Subscription (the Gemini app's limits, which only Gemini shows) |
 | OpenAI API | `api_key` | DPAPI-encrypted file in `data/secrets/` | Pay as you go, to that API account |
 | Anthropic API | `api_key` | DPAPI-encrypted file in `data/secrets/` | Pay as you go, to that Console organization (not a claude.ai plan) |
+| Gemini API | `api_key` | DPAPI-encrypted file in `data/secrets/` | Pay as you go, to the key's Google Cloud project, or its free tier (not a Google AI plan) |
 
-**Sign in…** on a CLI profile opens the vendor's own sign-in (`codex login` / `claude auth login` / `agy login`) in a new window,
+**Sign in…** on a CLI profile opens the vendor's own sign-in (`codex login` / `claude auth login` / `agy login` /
+`opencode auth login`) in a new window,
 with the profile's environment. The user signs in there, in the vendor's flow. API keys are typed into a password
 field on the PC dashboard only. They go straight to the encrypted store and are never shown again.
 
@@ -47,7 +51,11 @@ field on the PC dashboard only. They go straight to the encrypted store and are 
    also checked while running: if its init message reports an API key source, the run is stopped before the prompt
    is processed. The profile's environment never passes `OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY` or
    `ANTHROPIC_AUTH_TOKEN` to a subscription CLI, and no Gemini or Google Cloud key to Antigravity.
-5. An API 429 (rate limit) is a retryable error. It never pauses the profile and never switches provider.
+5. **opencode and Ollama** mix models with different payers in one profile. The model is checked before each turn: one that
+   may be billed per use, or that runs in Ollama's cloud, is refused unless the profile allows it. A model whose payer
+   isn't known counts as billed. If "Use balance" is on in the OpenCode Console, opencode itself takes usage beyond the
+   plan from that balance; the workspace can't see or stop that.
+6. An API 429 (rate limit) is a retryable error. It never pauses the profile and never switches provider.
 
 ## Usage policy (defaults)
 

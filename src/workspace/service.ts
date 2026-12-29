@@ -21,8 +21,12 @@ import { AnthropicAdapter } from './adapters/anthropic.ts';
 import { AntigravityAdapter } from './adapters/antigravity.ts';
 import { ClaudeCodeAdapter, PermissionBridge } from './adapters/claude-code.ts';
 import { CodexAdapter } from './adapters/codex.ts';
+import { GeminiApiAdapter } from './adapters/gemini-api.ts';
 import { GeminiWebAdapter } from './adapters/gemini-web.ts';
+import { checkedUrl } from './adapters/http.ts';
+import { OllamaAdapter } from './adapters/ollama.ts';
 import { OpenAICompatAdapter } from './adapters/openai-compat.ts';
+import { OpencodeAdapter } from './adapters/opencode.ts';
 import type { AgentAdapter } from './adapters/types.ts';
 import { BackupError, Backups, type BackupInfo } from './backup.ts';
 import { cleanPolicy, getPolicy, startOfDay, startOfMonth } from './budget.ts';
@@ -35,7 +39,7 @@ import { FileKeeper } from './keeper.ts';
 import { ImportError, parseExport, saveImport } from './importers.ts';
 import { LocalImport } from './local-import.ts';
 import { createProfile, profileEnv, removeProfileDir } from './profiles.ts';
-import { billingLabel, isCli, isMetered, isWeb, PROVIDERS } from './providers.ts';
+import { billingLabel, isCli, isLocal, isMetered, isWeb, PROVIDERS } from './providers.ts';
 import { questionText } from './questions.ts';
 import { cleanSettings, Repo } from './repo.ts';
 import { requestId, RequestLog } from './requests.ts';
@@ -157,9 +161,22 @@ export class Workspace {
         quota: () => d.agents.list?.find((a) => a.id === 'antigravity')?.quota,
         onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
       }),
+      opencode: new OpencodeAdapter({
+        command: () => {
+          const c = cfg.agents.opencode?.command;
+          if (c && /\.m?js$/i.test(c)) return [NODE_FOR_SCRIPTS, path.isAbsolute(c) ? c : path.resolve(ROOT, c)];
+          const exe = d.agents.exe('opencode');
+          return exe ? [exe] : undefined;
+        },
+        dataDir: path.join(this.dataDir, 'opencode'),
+        log,
+        version: d.version,
+      }),
       ...(cfg.geminiWeb ? { 'gemini-web': new GeminiWebAdapter() } : {}),
+      ollama: new OllamaAdapter(),
       'openai-api': new OpenAICompatAdapter(),
       'anthropic-api': new AnthropicAdapter(),
+      'gemini-api': new GeminiApiAdapter(),
     };
     engine = new Engine({
       repo: this.repo,
@@ -170,7 +187,11 @@ export class Workspace {
       appDataDir: cfg.paths.data,
       pdfScript: cfg.paths.pdfScript,
       keeper: new FileKeeper({ dir: path.join(this.dataDir, 'files'), log }),
-      notify: d.notify,
+      notify: (p) => {
+        d.notify?.(p);
+        // For the computers paired with this one, which push it to their own phones. Plan limits are the same everywhere.
+        if (p.conversationId) this.engine.bus.publish('attention', { kind: p.kind, conversationId: p.conversationId, title: p.title, body: p.body });
+      },
       knownFolders: () => d.agents.folders().map((f) => f.path),
     });
     this.engine = engine;
@@ -205,6 +226,7 @@ export class Workspace {
       version: d.version ?? '0.0.0',
       publish: (type, data, bytes) => void this.engine.bus.publish(type, data, bytes),
       timings: d.hostTimings,
+      notify: d.notify,
     });
     const stop = engine.bus.subscribe((e) => this.write(e));
     let shown = JSON.stringify(this.programs());
@@ -354,6 +376,7 @@ export class Workspace {
       conversation: conv,
       messages: this.engine.messages(conv.id),
       sessions,
+      context: this.engine.context(conv.id),
       task,
       checkpoint: task ? this.repo.latestCheckpoint(task.id) : undefined,
       pins: this.repo.listPins(conv.id),
@@ -396,6 +419,16 @@ export class Workspace {
 
   routes(): Route[] {
     const who = (c: Ctx): Who => ({ admin: c.admin, name: c.who });
+    /** Said when it is saved, not only when the profile is used. */
+    const address = (v: unknown) => {
+      if (typeof v !== 'string' || !v) return;
+      try {
+        checkedUrl(v);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message, 'bad_base_url');
+      }
+    };
+    const fileIds = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length <= 40).slice(0, 8) : []);
     const wrap =
       (fn: (c: Ctx) => unknown) =>
       async (c: Ctx): Promise<unknown> => {
@@ -422,8 +455,7 @@ export class Workspace {
       return p;
     };
     const message = (c: Ctx) => {
-      const ids = Array.isArray(c.body?.attachmentIds) ? c.body.attachmentIds.filter((x: unknown) => typeof x === 'string' && x.length <= 40).slice(0, 8) : [];
-      return { text: str(c.body?.text, 200_000, 'Message')!, attachmentIds: ids as string[] };
+      return { text: str(c.body?.text, 200_000, 'Message')!, attachmentIds: fileIds(c.body?.attachmentIds) };
     };
     const ID = '([0-9a-f-]{36})';
 
@@ -436,7 +468,7 @@ export class Workspace {
         hosts: mayUseHosts(c) ? this.hosts.list() : undefined,
         providers: PROVIDER_IDS.filter((id) => this.shown(id)).map((id) => {
           const def = PROVIDERS[id];
-          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, cli: isCli(id), web: isWeb(id), isolatedLogin: !!def.isolatedLogin, isolationNote: def.isolationNote, approvals: def.approvals, available: !!this.engine.adapter(id) };
+          return { id, name: def.name, vendor: def.vendor, about: def.about, limits: def.limits, billingType: def.billingType, authType: def.authType, capabilities: def.capabilities, officialApp: def.officialApp, cli: isCli(id), web: isWeb(id), local: isLocal(id), isolatedLogin: !!def.isolatedLogin, isolationNote: def.isolationNote, approvals: def.approvals, available: !!this.engine.adapter(id) };
         }),
         profiles: this.profiles().map((p) => this.publicProfile(p)),
         projects: this.repo.listProjects(),
@@ -551,7 +583,7 @@ export class Workspace {
         const pins = Array.isArray(b.pins) ? b.pins.slice(0, 50).map((p: unknown) => str(p, 2000, 'Pin')!) : [];
         return this.engine.receiveTransfer(
           {
-            title: str(b.title, 200, 'Title', false) ?? '', text: str(b.text, 200_000, 'Context')!, pins, fromHost: cleanName(b.fromHost) || 'another computer',
+            title: str(b.title, 200, 'Title', false) ?? '', text: str(b.text, 200_000, 'Context')!, pins, attachmentIds: fileIds(b.attachmentIds), fromHost: cleanName(b.fromHost) || 'another computer',
             strategy: b.strategy === 'checkpoint' ? 'checkpoint' : 'replay', profileId: str(b.profileId, 40, 'Profile')!, mode: b.mode === 'agent' ? 'agent' : 'chat',
             workingDir: str(b.workingDir, 1000, 'Folder', false), model: str(b.model, 100, 'Model', false), confirm: b.confirm === true,
           },
@@ -626,6 +658,7 @@ export class Workspace {
         if (!PROVIDER_IDS.includes(b.providerId) || !this.shown(b.providerId)) throw new HttpError(400, 'Unknown provider.');
         const def = PROVIDERS[b.providerId as ProviderId];
         if (b.isolated === true && isCli(b.providerId) && !def.isolatedLogin) throw new HttpError(400, def.isolationNote ?? 'This provider can’t have a second login.', 'no_isolation');
+        address(b.settings?.baseUrl);
         const p = createProfile(this.repo, this.profilesDir, {
           providerId: b.providerId,
           displayName: str(b.displayName, 80, 'Name')!,
@@ -650,6 +683,7 @@ export class Workspace {
             if (v === null) delete merged[k];
             else merged[k] = v;
           }
+          address(b.settings.baseUrl);
           const next = cleanSettings(merged);
           const rejected = Object.entries(b.settings).filter(([k, v]) => v !== null && v !== '' && !(k in next)).map(([k]) => k);
           if (rejected.length) throw new HttpError(400, `Not a valid value for: ${rejected.join(', ')}.`, 'bad_setting');
@@ -718,7 +752,16 @@ export class Workspace {
       r('GET', /^\/api\/ws\/projects$/, 'any', () => ({ projects: this.repo.listProjects(), folders: this.safeFolders() })),
       r('POST', /^\/api\/ws\/projects$/, 'any', (c) => {
         const b = c.body ?? {};
-        const dir = this.engine.checkFolder(str(b.path, 1000, 'Folder'), who(c));
+        // Another computer may add a new folder only once this PC's user has allowed it, and never for one of its phones.
+        const desktop = c.device?.kind === 'desktop';
+        const allowed = desktop && c.device!.folders === true && c.req.headers['x-agent-phone'] !== '1';
+        let dir: string;
+        try {
+          dir = this.engine.checkFolder(str(b.path, 1000, 'Folder'), { ...who(c), admin: c.admin || allowed });
+        } catch (e) {
+          if (!desktop || allowed || !(e instanceof WorkspaceError)) throw e;
+          throw new HttpError(403, c.req.headers['x-agent-phone'] === '1' ? 'From a phone, pick one of the folders that computer already knows.' : 'That computer doesn’t let this one add folders yet. On it, open Workspace → Computers and allow it there for this computer.', 'folders_off');
+        }
         const name = str(b.name, 80, 'Name', false)?.trim() || path.basename(dir);
         const p = this.repo.createProject(name, dir);
         this.engine.bus.publish('projects.updated', {});

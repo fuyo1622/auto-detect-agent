@@ -17,6 +17,7 @@ import { Notifier } from '../src/notify.ts';
 import { Pairing } from '../src/pairing.ts';
 import { Servers, type ServerDeps } from '../src/server.ts';
 import { Store } from '../src/store.ts';
+import type { NotifyPayload } from '../src/workspace/engine.ts';
 import { SecretStore, type Protector } from '../src/workspace/secrets.ts';
 import { Workspace } from '../src/workspace/service.ts';
 import { freePort, memoryLog, request, tempDir, type Reply } from './helpers.ts';
@@ -26,7 +27,7 @@ const root = tempDir(undefined, 'hosts-test-');
 const flip: Protector = { protect: async (b) => Buffer.from(b.map((x) => x ^ 0x5a)), unprotect: async (b) => Buffer.from(b.map((x) => x ^ 0x5a)) };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const H = { 'X-Agent-Client': 'test' };
-const FAST = { request: 4000, silence: 3000, retryMin: 60, retryMax: 300, poll: 200, blocked: 60_000 };
+const FAST = { request: 4000, silence: 3000, retryMin: 60, retryMax: 300, poll: 200, blocked: 60_000, hold: 150 };
 
 async function until<T>(what: string, fn: () => Promise<T | undefined | false> | T | undefined | false, ms = 10_000): Promise<T> {
   const end = Date.now() + ms;
@@ -61,6 +62,8 @@ class Host {
   ws!: Workspace;
   servers!: Servers;
   launched: unknown[] = [];
+  /** What went to the phones. */
+  pushes: NotifyPayload[] = [];
 
   constructor(name: string) {
     this.name = name;
@@ -83,7 +86,7 @@ class Host {
     this.pairing = new Pairing(this.store);
     const folders = () => [{ path: this.project, name: 'project', trustedBy: ['codex'] }];
     const agents = Object.assign(new EventEmitter(), { exe: () => undefined, list: [], folders });
-    this.ws = new Workspace({ cfg, log: this.log, agents: agents as never, version: '0.7.0', hostTimings: FAST, secrets: new SecretStore(path.join(cfg.paths.data, 'secrets'), flip) });
+    this.ws = new Workspace({ cfg, log: this.log, agents: agents as never, version: '0.7.0', hostTimings: FAST, notify: (p) => void this.pushes.push(p), secrets: new SecretStore(path.join(cfg.paths.data, 'secrets'), flip) });
     this.ws.identity.rename(this.name);
     const off = { installed: false, running: false, serving: false, checkedAt: Date.now() };
     this.servers = new Servers({
@@ -449,9 +452,65 @@ test('stop, steering and folders: B’s own rules apply to a remote computer', a
   fs.mkdirSync(elsewhere, { recursive: true });
   const r = await onB('POST', '/api/ws/conversations', { profileId: agy.id, mode: 'agent', workingDir: elsewhere });
   assert.equal(r.json.code, 'bad_folder', 'only folders B already knows');
-  assert.equal((await onB('POST', '/api/ws/projects', { path: elsewhere })).json.code, 'bad_folder');
+  assert.equal((await onB('POST', '/api/ws/projects', { path: elsewhere })).json.code, 'folders_off');
+  assert.equal((await onB('POST', '/api/ws/projects', { path: 'Z:\\nowhere' })).json.code, 'folders_off', 'and doesn’t say what exists there');
   await onB('POST', '/api/launch', { agent: 'codex', cwd: B.project });
   assert.deepEqual((B.launched[0] as any)[1], { by: 'Laptop', admin: false, dryRun: false }, 'started as a paired device, not as the PC');
+});
+
+test('a new folder on B can be added from A once B allows it: never by A’s phones, and B’s blocked folders stay blocked', async () => {
+  const laptop = (await B.api('GET', '/api/admin/devices')).json.find((d: any) => d.kind === 'desktop');
+  assert.equal(laptop.folders, false);
+  const fresh = path.join(B.dir, 'fresh');
+  fs.mkdirSync(fresh);
+  const add = (p: string) => onB('POST', '/api/ws/projects', { path: p });
+  assert.equal((await onB('PATCH', `/api/admin/devices/${laptop.id}`, { folders: true })).status, 403, 'A can’t allow it to itself');
+  assert.equal((await add(fresh)).status, 403);
+  assert.equal((await B.api('PATCH', `/api/admin/devices/${laptop.id}`, { folders: true })).json.folders, true);
+
+  const pair = await request(A.phone, 'POST', '/api/pair', { headers: H, body: { code: await A.code(), name: 'iPhone' } });
+  await A.api('PATCH', `/api/admin/devices/${pair.json.device.id}`, { hosts: true });
+  assert.equal((await A.api('PATCH', `/api/admin/devices/${pair.json.device.id}`, { folders: true })).status, 400, 'nothing a phone can be allowed');
+  assert.equal((await A.remote(pair.json.token, 'POST', `/api/hosts/${bId}/api/ws/projects`, { path: fresh })).json.code, 'folders_off');
+  await A.api('DELETE', `/api/admin/devices/${pair.json.device.id}`);
+
+  assert.equal((await add(path.join(B.dir, 'data', 'workspace'))).json.code, 'bad_folder', 'Agent Monitor’s own data');
+  assert.equal((await add(process.env.SystemRoot ?? 'C:\\Windows')).json.code, 'bad_folder');
+  const made = await add(fresh);
+  assert.equal(made.status, 200, made.text);
+  const agy = await profileOn(B, 'antigravity');
+  assert.equal((await onB('POST', '/api/ws/conversations', { profileId: agy.id, mode: 'agent', workingDir: made.json.path })).status, 200, 'now B knows it');
+  assert.ok((await B.api('GET', '/api/ws/audit')).json.entries.some((x: any) => x.actorName === 'Laptop' && x.action === 'project.add'));
+  assert.equal((await B.api('PATCH', `/api/admin/devices/${laptop.id}`, { folders: false })).json.folders, false);
+  fs.mkdirSync(path.join(B.dir, 'later'));
+  assert.equal((await add(path.join(B.dir, 'later'))).json.code, 'folders_off');
+});
+
+test('an approval on B is pushed by A as well, unless it was answered at once', async () => {
+  A.pushes.length = 0;
+  const agy = await profileOn(B, 'antigravity');
+  const c = (await B.api('POST', '/api/ws/conversations', { profileId: agy.id, mode: 'agent', workingDir: B.project, title: 'On the tower' })).json;
+  await B.api('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'run' });
+  const perm = await waitingFor(c.id);
+  const push = await until('the push', () => A.pushes[0]);
+  assert.deepEqual(push, {
+    kind: 'host',
+    title: { list: ['Approval needed', { name: A.ws.repo.getHost(bId)!.displayName }] },
+    body: { list: [{ action: perm.title }, { name: 'On the tower' }] },
+    tag: `host:${bId}:${c.id}`,
+    url: `/#h=${bId}&c=${c.id}`,
+  });
+  await B.api('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'deny' });
+  await finished(c.id);
+
+  A.pushes.length = 0;
+  await B.api('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'run' });
+  const quick = await waitingFor(c.id);
+  await B.api('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(quick.id)}`, { decision: 'deny' });
+  await finished(c.id);
+  await sleep(FAST.hold * 3);
+  assert.equal(A.pushes.length, 0, 'whoever answered didn’t need a phone');
+  assert.ok(B.pushes.every((p) => p.kind !== 'host'), 'B pushes only its own');
 });
 
 test('administration stays on B, also for someone who has the token and skips A', async () => {
@@ -552,6 +611,38 @@ test('moving a conversation to B: the user sees the text, confirms, and only tha
   const original = (await A.api('GET', `/api/ws/conversations/${c.id}`)).json;
   assert.equal(original.messages.length, 2, 'unchanged');
   fs.rmSync(path.join(A.project, 'uncommitted.txt'));
+});
+
+test('files of a conversation go along when the user picks them, and reach the model with the text', async () => {
+  const mine = await profileOn(A, 'codex');
+  const c = (await A.api('POST', '/api/ws/conversations', { profileId: mine.id, title: 'With files' })).json;
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const put = async (base: string, name: string, type: string, raw: Buffer) => {
+    const r = await request(A.admin, 'POST', `${base}/api/ws/attachments?name=${name}`, { headers: { 'X-Agent-Client': 'test', 'X-Request-Id': crypto.randomUUID(), 'Content-Type': type }, raw });
+    assert.equal(r.status, 200, r.text);
+    return r.json.id as string;
+  };
+  const [notes, dot] = [await put('', 'notes.txt', 'text/plain', Buffer.from('REMEMBER THE MILK')), await put('', 'dot.png', 'image/png', png)];
+  await A.api('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Look at these', attachmentIds: [notes, dot] });
+  await finished(c.id, (m, p) => A.api(m, p));
+  const pv = (await A.api('POST', `/api/ws/conversations/${c.id}/transfer/preview`, {})).json;
+  assert.deepEqual(pv.files.map((f: any) => [f.name, f.mime, f.size]).sort(), [['dot.png', 'image/png', png.length], ['notes.txt', 'text/plain', 17]]);
+
+  // What the page does: it takes each picked file from A and gives it to B, then starts the conversation there.
+  const there = await profileOn(B, 'codex');
+  const attachmentIds = [];
+  for (const f of pv.files) attachmentIds.push(await put(`/api/hosts/${bId}`, f.name, f.mime, (await request(A.admin, 'GET', `/api/ws/attachments/${f.id}`, { headers: H })).raw));
+  const body = { title: pv.title, text: pv.text, pins: [], strategy: pv.strategy, fromHost: 'Laptop', profileId: there.id, mode: 'chat', confirm: true };
+  assert.equal((await onB('POST', '/api/ws/conversations/transfer', { ...body, attachmentIds: [crypto.randomUUID()] })).json.code, 'bad_attachment');
+  const moved = await onB('POST', '/api/ws/conversations/transfer', { ...body, attachmentIds });
+  assert.equal(moved.status, 200, moved.text);
+  const event = (await onB('GET', `/api/ws/conversations/${moved.json.id}`)).json.messages[0];
+  assert.deepEqual(event.content.map((b: any) => b.type).sort(), ['attachment', 'handoff', 'image']);
+  assert.match(event.content[0].note, /The files below go with it/);
+  await onB('POST', `/api/ws/conversations/${moved.json.id}/messages`, { text: 'how many pictures' });
+  assert.equal(textOf((await finished(moved.json.id)).messages.at(-1)), '1 pictures');
+  await onB('POST', `/api/ws/conversations/${moved.json.id}/messages`, { text: 'how many pictures' });
+  assert.equal(textOf((await finished(moved.json.id)).messages.at(-1)), '0 pictures', 'only once');
 });
 
 // ---------------------------------------------------------------- broken connections

@@ -20,8 +20,8 @@ Each agent's own remote control ────────────────
 
 It has two parts, and a button in each switches to the other:
 
-- **Workspace** (opens first): chat and coding-agent conversations with Codex, Claude Code, Antigravity or your own API
-  keys in one window, kept on this PC. It can also work on your other computers. See [AI workspace](#ai-workspace) and
+- **Workspace** (opens first): chat and coding-agent conversations with Codex, Claude Code, Antigravity, opencode, models
+  on this PC (Ollama) or your own API keys in one window, kept on this PC. It can also work on your other computers. See [AI workspace](#ai-workspace) and
   [Several computers](#several-computers).
 - **Monitor:** the sessions and agents running on this PC, and the phone setup.
 
@@ -45,7 +45,9 @@ subscription, and reads the status that program reports.
 taskbar if you like. Closing the window leaves Agent Monitor running next to the clock; **Quit Agent Monitor** in the
 tray menu stops it. Links to other sites open in your default browser.
 
-**Update:** build again and double-click the new `dist\AgentMonitor.exe`. It replaces the running copy. Paired phones,
+**Update:** build again and double-click the new `dist\AgentMonitor.exe`. Builds made for publishing can also update
+themselves from this project's releases: the sidebar says when there is a newer version, and nothing is installed until
+you click **Update** (see [Publishing](#publishing); there is no release yet). It replaces the running copy. Paired phones,
 settings and conversations are kept. The first start of a version with a new database format keeps a copy of the old one
 next to it (`workspace.db.bak-v<n>`); to go back to an older version, quit Agent
 Monitor, delete `workspace.db`, `workspace.db-wal` and `workspace.db-shm`, and rename that copy to `workspace.db`.
@@ -62,6 +64,11 @@ Monitor, delete `workspace.db`, `workspace.db-wal` and `workspace.db-shm`, and r
    **Add to Home Screen**, open **Agents** from the Home Screen, and enter the 6-digit code.
 4. **Notifications.** In the app: **Settings → Turn on notifications** (iOS 16.4 or later).
 
+**Android:** the same page works in Chrome (⋮ → Add to Home screen). The project also has an Android app, which shows the
+page and gets notifications straight from your PC. It isn't part of the build unless you make it: see
+[Publishing](#publishing). With it, the pairing page on an Android phone offers **Get the app** and **Open in the app**.
+There is no app for the iPhone App Store: that would need a Mac and a paid Apple developer account.
+
 ## Uninstall
 
 Settings → Apps → Installed apps → **Agent Monitor** → Uninstall, or tray icon → **Uninstall Agent Monitor…**. This
@@ -73,25 +80,31 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
 - **Chat** needs no project: no commands, no file changes. **Agent** mode works in a folder you choose, shows each
   command and file change, and asks before anything that isn't read-only. Each profile can allow "auto inside the
   folder" instead, after a confirmation.
-- **Profiles** say who answers and who pays. Codex, Claude Code and Antigravity run through your own installed program
-  and its login. OpenAI and Anthropic API profiles use your own key and are off until you turn on paid usage.
+- **Profiles** say who answers and who pays. Codex, Claude Code, Antigravity and opencode run through your own installed
+  program and its login. OpenAI, Anthropic and Gemini API profiles use your own key and are off until you turn on paid
+  usage. Ollama profiles use models on this PC, without an account.
 - **Claude Code** is off in the workspace until you allow headless use for its profile. Without that, it opens in a
   terminal with Remote Control.
 - **Antigravity** runs through its official ACP server (`agy acp`) with rules of its own: your Antigravity settings are
   neither used nor changed, and paid AI credits are off. There is one Google login per Windows user. Conversations of
   the Antigravity app and CLI stay separate; its own Remote Control reaches those.
-- **Model and thinking level** are two choices next to the message box, for Claude Code, Codex and Antigravity. Only the
+- **opencode** runs through its official ACP server (`opencode acp`), with rules of its own that ask before every command,
+  file change and web request. Offered are the models of your plan (OpenCode Go, GitHub Copilot), opencode's free ones and
+  those on this PC. Models that may be billed per use have to be allowed on the profile first. The free models work in
+  agent mode only.
+- **Ollama:** install it, get a model (`ollama pull`), then **Agents & accounts → Add profile → Ollama**. Chat only. What
+  you write stays on this PC; the models in Ollama's cloud are left out unless you allow them.
+- **Model and thinking level** are two choices next to the message box, for every provider that has them. Only the
   levels of the chosen model are offered, and each reply names the one it used. **Default** leaves it to the agent's own
   settings, which are never changed. For Claude Code the list is its own: *Opus 5.6 (latest)* moves on to the next Opus
   when there is one, *Opus 5.5* stays with that version. Codex's *Ultra* and *Persistent* run extra agents or keep going by themselves, so they
   are offered only for sessions in a terminal (New session, below).
-- **Questions.** When Codex asks something with options, a card shows them, on the PC and the phone. Choose one or type
-  your own answer, and Codex goes on with it. Forms of MCP servers come the same way, and in agent mode Codex asks
+- **Questions.** When Codex or opencode asks something with options, a card shows them, on the PC and the phone. Choose one or type
+  your own answer, and the agent goes on with it. Forms of MCP servers come the same way, and in agent mode Codex asks
   before it uses a tool of an MCP server.
 - **Attach files** with the paper clip, by dropping them on the conversation, or by pasting: pictures (PNG, JPEG, GIF,
-  WebP), PDFs and text files such as code, logs and CSV, up to 8 per message and 10 MB each. Claude Code and the
-  Anthropic API read a PDF as it is; Codex, Antigravity and the OpenAI API get pictures of its first 40 pages, drawn on
-  your PC. Save Word and Excel files as PDF first.
+  WebP), PDFs and text files such as code, logs and CSV, up to 8 per message and 10 MB each. Claude Code, the
+  Anthropic API and the Gemini API read a PDF as it is; the others get pictures of its first 40 pages, drawn on your PC. Save Word and Excel files as PDF first.
 - **Edit** a message you sent, or let the last one be **answered again**. The agent goes on from just before it and does
   not know what came after. Nothing is lost: **1 earlier version** under the message shows what was replaced and brings
   it back. Changed files stay as they are, unless you put them back too.
@@ -104,12 +117,15 @@ removes the program, its shortcuts and its phone address. Paired phones and sett
   7 daily ones are kept. Restoring either adds the conversations that are missing or goes back to how everything was
   then, after saving the present state. The backups are on the same disk, so download one now and then and keep it
   somewhere else.
+- **Long conversations.** When a conversation fills most of the model's context, a note above the message box says so and
+  offers to go on in a new session: with the key points picked on your PC, the recent conversation, or a summary that the
+  model writes in one more reply. You see and can edit the text first. The conversation stays where it is, in full.
 - **Switching** provider or account in a conversation shows exactly what will be sent, and asks first.
 - **Keep in mind…** under a message pins a requirement, so it goes along with every switch.
 - **Usage** shows plan limits and tokens. API profiles can have daily and monthly budgets. The limits of every plan are
   also at the bottom of the sidebar, on narrow screens above the message box for the agent that answers, and on the
   cards in **Agents & accounts**. They are read again every 5 minutes while the page is open, which uses no tokens.
-- **Import** (on the PC) copies conversations that Codex, Claude Code and Antigravity already keep on this PC, with the
+- **Import** (on the PC) copies conversations that Codex, Claude Code, Antigravity and opencode already keep on this PC, with the
   text of both sides but no commands, file changes or images. The originals are only read. If the folder of a
   conversation is still there, your next message continues it there in agent mode, in a new session; the agent then reads
   the earlier conversation again, which counts toward your plan. It also reads the export files of ChatGPT and Claude;
@@ -139,11 +155,14 @@ talk to each other directly over your tailnet. A task goes on when you disconnec
    both screens, and enter the code.
 4. Pick the computer in the list at the top left, or under **Runs on** in a new conversation.
 
-- The other PC decides what is allowed: only folders it already knows, with its own approvals. Logins, keys, budgets,
+- The other PC decides what is allowed: only folders it already knows, with its own approvals. To let this PC add folders
+  there, tick **May add folders of this computer** on the other PC (Computers). Logins, keys, budgets,
   settings and updates can only be changed there.
 - **All computers** shows the conversations of all of them, and **Running now** everything that is running.
-- **… → Move to another computer** starts a new conversation there with text you see first. Files don't move.
-- A phone sees the other computers only after you allow it on the PC it is paired with (Computers, at the bottom).
+- **… → Move to another computer** starts a new conversation there with text you see first, and with the
+  attached files you tick (up to 8). The project's files don't move.
+- A phone sees the other computers only after you allow it on the PC it is paired with (Computers, at the bottom). It then
+  also gets a notification when an agent there needs an answer or is done.
 - To end it: Computers → **Remove**, on either PC.
 
 Problems, limits and how it works: [multi-host.md](docs/architecture/multi-host.md).
@@ -166,7 +185,7 @@ of each program. **Update** asks first, then runs the vendor's own updater witho
   A reply that is running finishes on the old version. Open terminal sessions keep the old version until restarted.
 - The check asks the public npm registry for a version number, every 6 hours or when you refresh, and sends nothing
   about you beyond a normal web request. `"checkUpdates": false` turns it off.
-- Agent Monitor itself is updated by building it again (see Install).
+- Agent Monitor itself: see **Update** under [Install](#install).
 
 ## Agents
 
@@ -224,8 +243,9 @@ Remote Control**.
   providers write stay as they are. Console commands and the log are in English.
 - **Start when you sign in** (off by default, PC dashboard only): starts Agent Monitor in the background each time
   you sign in to Windows. Switching it off in Windows (Settings → Apps → Startup) turns it off here too.
-- **Notifications:** problems (Remote Control lost, stopped unexpectedly, an agent's always-on remote control stopped)
-  and PC status (woke up, back online after a restart).
+- **Notifications:** problems (Remote Control lost, stopped unexpectedly, an agent's always-on remote control stopped),
+  PC status (woke up, back online after a restart), the workspace (an answer is needed, a long reply is done) and the
+  other computers. Each phone can turn each kind off.
 - **Keep the PC awake:** off, while working, or always. Stops Windows from sleeping by itself; closing the lid or
   choosing Sleep still sleeps. For Remote Control from the phone, "Always" is the most reliable.
 - **Auto-reconnect** (off by default): when an idle terminal session loses Remote Control, reopens it after 2 minutes,
@@ -275,15 +295,50 @@ npm run e2e:workspace  browser test of the workspace with stand-in programs (abo
                        dist\AgentMonitor.exe).
 npm run e2e:hosts      browser test with two copies that work with each other (about a minute; e2e:hosts:exe tests
                        dist\AgentMonitor.exe).
+npm run e2e:providers  browser test of opencode, Ollama and the Gemini API with stand-ins, long conversations, the note about a new
+                       version and the phone page in the Android app (about a minute; e2e:providers:exe tests
+                       dist\AgentMonitor.exe).
+npm run e2e:update     lets a copy of dist\AgentMonitor.exe update itself, in folders of its own (about two minutes)
 npm run e2e:window     test of the app's window, which shows on the screen for a moment (about a minute;
                        e2e:window:exe tests dist\AgentMonitor.exe).
 npm run live:antigravity   checks the real Antigravity with a few small turns of your plan, in throwaway folders.
+npm run live:opencode  the same for opencode, with one of its free models
+npm run live:android   the Android app's connection to the PC, in plain Java (about a minute; needs the tools of
+                       npm run android, given the same way)
+npm run release        see Publishing
+npm run android        see Publishing
 npm run e2e:agents     starts each installed agent (not Claude Code; add -- --with-claude) in this folder with remote
                        control off, checks it is listed, then closes it. About a minute; console windows open and close.
 npm run dev            a dry-run copy on ports 17420/17421: sees real sessions, never closes or opens anything
 npm run dev:status     list sessions from that copy
 node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone, checks starting sessions and the
                        phone's limits (listed folders and models only), then unpairs
+```
+
+## Publishing
+
+Only for whoever publishes this project (or a copy of it). None of this uploads anything by itself.
+
+**Versions that installed copies can update to:**
+
+1. Once: `npm run release -- key` makes a signing key. The private half stays in `~/.agent-monitor-release`, encrypted for
+   your Windows user; the public half goes into `src/update-keys.ts`. Without a key in there, a build never looks for
+   updates. If the private half is lost, installed copies can't update themselves any more. To change to a new
+   key, or before you reinstall Windows, first publish a version that knows both keys.
+2. For each version: `npm run build`, then `npm run release`. It writes `dist\update.json`, a signed note with the version,
+   size and SHA-256 of the exe, and prints the `gh release create` command that publishes both.
+
+Installed copies look at `releases/latest/download/update.json` every 12 hours (not with `"checkUpdates": false`). They
+take only a newer version whose note is signed with that key and whose file matches it, ask before they install it, and
+go back to the previous one when the new one doesn't start. The first version with a key has to be installed by hand.
+
+**The Android app** (`android/`, no Gradle) needs a JDK 17 or newer and Google's Android SDK with `build-tools` and
+`platforms;android-35`, which you install yourself:
+
+```
+npm run android -- key                                 once: makes the key that signs the app
+npm run android -- --jdk <folder> --sdk <folder>       builds web\agent-monitor.apk
+npm run build                                          puts it into AgentMonitor.exe, for phones to download
 ```
 
 ## Files
@@ -295,6 +350,7 @@ node test/e2e/phone-launch-dev.mjs   with npm run dev running: pairs as a phone,
 | This PC's id and name for other computers | `%LOCALAPPDATA%\AgentMonitor\data\host.json` | `data\host.json` |
 | Conversations, profiles, usage | `%LOCALAPPDATA%\AgentMonitor\data\workspace.db` | `data\workspace.db` |
 | Attachments and working files | `%LOCALAPPDATA%\AgentMonitor\data\workspace\` | `data\workspace\` |
+| A new version while it is checked, and the result of the last update | `%LOCALAPPDATA%\AgentMonitor\updates\` | `updates\` |
 | Copies of files in agents' folders, for putting them back | `%LOCALAPPDATA%\AgentMonitor\data\files\` | `data\files\` |
 | Backups | `%LOCALAPPDATA%\AgentMonitor\data\backups\` | `data\backups\` |
 | API keys and access to other computers (encrypted for your Windows user) | `%LOCALAPPDATA%\AgentMonitor\data\secrets\` | `data\secrets\` |
@@ -318,6 +374,8 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
   it isn't found by itself). Example: `"agents": { "opencode": { "enabled": false } }`
 - `agentRefreshMinutes` (5): how often versions, sign-ins, usage and remote control are checked
 - `checkUpdates` (true): look up the newest versions of the agents, at `updateRegistry` (https://registry.npmjs.org)
+- `selfUpdate`: `feed`, where Agent Monitor looks for its own new versions, and `keys`, the public keys it accepts instead
+  of the built-in ones
 - `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
 - `geminiWeb` (false): offer the Gemini web app in the workspace, by hand. Each question gets a button that copies it and
   opens gemini.google.com, and you paste the answer back. It uses the Gemini app's own limits. Google offers no way for
@@ -349,8 +407,8 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
   control come from its app server (`codex app-server`, JSON-RPC over stdin and stdout). Folders come from the trusted
   lists in `~/.claude.json`, `~/.codex/config.toml` and `~/.gemini/antigravity-cli/settings.json`.
 
-Nothing is sent anywhere except push notifications (through Apple's push service), the version check, and the app's own
-traffic over your tailnet.
+Nothing is sent anywhere except push notifications (through the push service of the phone's browser; the Android app gets
+them straight from the PC), the version checks, and the app's own traffic over your tailnet.
 
 ## Security
 
@@ -370,6 +428,8 @@ traffic over your tailnet.
 - **Other computers:** each one is paired by hand and gets a fixed list of operations, less than a phone in the monitor.
   The address must be HTTPS, and the other PC has to prove with its key that it is the one you paired. What each device
   may do, and how it is enforced: [remote-security.md](docs/architecture/remote-security.md).
+- **Its own updates** are taken only when they are signed with a key built into the running version, over HTTPS, and never
+  to an older version. The program has no Authenticode signature, so Windows may warn on the first download.
 - **API keys** are encrypted for your Windows user (DPAPI) and are never sent to the page, the phone or the log.
 - **Remote control is each agent's own.** Turning it on lets that agent's app on your account reach this PC, through
   the agent maker's service. Agent Monitor asks before turning it on, tells you when it stops by itself, and never
@@ -381,4 +441,4 @@ traffic over your tailnet.
 - Reconnecting Codex, Antigravity or opencode sessions: their remote control is the agent's own, so there is nothing
   to reconnect per session. Only Claude Code sessions get the reconnect and resume buttons.
 - Busy or idle for the other agents: they don't report it, so they show Running.
-- Usage for opencode (not reported), and for Claude Code with an API key (only a Claude plan has limits).
+- Usage of the OpenCode Go plan (opencode doesn't report it), and for Claude Code with an API key (only a Claude plan has limits).

@@ -193,10 +193,17 @@ try {
   await page.pick('input[name=ws-new-profile][aria-label^=Antigravity]');
   await page.pick('input[name=ws-new-mode][value=agent]');
   await page.has('#ws-new-folder');
-  check('no folder path can be typed for another computer', !(await page.evaluate(`!!document.querySelector('#ws-new-path')`)));
-  await sleep(300);
-  // A folder Tower already knows: it is added there, on Tower itself.
-  await B.api('POST', '/api/ws/projects', { path: B.project });
+  await page.type('#ws-new-path', B.project);
+  await page.click('[data-w=add-folder]');
+  await page.until('#ws-toast', '/doesn’t let this one add folders yet/');
+  check('a folder Tower doesn’t know can’t be added from Laptop', (await B.api('GET', '/api/ws/projects')).json.projects.length === 0);
+  await tower.has('[data-w-change=device-folders]');
+  await tower.pick('[data-w-change=device-folders]');
+  await tower.until('#ws-toast', '/may add folders of this computer now/');
+  await tower.shot('3b-tower-folders');
+  await page.type('#ws-new-path', B.project);
+  await page.click('[data-w=add-folder]');
+  check('until Tower allows it', true);
   await page.waitFor(`[...document.querySelectorAll('#ws-new-folder option')].some((o) => o.value === ${JSON.stringify(B.project)})`, 15000);
   await page.pick('#ws-new-folder', B.project);
   await page.shot('4-new-on-tower');
@@ -292,7 +299,9 @@ try {
   step('move a conversation from Laptop to Tower');
   const agyA = (await A.api('GET', '/api/ws/profiles')).json.profiles.find((p) => p.providerId === 'antigravity');
   const mine = (await A.api('POST', '/api/ws/conversations', { title: 'Tidy up', profileId: agyA.id })).json;
-  await A.api('POST', `/api/ws/conversations/${mine.id}/messages`, { text: '不能修改資料庫，也不要使用付費功能。' });
+  const attach = async (name, type, data) => (await (await fetch(`http://127.0.0.1:${A.admin}/api/ws/attachments?name=${name}`, { method: 'POST', headers: { 'Content-Type': type, 'X-Agent-Client': 'e2e' }, body: data })).json()).id;
+  const attachmentIds = [await attach('plan.txt', 'text/plain', 'The plan: tidy up'), await attach('secret.txt', 'text/plain', 'stays here')];
+  await A.api('POST', `/api/ws/conversations/${mine.id}/messages`, { text: '不能修改資料庫，也不要使用付費功能。', attachmentIds });
   await page.evaluate(`location.hash = '#c=${mine.id}', true`);
   await page.until('#ws-msgs', '/Hello from/');
   await page.click('[data-w=pin-text][data-id]');
@@ -304,7 +313,10 @@ try {
   await page.has('#mv-text');
   await page.has('#mv-profile');
   check('it shows exactly what will be sent, with the Chinese limit and the pin', /不能修改資料庫，也不要使用付費功能。/.test(await page.evaluate(`document.querySelector('#mv-text').value`)) && /Pinned requirements/.test(await page.text('#ws-modal')));
+  check('its files are listed, ticked at first', (await page.evaluate(`document.querySelectorAll('[data-w-change=mv-file]:checked').length`)) === 2 && /and 2 files/.test(await page.text('#ws-modal')), await page.text('#ws-modal'));
   await page.shot('9-move');
+  await page.evaluate(`[...document.querySelectorAll('.ws-move-files label')].find((l) => /secret/.test(l.innerText)).querySelector('input').click(), true`);
+  await page.until('#ws-modal', '/and 1 file /');
   const count = async () => (await B.api('GET', '/api/ws/conversations')).json.conversations.length;
   const before = await count();
   await page.click('[data-w=move-go]');
@@ -313,7 +325,27 @@ try {
   await page.pick('#mv-consent');
   await page.click('[data-w=move-go]');
   await page.until('#ws-msgs', '/from Laptop/', 15000);
+  const moved = (await B.api('GET', '/api/ws/conversations')).json.conversations.find((c) => c.title === 'Tidy up');
+  const came = (await B.api('GET', `/api/ws/conversations/${moved.id}`)).json.messages[0].content.filter((b) => b.attachmentId);
+  check('the picked file came along, the other one didn’t', came.length === 1 && came[0].name === 'plan.txt' && /plan\.txt/.test(await page.text('#ws-msgs')), JSON.stringify(came));
   check('a new conversation starts on Tower; the original stays', /Tower/.test(await page.text('#ws-chat-hdr')) && (await count()) === before + 1 && (await A.api('GET', `/api/ws/conversations/${mine.id}`)).json.messages.length === 2);
+
+  step('Tower needs an answer: Laptop’s phones hear of it');
+  // The stand-in for a phone: the Android app's own connection, so nothing goes to a push service.
+  const as = { Authorization: `Bearer ${paired.token}`, 'X-Agent-Client': 'e2e', 'Content-Type': 'application/json' };
+  const phoneApi = (p, init) => fetch(`http://127.0.0.1:${A.phone}${p}`, { headers: as, ...init });
+  await phoneApi('/api/push/subscribe', { method: 'POST', body: '{"app":true}' });
+  const listening = await phoneApi('/api/push/stream');
+  let heard = '';
+  const reading = (async () => { for await (const part of listening.body.pipeThrough(new TextDecoderStream())) heard += part; })().catch(() => undefined);
+  await B.api('POST', `/api/ws/conversations/${conv}/messages`, { text: 'run it once more' });
+  for (let i = 0; i < 80 && !/data:/.test(heard); i++) await sleep(150);
+  const push = JSON.parse(/^data: (.*)$/m.exec(heard)?.[1] ?? '{}');
+  check('the push names the computer and leads to the conversation there', push.title === 'Approval needed · Tower' && push.url === `/#h=${idB}&c=${conv}`, heard);
+  const { permissions = [] } = (await B.api('GET', `/api/ws/conversations/${conv}`)).json;
+  for (const x of permissions.filter((x) => x.status === 'pending')) await B.api('POST', `/api/ws/conversations/${conv}/permissions/${encodeURIComponent(x.id)}`, { decision: 'deny' });
+  await phoneApi('/api/push/unsubscribe', { method: 'POST' });
+  await reading;
 
   step('phone layout of the new pages');
   await phone.evaluate(`document.querySelector('[data-w=drawer]').click(), true`);

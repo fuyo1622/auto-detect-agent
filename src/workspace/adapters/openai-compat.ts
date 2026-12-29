@@ -5,25 +5,12 @@ import fs from 'node:fs';
 import type { Capabilities, Profile } from '../types.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
+import { endpoint, lines } from './http.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunContent, type RunImage, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
 export const OPENAI_BASE = 'https://api.openai.com/v1';
 const CHAT_PROMPT = 'You are a helpful assistant in the Agent Monitor workspace. Answer in Markdown.';
-
-export function baseUrlOf(profile: Profile): string {
-  const raw = (profile.settings.baseUrl || OPENAI_BASE).replace(/\/+$/, '');
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    throw new AdapterError('bad_base_url', 'The endpoint URL of this profile is not valid.');
-  }
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && /^(127\.0\.0\.1|localhost|\[::1\])$/.test(u.hostname))) {
-    throw new AdapterError('bad_base_url', 'Endpoints must use https (plain http only on this PC).');
-  }
-  return raw;
-}
 
 export class OpenAICompatAdapter implements AgentAdapter {
   readonly providerId = 'openai-api' as const;
@@ -60,7 +47,7 @@ export class OpenAICompatAdapter implements AgentAdapter {
     const c = this.modelCache.get(profile.id);
     if (c && Date.now() - c.at < 3600_000) return c.models;
     try {
-      const r = await this.fetchImpl(`${baseUrlOf(profile)}/models`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
+      const r = await this.fetchImpl(`${endpoint(profile, OPENAI_BASE)}/models`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15000) });
       if (!r.ok) return fallback();
       const j: Json = await r.json();
       const ids: string[] = (Array.isArray(j?.data) ? j.data : []).map((m: Json) => String(m?.id ?? '')).filter(Boolean);
@@ -93,7 +80,7 @@ export class OpenAICompatAdapter implements AgentAdapter {
 
     let res: Response;
     try {
-      res = await this.fetchImpl(`${baseUrlOf(profile)}/chat/completions`, {
+      res = await this.fetchImpl(`${endpoint(profile, OPENAI_BASE)}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${input.apiKey}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({ model, messages, stream: true, stream_options: { include_usage: true } }),
@@ -119,39 +106,32 @@ export class OpenAICompatAdapter implements AgentAdapter {
     }
 
     emit({ type: 'message.started', model });
-    const decoder = new TextDecoder();
-    let buf = '';
     let finish: string | undefined;
     try {
-      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-        buf += decoder.decode(chunk, { stream: true });
-        for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
-          const line = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (data === '[DONE]') continue;
-          let j: Json;
-          try {
-            j = JSON.parse(data);
-          } catch {
-            continue;
-          }
-          if (j.error) {
-            emit({ type: 'error', code: 'stream', message: redactText(String(j.error.message ?? 'The endpoint reported an error.')), retryable: true });
-            return { status: 'failed' };
-          }
-          const choice = j.choices?.[0];
-          const text = choice?.delta?.content;
-          if (typeof text === 'string' && text) emit({ type: 'message.delta', text });
-          if (choice?.finish_reason) finish = choice.finish_reason;
-          if (j.usage) {
-            emit({
-              type: 'usage.updated',
-              model: j.model ?? model,
-              usage: { inputTokens: j.usage.prompt_tokens, outputTokens: j.usage.completion_tokens, cachedTokens: j.usage.prompt_tokens_details?.cached_tokens },
-            });
-          }
+      for await (const line of lines(res.body)) {
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (data === '[DONE]') continue;
+        let j: Json;
+        try {
+          j = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        if (j.error) {
+          emit({ type: 'error', code: 'stream', message: redactText(String(j.error.message ?? 'The endpoint reported an error.')), retryable: true });
+          return { status: 'failed' };
+        }
+        const choice = j.choices?.[0];
+        const text = choice?.delta?.content;
+        if (typeof text === 'string' && text) emit({ type: 'message.delta', text });
+        if (choice?.finish_reason) finish = choice.finish_reason;
+        if (j.usage) {
+          emit({
+            type: 'usage.updated',
+            model: j.model ?? model,
+            usage: { inputTokens: j.usage.prompt_tokens, outputTokens: j.usage.completion_tokens, cachedTokens: j.usage.prompt_tokens_details?.cached_tokens, context: { used: (j.usage.prompt_tokens ?? 0) + (j.usage.completion_tokens ?? 0) } },
+          });
         }
       }
     } catch (e) {

@@ -8,7 +8,7 @@ import { localPath, toolFiles } from './events.ts';
 import type { AcpToolCall } from './types.ts';
 
 /** Changing these inside a project can make programs run later without a question, so they are always asked for. */
-const SENSITIVE = new Set(['.git', '.githooks', '.husky', '.agents', '.agent', '.gemini', '.claude', '.codex', '.vscode', '.idea']);
+const SENSITIVE = new Set(['.git', '.githooks', '.husky', '.agents', '.agent', '.gemini', '.claude', '.codex', '.opencode', 'opencode.json', 'opencode.jsonc', '.vscode', '.idea']);
 
 /** The real location of a path, also when the file doesn't exist yet: links and junctions in its folders are followed. */
 export function realLocation(file: string): string | undefined {

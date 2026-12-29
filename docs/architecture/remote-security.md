@@ -17,7 +17,7 @@ serves nothing else to a paired computer, whatever a route's own rule says.
 | Put back files that an agent changed, in the conversation's folder | yes | yes | yes |
 | Answer approvals | yes | yes | yes |
 | Agent mode in a folder the PC already knows | yes | yes | yes |
-| Agent mode in any other folder | yes | **no** | **no** |
+| Add another folder and use it in agent mode | yes | only when allowed on the PC, for each computer (off by default) | **no** |
 | Choose an existing profile, switch with preview and consent | yes | yes | yes |
 | Start an agent in a terminal, in a known folder | yes | yes | yes |
 | Close, resume or reconnect terminal sessions; restart the Claude app; official remote control | yes | **no** | yes |
@@ -46,7 +46,8 @@ computers and phones you trust.
 | Host's rights | decided by the host from the token. A client can't claim to be an administrator, and running the same app doesn't make it one |
 | No proxy | only paired hosts, only listed operations, only exact paths, only JSON, text, image and PDF answers |
 | No chains | a paired computer never gets the host's own list of computers, nor their events |
-| Folders | checked on the host, with links followed: only folders it already knows |
+| Folders | checked on the host, with links followed: only folders it already knows. A computer that may add folders can add any that agent mode allows, but a phone behind it can't |
+| Notifications | what another host reports is treated as text only: checked for shape and length, limited in number, and the address of the message is made here |
 | Revoking | takes effect at once; open event streams are closed |
 | Repeats | request ids; see [multi-host.md](multi-host.md#nothing-is-sent-twice) |
 | Approvals | the host decides; the first answer counts |
@@ -60,11 +61,12 @@ the only way in, and only the user turns it on.
 ## What stays on a host
 
 Logins, tokens, API keys, cookies, environment variables, files, uncommitted changes and running programs. No operation
-returns them. Moving a conversation sends only the text shown in the preview.
+returns them. Moving a conversation sends only the text shown in the preview and the attached files that are ticked.
 
 ## Remaining risks
 
 - Anyone who can use your Windows account can use everything Agent Monitor can, on this PC and on paired ones.
-- A client that is taken over can do what the table allows until its access is removed on the host.
+- A client that is taken over can do what the table allows until its access is removed on the host. With the right to add
+  folders, that includes agents in nearly every folder of the user.
 - Someone in the same tailnet can block pairing for 15 minutes by entering wrong codes.
 - The identity answer (name, version, id, public key) can be read by anyone who reaches the address.

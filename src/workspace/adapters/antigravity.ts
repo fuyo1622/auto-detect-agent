@@ -14,16 +14,18 @@ import { runCli } from '../../launch.ts';
 import type { Logger } from '../../log.ts';
 import { AcpClient } from '../acp/client.ts';
 import { AcpError, cleanLine } from '../acp/errors.ts';
-import { TurnMapper } from '../acp/events.ts';
 import { allowedUnasked, projectAutomation } from '../acp/guard.ts';
+import { listConversations, readConversation } from '../acp/history.ts';
 import { permissionOutcome, toPermissionRequest } from '../acp/permissions.ts';
+import { RuntimePool, type AcpRuntime } from '../acp/pool.ts';
 import type { Spawner } from '../acp/transport.ts';
+import { AcpTurn } from '../acp/turn.ts';
 import type { AcpSessionInfo, AcpTimeouts } from '../acp/types.ts';
 import type { ImportedConversation } from '../importers.ts';
 import { profileEnv } from '../profiles.ts';
 import { PROVIDERS } from '../providers.ts';
 import type { Capabilities, Mode, Profile, RateLimitSnapshot, RateLimitWindow } from '../types.ts';
-import { copyConversation, listConversations, readConversation } from './antigravity-local.ts';
+import { copyConversation } from './antigravity-local.ts';
 import type { LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
@@ -52,14 +54,11 @@ export function antigravitySettings(mode: Mode): Record<string, unknown> {
   return { ...base, permissions: mode === 'chat' ? { deny: TOOLS } : { ask: TOOLS } };
 }
 
-interface Runtime {
-  client: AcpClient;
+interface Runtime extends AcpRuntime {
   /** Folders whose own automation (hooks, MCP servers) the user agreed to, with the content they agreed to. */
   automation: Map<string, string>;
   /** Sessions this process has open, with the model each is set to. */
   sessions: Map<string, { model?: string; defaultModel?: string }>;
-  active: number;
-  lastUsed: number;
 }
 
 /** Plays back copies of the user's conversations, in a folder of its own. */
@@ -68,13 +67,6 @@ interface Reader {
   dir: string;
   opened: Set<string>;
   timer?: NodeJS.Timeout;
-}
-
-interface Turn {
-  rt: Runtime;
-  /** Prompts sent for this turn that have no answer yet; steering adds one. */
-  open: number;
-  add: (text: string) => void;
 }
 
 export interface AntigravityOptions {
@@ -99,12 +91,9 @@ export class AntigravityAdapter implements AgentAdapter {
   /** A session keeps the tools (or lack of them) it was started with. */
   readonly modeBound = true;
   private readonly o: AntigravityOptions;
-  private readonly runtimes = new Map<string, Runtime>();
-  /** Finishing a turn with an older program or older settings; closed when the turn ends. */
-  private readonly retired = new Set<Runtime>();
-  private readonly turns = new Map<string, Turn>();
+  private readonly pool: RuntimePool<Runtime>;
+  private readonly turns = new Map<string, AcpTurn>();
   private readonly readers = new Map<string, Reader>();
-  private readonly sweeper: NodeJS.Timeout;
   private models: { at: number; list: ModelInfo[] } | undefined;
   /** What a new session uses when no model is chosen (gemini-4-neon-high). `agy models` doesn't say it. */
   private usual: string | undefined;
@@ -116,8 +105,7 @@ export class AntigravityAdapter implements AgentAdapter {
     this.o = o;
     this.usual = readUsual(this.usualFile());
     this.removeLeftCopies();
-    this.sweeper = setInterval(() => this.sweep(), 30_000);
-    this.sweeper.unref();
+    this.pool = new RuntimePool(o.idleMs);
   }
 
   capabilities(): Capabilities {
@@ -163,54 +151,29 @@ export class AntigravityAdapter implements AgentAdapter {
   }
 
   private runtime(profile: Profile, mode: Mode): Runtime {
-    const key = `${profile.id}:${mode}`;
-    const existing = this.runtimes.get(key);
-    if (existing && !existing.client.exited) {
-      existing.lastUsed = Date.now();
-      return existing;
-    }
-    const dir = this.prepare(profile, mode);
-    const args = ['--gemini-dir', dir, ...(mode === 'chat' ? ['--agent', CHAT_AGENT] : [])];
-    const client = this.connect(profile, mode, dir, args, () => {
-      if (this.runtimes.get(key)?.client === client) this.runtimes.delete(key);
+    return this.pool.get(`${profile.id}:${mode}`, (ended) => {
+      const dir = this.prepare(profile, mode);
+      const args = ['--gemini-dir', dir, ...(mode === 'chat' ? ['--agent', CHAT_AGENT] : [])];
+      return { client: this.connect(profile, mode, dir, args, ended), automation: new Map(), sessions: new Map() };
     });
-    const rt: Runtime = { client, automation: new Map(), sessions: new Map(), active: 0, lastUsed: Date.now() };
-    this.runtimes.set(key, rt);
-    return rt;
-  }
-
-  private retire(key: string, rt: Runtime): void {
-    if (this.runtimes.get(key) === rt) this.runtimes.delete(key);
-    if (rt.active > 0) this.retired.add(rt);
-    else void rt.client.close();
   }
 
   /** Antigravity was updated: forget its models, and use the new version from the next turn. */
   reload(): void {
     this.models = undefined;
-    for (const [key, rt] of [...this.runtimes]) this.retire(key, rt);
+    this.pool.retireAll();
     for (const id of [...this.readers.keys()]) this.closeReader(id);
-  }
-
-  private sweep(): void {
-    const idle = this.o.idleMs ?? 10 * 60_000;
-    for (const [key, rt] of [...this.runtimes]) if (rt.active === 0 && Date.now() - rt.lastUsed > idle) this.retire(key, rt);
   }
 
   dispose(): void {
-    clearInterval(this.sweeper);
     for (const id of [...this.readers.keys()]) this.closeReader(id);
-    for (const rt of [...this.runtimes.values(), ...this.retired]) void rt.client.close();
-    this.runtimes.clear();
-    this.retired.clear();
+    this.pool.dispose();
   }
 
   /** The profile is gone: close its programs and delete the workspace's own Antigravity folder for it. */
   forgetProfile(profile: Profile): void {
     this.closeReader(profile.id);
-    const own = [...this.runtimes].filter(([k]) => k.startsWith(`${profile.id}:`));
-    for (const [k] of own) this.runtimes.delete(k);
-    void Promise.all(own.map(([, rt]) => rt.client.close())).then(() => {
+    void this.pool.close(`${profile.id}:`).then(() => {
       fs.rm(path.join(this.o.dataDir, profile.id), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }, () => {});
     });
   }
@@ -367,21 +330,14 @@ export class AntigravityAdapter implements AgentAdapter {
   /** Adds to the running turn: Antigravity treats a second prompt during a turn as steering. */
   async steer(_profile: Profile, sessionId: string, text: string): Promise<boolean> {
     const t = this.turns.get(sessionId);
-    if (!t || t.open < 1) return false;
+    if (!t?.running) return false;
     t.add(text);
     return true;
   }
 
-  async run(input: RunInput): Promise<RunResult> {
+  run(input: RunInput): Promise<RunResult> {
     const rt = this.runtime(input.profile, input.mode);
-    rt.active++;
-    try {
-      return await this.turn(rt, input);
-    } finally {
-      rt.active--;
-      rt.lastUsed = Date.now();
-      if (rt.active === 0 && this.retired.delete(rt)) void rt.client.close();
-    }
+    return this.pool.use(rt, () => this.turn(rt, input));
   }
 
   /** Hooks and MCP servers that come with a project run without a question, so the user is asked once about them. */
@@ -459,76 +415,29 @@ export class AntigravityAdapter implements AgentAdapter {
     }
     if (signal.aborted) return { status: 'interrupted', nativeSessionId: id };
 
-    const { client } = rt;
-    const map = new TurnMapper(emit, input.cwd);
-    let finish!: (r: RunResult['status']) => void;
-    const done = new Promise<RunResult['status']>((r) => (finish = r));
-    let stopped = false;
-    const turn: Turn = { rt, open: 0, add: () => {} };
-    const send = (blocks: Record<string, unknown>[]) => {
-      turn.open++;
-      client.prompt(id, blocks).then(
-        (r) => {
-          turn.open--;
-          if (r.usage) emit({ type: 'usage.updated', usage: r.usage, ...this.using(rt, id) });
-          if (r.stopReason === 'cancelled') stopped = true;
-          if (turn.open > 0) return; // a steered turn ends with its last prompt
-          if (r.stopReason === 'refusal') emit({ type: 'notice', text: 'The model declined to answer this.' });
-          else if (r.stopReason === 'max_tokens' || r.stopReason === 'max_turn_requests') emit({ type: 'notice', text: 'The reply stopped at a length limit. Send “continue” to go on.' });
-          finish(stopped ? 'interrupted' : 'completed');
-        },
-        (e: AcpError) => {
-          turn.open--;
-          if (signal.aborted) return finish('interrupted');
-          if (turn.open > 0 && e.code !== 'runtime_exited') {
-            emit({ type: 'notice', text: `The added input was not accepted: ${cleanLine(e.message)}` });
-            return;
-          }
-          finish(this.fail(e, input, id).status);
-        },
-      );
-    };
-    turn.add = (text) => send([{ type: 'text', text }]);
-
-    const detach = client.attach(id, {
-      update: (u) => map.handle(u),
-      permission: async (req) => {
+    const turn = new AcpTurn({
+      client: rt.client,
+      sessionId: id,
+      input,
+      permission: async (req, map) => {
         if (input.mode === 'chat') return permissionOutcome(req, 'deny');
         if (allowedUnasked(req.toolCall, input.cwd, input.profile.settings.agentApprovals === 'auto')) return permissionOutcome(req, 'allow');
         const decision = await input.requestPermission(toPermissionRequest(req, input.cwd));
         if (decision === 'deny') map.declined.add(req.toolCall.toolCallId);
         return permissionOutcome(req, decision);
       },
-    });
-    this.turns.set(id, turn);
-
-    let giveUp: NodeJS.Timeout | undefined;
-    const onAbort = () => {
-      void client.cancel(id);
-      // It must really stop: if the turn doesn't end soon, the program is ended (once no other conversation uses it).
-      giveUp = setTimeout(() => {
+      using: () => this.using(rt, id),
+      failed: (e) => this.fail(e, input, id).status,
+      stuck: () => {
         this.o.log.warn('agy acp did not end a stopped turn in time');
         rt.sessions.delete(id);
-        const key = [...this.runtimes].find(([, x]) => x === rt)?.[0];
-        if (key && rt.active > 1) this.retire(key, rt);
-        else {
-          if (key) this.runtimes.delete(key); // the next turn must not pick a program that is being ended
-          void client.close(true);
-        }
-        finish('interrupted');
-      }, client.timeouts.cancel);
-    };
+        this.pool.giveUp(rt);
+      },
+    });
+    this.turns.set(id, turn);
     try {
-      const images = input.images.map((i) => ({ type: 'image', mimeType: i.mime, data: fs.readFileSync(i.path).toString('base64') }));
-      send([{ type: 'text', text: input.text }, ...images]);
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-      return { status: await done, nativeSessionId: id };
+      return { status: await turn.run(), nativeSessionId: id };
     } finally {
-      clearTimeout(giveUp);
-      signal.removeEventListener('abort', onAbort);
-      map.finish();
-      detach();
       this.turns.delete(id);
     }
   }

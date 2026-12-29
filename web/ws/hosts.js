@@ -1,5 +1,6 @@
 // The pages about other computers: the list and pairing, what runs everywhere, and moving a conversation. Only HTML
 // from data here; state and actions are in main.js.
+import { MAX_FILES, refusal, sizeText } from './files.js';
 import { esc } from './markdown.js';
 import { fromPC, LOCALE, T, tr } from '../i18n/index.js';
 
@@ -78,7 +79,7 @@ function localHtml(local, o) {
   const code = p ? `${p.code.slice(0, 3)} ${p.code.slice(3)}` : '';
   return T`<section class="ws-section"><div class="ws-section-h"><h2>This computer</h2></div>
       <article class="ws-card"><header class="ws-card-h">${dot('online')}<strong>${esc(local.displayName)}</strong><button class="ws-btn sm" data-w="host-rename" data-id="${esc(local.id)}">Rename</button></header>
-        <p class="ws-small">To let another computer work on this one, show a code here and enter it there under Computers → Add a computer. It can then use the agents and folders this computer already has. It can’t change logins, keys, budgets, folders or settings, and it can’t reach the computers this one is paired with.</p>
+        <p class="ws-small">To let another computer work on this one, show a code here and enter it there under Computers → Add a computer. It can then use the agents and folders this computer already has. It can’t change logins, keys, budgets or settings, and it can’t reach the computers this one is paired with.</p>
         ${p
           ? T`<div class="ws-callout"><dl class="ws-dl">
               <dt>Address</dt><dd>${p.url ? `<code>${esc(p.url)}</code>` : T`<span class="ws-bad">Not on yet. Turn on the phone address in Monitor → This PC first: it needs Tailscale on both computers.</span>`}</dd>
@@ -89,7 +90,7 @@ function localHtml(local, o) {
         <div class="ws-card-actions"><button class="ws-btn sm" data-w="host-code">${p ? tr('New code') : tr('Show a code')}</button></div>
       </article>
       <h3 class="ws-h3">Computers that may work on this one</h3>
-      ${desktops.length ? `<table class="ws-table"><tbody>${desktops.map((d) => T`<tr><td><strong>${esc(d.name)}</strong><div class="ws-muted ws-small">Last seen ${when(d.lastSeenAt)}</div></td><td class="ws-td-btn"><button class="ws-btn sm danger" data-w="device-remove" data-id="${esc(d.id)}" data-name="${esc(d.name)}">Remove access</button></td></tr>`).join('')}</tbody></table>` : T`<p class="ws-muted ws-small">None.</p>`}
+      ${desktops.length ? `<table class="ws-table"><tbody>${desktops.map((d) => T`<tr><td><strong>${esc(d.name)}</strong><div class="ws-muted ws-small">Last seen ${when(d.lastSeenAt)}</div><label class="ws-check"><input type="checkbox" data-w-change="device-folders" data-id="${esc(d.id)}" ${d.folders ? 'checked' : ''}> May add folders of this computer</label></td><td class="ws-td-btn"><button class="ws-btn sm danger" data-w="device-remove" data-id="${esc(d.id)}" data-name="${esc(d.name)}">Remove access</button></td></tr>`).join('')}</tbody></table>` : T`<p class="ws-muted ws-small">None.</p>`}
       ${phones.length ? T`<h3 class="ws-h3">Phones that may use the other computers through this one</h3>
         ${phones.map((d) => `<label class="ws-check"><input type="checkbox" data-w-change="device-hosts" data-id="${esc(d.id)}" ${d.hosts ? 'checked' : ''}> ${esc(d.name)}</label>`).join('')}` : ''}
       <details class="ws-limits" data-w-toggle="audit"><summary>What other devices did here</summary>${auditHtml(o.audit)}</details>
@@ -146,13 +147,34 @@ export function activeHtml(rows) {
       .join('')}</tbody></table></div>`;
 }
 
+/** Why a file can't go along, or undefined. */
+export const cantMove = (m, f) => (!m.dest?.files ? tr('Update Agent Monitor there first') : refusal(m.dest.profiles.find((x) => x.id === m.profileId), { name: f.name, type: f.mime, size: f.size }));
+
+/** The files that go along: those the user ticked, or at first the newest ones the profile there takes. */
+export function moveFiles(m) {
+  const can = (m.preview?.files ?? []).filter((f) => !cantMove(m, f));
+  return (m.picked ? can.filter((f) => m.picked.has(f.id)) : can).slice(0, MAX_FILES);
+}
+
+function moveFilesHtml(m) {
+  const files = m.preview.files ?? [];
+  if (!files.length || !m.dest) return '';
+  const on = new Set(moveFiles(m).map((f) => f.id));
+  return T`<div class="ws-field"><span class="ws-label">Files that go along (at most ${MAX_FILES})</span>
+    <div class="ws-move-files">${files.map((f) => {
+      const no = cantMove(m, f);
+      return `<label class="ws-check ${no ? 'disabled' : ''}"><input type="checkbox" data-w-change="mv-file" data-id="${esc(f.id)}" ${on.has(f.id) ? 'checked' : ''} ${no ? 'disabled' : ''}> <span>${esc(f.name)} <span class="ws-muted ws-small">${esc(sizeText(f.size))}${no ? ` · ${esc(no)}` : ''}</span></span></label>`;
+    }).join('')}</div></div>`;
+}
+
 /** Moving a conversation: m.hosts, m.to, m.dest {profiles, folders}, m.mode, m.profileId, m.folder, m.preview */
 export function moveModal(m, from) {
   const dest = m.dest;
   const p = dest?.profiles.find((x) => x.id === m.profileId);
   const pv = m.preview;
+  const files = pv ? moveFiles(m).length : 0;
   return T`<h2 id="ws-modal-title">Move to another computer</h2>
-    <p class="ws-small">This starts a new conversation there with the text below. The one on ${esc(from)} stays as it is.</p>
+    <p class="ws-small">This starts a new conversation there with what you see below. The one on ${esc(from)} stays as it is.</p>
     <div class="ws-field"><label class="ws-label" for="mv-host">Computer</label>
       <select id="mv-host" class="ws-select" data-w-change="mv-host">${m.hosts.map((h) => `<option value="${esc(h.key)}" ${h.key === m.to ? 'selected' : ''}>${esc(h.name)}</option>`).join('')}</select></div>
     ${!dest ? `<p class="ws-muted">${m.error ? esc(m.error) : tr('Asking what it has…')}</p>` : T`
@@ -162,13 +184,15 @@ export function moveModal(m, from) {
         <label class="${m.mode === 'chat' ? 'on' : ''}"><input type="radio" name="mv-mode" value="chat" ${m.mode === 'chat' ? 'checked' : ''} data-w-change="mv-mode"> Chat</label>
         <label class="${m.mode === 'agent' ? 'on' : ''} ${p?.capabilities?.agent ? '' : 'disabled'}"><input type="radio" name="mv-mode" value="agent" ${m.mode === 'agent' ? 'checked' : ''} ${p?.capabilities?.agent ? '' : 'disabled'} data-w-change="mv-mode"> Agent</label></div></div>
       ${m.mode === 'agent' ? T`<div class="ws-field"><label class="ws-label" for="mv-folder">Folder there</label>
-        <select id="mv-folder" class="ws-select" data-w-change="mv-folder"><option value="">Choose a folder…</option>${dest.folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select></div>` : ''}`}
+        <select id="mv-folder" class="ws-select" data-w-change="mv-folder"><option value="">Choose a folder…</option>${dest.folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select>
+        ${m.admin ? T`<input id="mv-path" class="ws-input" placeholder="Or type a folder path on that computer" value="${esc(m.path ?? '')}"><p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : ''}</div>` : ''}`}
     ${!pv ? T`<p class="ws-muted">Preparing the text…</p>` : T`
       <div class="ws-field"><span class="ws-label">What it gets</span><div class="ws-seg" role="radiogroup">${pv.strategies.map((s) => `<label class="${pv.strategy === s ? 'on' : ''}"><input type="radio" name="mv-strategy" value="${esc(s)}" ${pv.strategy === s ? 'checked' : ''} data-w-change="mv-strategy"> ${s === 'replay' ? tr('Recent conversation') : tr('Checkpoint summary')}</label>`).join('')}</div></div>
       <ul class="ws-warnings">${pv.warnings.map((w) => `<li>${esc(fromPC(w))}</li>`).join('')}</ul>
       ${pv.pins.length ? T`<p class="ws-small">Pinned requirements that go along: ${pv.pins.map((x) => `“${esc(x)}”`).join(', ')}</p>` : ''}
+      ${moveFilesHtml(m)}
       <label class="ws-label" for="mv-text">Exactly this text goes to the other computer (you can edit it)</label>
       <textarea id="mv-text" class="ws-textarea" rows="10">${esc(m.text ?? pv.text)}</textarea>
-      <label class="ws-check"><input type="checkbox" id="mv-consent"> I want to send this text to ${esc(m.hosts.find((h) => h.key === m.to)?.name ?? tr('that computer'))}${p ? T` and, with my next message there, to ${esc(p.displayName)}` : ''}.</label>`}
+      <label class="ws-check"><input type="checkbox" id="mv-consent"> I want to send this text${files ? (files === 1 ? tr(' and 1 file') : T` and ${files} files`) : ''} to ${esc(m.hosts.find((h) => h.key === m.to)?.name ?? tr('that computer'))}${p ? T` and, with my next message there, to ${esc(p.displayName)}` : ''}.</label>`}
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="move-go" ${dest && pv ? '' : 'disabled'}>Move</button></div>`;
 }

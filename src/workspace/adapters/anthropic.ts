@@ -6,6 +6,7 @@ import type { Capabilities, Profile } from '../types.ts';
 import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import { claudeContent } from './claude-content.ts';
+import { endpoint } from './http.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type HistoryTurn, type ModelInfo, type RunInput, type RunResult } from './types.ts';
 
 type Json = any;
@@ -41,11 +42,7 @@ export class AnthropicAdapter implements AgentAdapter {
   dispose(): void {}
 
   private client(profile: Profile, apiKey: string): Anthropic {
-    const base = (profile.settings.baseUrl || ANTHROPIC_BASE).replace(/\/+$/, '');
-    if (!/^https:\/\//.test(base) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(base)) {
-      throw new AdapterError('bad_base_url', 'Endpoints must use https (plain http only on this PC).');
-    }
-    return this.factory({ apiKey, baseURL: base });
+    return this.factory({ apiKey, baseURL: endpoint(profile, ANTHROPIC_BASE) });
   }
 
   async status(profile: Profile, apiKey?: string): Promise<AccountStatus> {
@@ -68,7 +65,7 @@ export class AnthropicAdapter implements AgentAdapter {
     if (c && Date.now() - c.at < 3600_000) return c.models;
     try {
       const list: ModelInfo[] = [];
-      for await (const m of this.client(profile, apiKey).models.list({ limit: 100 })) list.push({ id: m.id, label: m.display_name || m.id, images: true });
+      for await (const m of this.client(profile, apiKey).models.list({ limit: 100 })) list.push({ id: m.id, label: m.display_name || m.id, images: true, ...(m.max_input_tokens ? { contextTokens: m.max_input_tokens } : {}) });
       for (const id of profile.settings.models ?? []) if (!list.some((m) => m.id === id)) list.push({ id, label: id });
       const models = mark(list.length ? list : KNOWN.map((m) => ({ ...m })));
       this.modelCache.set(profile.id, { at: Date.now(), models });
@@ -107,13 +104,16 @@ export class AnthropicAdapter implements AgentAdapter {
       }
       const final: Json = await (stream as Json).finalMessage();
       const u = final.usage ?? {};
+      const read = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
+      const size = this.modelCache.get(profile.id)?.models.find((m) => m.id === (final.model ?? model))?.contextTokens;
       emit({
         type: 'usage.updated',
         model: final.model ?? model,
         usage: {
-          inputTokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+          inputTokens: read,
           outputTokens: u.output_tokens,
           cachedTokens: u.cache_read_input_tokens ?? undefined,
+          context: { used: read + (u.output_tokens ?? 0), size },
         },
       });
       if (final.model && final.model !== model) emit({ type: 'notice', text: `Answered by ${final.model} (server-side fallback).` });

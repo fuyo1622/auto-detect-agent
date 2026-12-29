@@ -6,8 +6,8 @@ parts that share the same background service, ports, pairing and push notificati
 - **The session monitor** (0.1–0.4): watches Claude Code, Codex, Antigravity and opencode sessions on the PC,
   reconnects Remote Control, starts sessions in Windows Terminal. Unchanged by the workspace.
 - **The AI workspace** (0.5): a chat and coding-agent UI. Conversations live in a local SQLite database. Replies come
-  from the user's own subscription programs (Codex, Claude Code, Antigravity) or, if the user opts in, from their own
-  API keys.
+  from the user's own subscription programs (Codex, Claude Code, Antigravity, opencode), from models on this PC (Ollama)
+  or, if the user opts in, from their own API keys.
 - **Hosts** (0.7): one Agent Monitor can work on another computer's Agent Monitor, directly and without a server in
   between. See [multi-host.md](multi-host.md) and [remote-security.md](remote-security.md).
 
@@ -29,10 +29,13 @@ parts that share the same background service, ports, pairing and push notificati
                                  │
                         adapters/  (one per provider, normalized events)
      antigravity.ts ─ agy acp (Agent Client Protocol; the user's Antigravity and its login), through ../acp/
+     opencode.ts ─── opencode acp (the user's opencode and its sign-ins), through ../acp/
      codex.ts ─── codex app-server (JSON-RPC over stdio, the user's Codex and its login)
      claude-code.ts ─ claude -p --output-format stream-json (the user's Claude Code) + permission MCP server
      openai-compat.ts ─ HTTPS /chat/completions (user's key; OpenAI or a compatible endpoint)
      anthropic.ts ─── official @anthropic-ai/sdk, Messages API (user's key)
+     gemini-api.ts ── HTTPS streamGenerateContent (user's key)
+     ollama.ts ────── /api/chat of Ollama on this PC
 ```
 
 With a second computer, `src/hosts/` stands between the page and the other installation:
@@ -57,11 +60,11 @@ With a second computer, `src/hosts/` stands between the page and the other insta
 | Concept | What it is | Where |
 |---|---|---|
 | Host | One installation of Agent Monitor, with everything below | `hosts` table, `data/host.json` |
-| Provider | Who makes the model or agent (Codex, Claude Code, Antigravity, OpenAI API, Anthropic API) | `providers.ts` |
+| Provider | Who makes the model or agent (Codex, Claude Code, Antigravity, opencode, Ollama, OpenAI API, Anthropic API, Gemini API) | `providers.ts` |
 | Account | The person's account at a provider (personal, work); optional label on a profile | `accounts` table |
 | Service | The interface used (codex app-server, claude-code CLI, chat completions, messages) | `Profile.serviceId` |
 | Profile | One way to use a provider: account + login or key + billing + settings | `profiles` table |
-| Auth method | `external_cli` (the CLI's own login), `api_key` (encrypted key), `none` | `Profile.authType` |
+| Auth method | `external_cli` (the CLI's own login), `api_key` (encrypted key), `local`, `none` | `Profile.authType` |
 | Billing | `subscription`, `pay_as_you_go`, `api_credit`, `local` | `Profile.billingType` |
 | Runtime | The running program for a profile (one codex app-server per profile; one `agy acp` per profile and mode; one claude process per turn) | adapters |
 | Session | A provider-side session or thread inside a conversation (Codex thread id, Claude or Antigravity session id) | `agent_sessions` table |
@@ -193,13 +196,40 @@ Every version change, whether made here or in a terminal, raises `version-change
 `reload()`: Codex's model list is forgotten, idle `codex app-server` processes are closed, and one with a running turn is
 closed when that turn ends. The page gets `models.updated` and `programs.updated`, so no restart or reload is needed.
 
+## Its own updates
+
+`src/update.ts` looks for a newer Agent Monitor, `src/install.ts` puts it in place. `scripts/release.ts` makes what it
+looks for: `update.json`, with a text (version, address, size, SHA-256) and an Ed25519 signature of that text.
+
+- `src/update-keys.ts` holds the public keys. It is empty until somebody makes one, and then nothing is looked for.
+- The note counts only with a valid signature, a higher version and an https address. The file is saved under
+  `updates/` and has to match size and hash. Only the PC's own page can start it, and it asks first when replies are running.
+- The new program runs itself as `install --update`: it stops the old one, keeps its file, takes its place and starts. If
+  the new version doesn't answer within a minute, the old file is put back and started. The result is shown in the page.
+- Copies run from source, and those without a key, say how to update by hand.
+
+## The Android app
+
+`android/` is a small app around Android's WebView, without libraries: `MainActivity` shows the phone page of the paired PC
+and nothing else (other links open in the browser), `PushService` holds one connection to `GET /api/push/stream` and shows
+what comes, `BootReceiver` starts it again after a restart. The page finds the app as `window.AgentMonitorApp`, with four calls:
+`mayNotify`, `listen`, `stop` and `save`; they answer only the paired PC's own page.
+
+- No push service is involved. The PC keeps up to 20 messages for 6 hours for a phone that is away.
+- Android's own rule: an app that listens all the time shows a silent, permanent notification.
+- The app is part of `AgentMonitor.exe` only if `web/agent-monitor.apk` was there when it was built (`npm run android`).
+- Waits stand still while the phone sleeps, so an alarm checks the connection every 15 minutes as well.
+- `npm run live:android` runs the app's compiled `PushService` in plain Java, with stand-ins for Android's classes, against
+  a real copy of Agent Monitor. The window (`MainActivity`) has been compiled but not run on a phone or an emulator yet.
+
 ## Security model (summary)
 
 - Two ports, both on 127.0.0.1. The PC port (7421) checks Host and Origin headers, and changes need an
   `X-Agent-Client` header. The phone port (7420) needs a device token from pairing and is reached only through
   `tailscale serve` (tailnet only, never `funnel`).
 - Routes have a scope. `any`: PC or a paired phone. `admin`: PC only (profiles, keys, policy, import, project
-  settings, the permission bridge, pairing, other hosts). A phone may pick only folders the PC already knows.
+  settings, the permission bridge, pairing, other hosts). A phone may pick only folders the PC already knows, and a paired
+  computer too unless the PC lets it add some.
   Another computer gets only the operations in `hosts/allowlist.ts`.
 - Inputs are validated on the server (lengths, ids, model names, URLs, settings keys; unknown setting values are
   refused). Folders for agent mode must exist and be absolute. Drive roots, the user folder itself, Windows and
@@ -207,8 +237,8 @@ closed when that turn ends. The page gets `models.updated` and `programs.updated
 - No shell is ever built from user text. The CLIs are started with argument arrays, and the user's message goes to
   the agent's stdin or protocol, not to a command line.
 - Provider sandboxes are kept: Codex runs read-only in chat mode and `workspace-write` (the chosen folder only, no
-  network) in agent mode. Claude Code chat mode has no tools and no MCP servers. Antigravity chat mode has no tools
-  either, and in agent mode it asks for everything; the workspace answers only reads inside the folder by itself.
+  network) in agent mode. Claude Code chat mode has no tools and no MCP servers. Antigravity and opencode have no tools
+  in chat mode either, and in agent mode they ask for everything; the workspace answers only reads inside the folder by itself.
 - Secrets never reach the browser or the log. Keys stay in DPAPI files. Provider output is redacted (key patterns,
   bearer tokens, JWTs, secret-named fields) before it is stored or logged.
 - Markdown from models is rendered by `web/ws/markdown.js`. It escapes everything first, writes only its own tags,

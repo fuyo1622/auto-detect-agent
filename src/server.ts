@@ -15,6 +15,7 @@ import type { Notifier } from './notify.ts';
 import type { Pairing } from './pairing.ts';
 import type { Device, Store } from './store.ts';
 import type { Tailscale } from './tailscale.ts';
+import type { SelfUpdater } from './update.ts';
 import type { Workspace } from './workspace/service.ts';
 import { remoteOp } from './hosts/allowlist.ts';
 import { cleanName } from './hosts/identity.ts';
@@ -49,8 +50,10 @@ export interface ServerDeps {
   shutdown: () => void;
   /** Checks, or turns on or off, starting at sign-in. Missing when this is not the installed copy. */
   startAtSignIn?: (on?: boolean) => Promise<boolean>;
+  /** Agent Monitor's own updates. */
+  updater?: SelfUpdater;
   /** The AI workspace's routes (chat, agents, profiles); missing when it could not start. */
-  workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note'>;
+  workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note' | 'engine'>;
 }
 
 const SESSION_ACTIONS = new Set<SessionAction>(['reconnect', 'resume', 'restart-app', 'start-app', 'dismiss']);
@@ -69,6 +72,7 @@ const TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
+  '.apk': 'application/vnd.android.package-archive',
 };
 
 const CSP =
@@ -327,11 +331,21 @@ export class Servers {
       }),
       r('GET', /^\/api\/push\/key$/, 'any', () => ({ publicKey: d.notifier.publicKey })),
       r('POST', /^\/api\/push\/subscribe$/, 'device', (c) => {
+        if (c.body?.app === true) {
+          d.notifier.subscribe(c.device!, undefined, pickPrefs(c.body?.prefs));
+          return publicDevice(c.device!);
+        }
         const sub = c.body?.subscription as PushSubscription | undefined;
         if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) throw new HttpError(400, 'Bad subscription');
         if (!/^https:\/\//.test(sub.endpoint)) throw new HttpError(400, 'Bad push endpoint');
         d.notifier.subscribe(c.device!, sub, c.body?.prefs);
         return publicDevice(c.device!);
+      }),
+      // The Android app has no push service of its own: it stays connected here instead (see android/).
+      r('GET', /^\/api\/push\/stream$/, 'device', (c) => {
+        if (!c.device!.push || c.device!.push.subscription) throw new HttpError(409, 'Notifications are not turned on for this app.');
+        d.notifier.listen(c.device!, c.res, Number(c.req.headers['last-event-id']) || 0);
+        return undefined;
       }),
       r('POST', /^\/api\/push\/unsubscribe$/, 'device', (c) => {
         d.notifier.unsubscribe(c.device!);
@@ -370,9 +384,16 @@ export class Servers {
           if (dev.kind === 'desktop') throw new HttpError(400, 'Another computer can’t use this PC to reach further computers.');
           dev.hosts = c.body.hosts || undefined;
         }
+        if (typeof c.body?.folders === 'boolean') {
+          if (dev.kind !== 'desktop') throw new HttpError(400, 'Only another computer can be allowed to add folders.');
+          dev.folders = c.body.folders || undefined;
+          d.log.info(`${dev.name} ${dev.folders ? 'may' : 'may no longer'} add folders here`);
+        }
         d.store.saveNow();
-        this.d.workspace?.hosts.changed(); // among the events it gets when its stream starts again, now with the new rights
-        this.d.workspace?.dropDevice(dev.id);
+        if (typeof c.body?.hosts === 'boolean') {
+          this.d.workspace?.hosts.changed(); // among the events it gets when its stream starts again, now with the new rights
+          this.d.workspace?.dropDevice(dev.id);
+        }
         return publicDevice(dev);
       }),
       r('GET', /^\/api\/admin\/start-at-sign-in$/, 'admin', async () => ({
@@ -410,6 +431,24 @@ export class Servers {
         this.broadcast();
         return result;
       }),
+      // Agent Monitor's own updates: only at this PC, and never without being asked to.
+      r('GET', /^\/api\/admin\/update$/, 'admin', () => d.updater?.get() ?? { supported: false, version: d.version, state: 'idle' }),
+      r('POST', /^\/api\/admin\/update\/check$/, 'admin', async () => {
+        try {
+          return await d.updater?.check();
+        } catch (e) {
+          throw new HttpError(502, (e as Error).message);
+        }
+      }),
+      r('POST', /^\/api\/admin\/update\/install$/, 'admin', (c) => {
+        const u = d.updater?.get();
+        if (!u?.supported || !u.latest) throw new HttpError(409, 'There is no newer version to install.');
+        const running = d.workspace?.engine.activeRuns().length ?? 0;
+        if (running && c.body?.stopRuns !== true) throw new HttpError(409, 'Replies are running in the workspace. Installing the update stops them.', 'busy');
+        d.log.info(`[${c.who}] update to ${u.latest}`);
+        d.updater!.install().catch((e) => d.log.warn('update:', (e as Error).message)); // the page follows it with GET
+        return d.updater!.get();
+      }),
       r('POST', /^\/api\/admin\/shutdown$/, 'admin', () => {
         setTimeout(() => d.shutdown(), 200);
         return { ok: true };
@@ -439,6 +478,7 @@ export class Servers {
     if (gone && ok) this.d.workspace?.note({ id, name: gone.name, kind: gone.kind ?? 'phone' }, 'device.remove', 'ok');
     for (const [res, device] of this.clients) if (device === id) res.end();
     this.d.workspace?.dropDevice(id);
+    this.d.notifier.drop(id);
     return ok;
   }
 
@@ -523,12 +563,12 @@ function whoIs(req: http.IncomingMessage, device: Device | undefined): string {
 }
 
 function publicDevice(d: Device) {
-  return { id: d.id, name: d.name, kind: d.kind ?? 'phone', hosts: !!d.hosts, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, prefs: d.push?.prefs };
+  return { id: d.id, name: d.name, kind: d.kind ?? 'phone', hosts: !!d.hosts, folders: !!d.folders, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, app: !!d.push && !d.push.subscription, prefs: d.push?.prefs };
 }
 
 function pickPrefs(p: any) {
   const out: Record<string, boolean> = {};
-  for (const k of ['problems', 'system', 'workspace']) if (typeof p?.[k] === 'boolean') out[k] = p[k];
+  for (const k of ['problems', 'system', 'workspace', 'hosts']) if (typeof p?.[k] === 'boolean') out[k] = p[k];
   return out;
 }
 

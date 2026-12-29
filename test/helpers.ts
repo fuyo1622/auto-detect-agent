@@ -37,6 +37,7 @@ export interface Reply {
   status: number;
   headers: http.IncomingHttpHeaders;
   text: string;
+  raw: Buffer;
   json: any;
 }
 
@@ -55,17 +56,18 @@ export function request(
       headers['Content-Length'] = Buffer.byteLength(payload);
     }
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers, setHost: false, agent: false }, (res) => {
-      let text = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => (text += c));
+      const chunks: Buffer[] = [];
+      res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const text = raw.toString('utf8');
         let json: any;
         try {
           json = JSON.parse(text);
         } catch {
           json = undefined;
         }
-        resolve({ status: res.statusCode ?? 0, headers: res.headers, text, json });
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, text, raw, json });
       });
     });
     req.on('error', reject);

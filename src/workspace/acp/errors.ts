@@ -32,8 +32,8 @@ export function toAcpError(e: unknown, method?: string): AcpError {
     if (code === -32000) return new AcpError('auth', text || 'Authentication required', code);
     if (code === -32002) return new AcpError('session_not_found', text, code);
     if (code === -32601) return new AcpError('unsupported', method ? `The agent does not support ${method}.` : text, code);
+    if (/session/i.test(text) && /(not found|failed to read|unknown|no such|does not exist|does not belong)/i.test(text)) return new AcpError('session_not_found', text, code);
     if (code === -32602) return new AcpError('invalid', text, code);
-    if (/session/i.test(text) && /(not found|failed to read|unknown|no such|does not exist)/i.test(text)) return new AcpError('session_not_found', text, code);
     return new AcpError('agent_error', text || 'The agent returned an error.', code);
   }
   return new AcpError('agent_error', cleanLine((e as Error)?.message ?? e) || 'The agent failed.');

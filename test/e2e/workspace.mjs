@@ -406,7 +406,7 @@ try {
       return true;
     })()`);
     await sleep(100);
-    await page.waitFor(`!/Uploading/.test(document.querySelector('#ws-attach-list').innerText)`, 10000);
+    await page.waitFor(`!/Uploading/.test(document.querySelector('#ws-attach-list').innerText)`, 30000);
   };
   const chips = async () => (await $text('#ws-attach-list')).replace(/\s+/g, ' ').trim();
   const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');

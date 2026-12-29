@@ -10,6 +10,7 @@ import type { Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type AskRequest, type HistoryTurn, type PermissionRequest, type RunContent, type RunResult } from './adapters/types.ts';
 import { checkGate, estimateCost, getPolicy } from './budget.ts';
+import { contextState, type ContextState } from './context.ts';
 import { unifiedDiff } from './diff.ts';
 import { fileText, kindOf, MAX_FILE_TEXT, pdfPages, readUpload, removeFile } from './files.ts';
 import { validateWorkingDir } from './folders.ts';
@@ -106,7 +107,9 @@ export class EventBus {
 }
 
 export interface NotifyPayload {
-  kind: 'approval' | 'done' | 'limit';
+  /** `host`: on another computer that this one is paired with. */
+  kind: 'approval' | 'done' | 'limit' | 'host';
+  conversationId?: string;
   title: Text;
   body: Text;
   tag: string;
@@ -306,7 +309,7 @@ export class Engine {
     const all = repo.listProfiles().filter(usable);
     const policy = getPolicy(repo);
     const order = (p: Profile) =>
-      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : p.providerId === 'antigravity' ? 2 : p.providerId === 'gemini-web' ? 4 : 3);
+      (p.isDefault ? 0 : 10) + (policy.preferSubscription && !isMetered(p.billingType) ? 0 : 5) + (p.providerId === 'codex' ? 0 : p.providerId === 'claude-code' && p.settings.allowHeadless ? 1 : p.providerId === 'antigravity' ? 2 : p.providerId === 'gemini-web' ? 5 : p.providerId === 'opencode' ? 3 : 4);
     return all.sort((a, b) => order(a) - order(b))[0];
   }
 
@@ -483,16 +486,19 @@ export class Engine {
     return this.d.repo.addMessage({ conversationId: conv.id, role: 'user', content: [{ type: 'text', text }, ...files], status: 'complete', profileId: profile.id, providerId: profile.providerId });
   }
 
-  private attached(conv: Conversation, ids: string[] = []): FileBlock[] {
+  private attached(conv: Conversation | undefined, ids: string[] = []): FileBlock[] {
     return ids.slice(0, 8).map((id) => {
       const a = this.d.repo.getAttachment(String(id));
-      if (!a || (a.conversationId && a.conversationId !== conv.id)) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
+      if (!a || (a.conversationId && a.conversationId !== conv?.id)) throw new WorkspaceError(400, 'bad_attachment', 'An attachment is missing. Attach it again.');
       return kindOf(a.mime) === 'image' ? { type: 'image', attachmentId: a.id, mime: a.mime, name: a.name } : { type: 'attachment', attachmentId: a.id, mime: a.mime, name: a.name, size: a.size };
     });
   }
 
-  /** A message the way this provider takes it. `old`: it was sent before, so a file that is gone is only named. */
-  private async contentFor(blocks: ContentBlock[], text: string, profile: Profile, caps: Capabilities, old = false): Promise<Prepared> {
+  /**
+   * A message the way this provider takes it. `old`: it was sent before, so a file that is gone is only named.
+   * `first`: how many pictures the turn has before these.
+   */
+  private async contentFor(blocks: ContentBlock[], text: string, profile: Profile, caps: Capabilities, old = false, first = 0): Promise<Prepared> {
     const out: Prepared = { text, images: [], documents: [], notes: [] };
     const parts: string[] = [];
     let chars = 0;
@@ -515,10 +521,10 @@ export class Engine {
       } else if (caps.pdf === 'native') out.documents.push({ path: a.path, mime: a.mime, name });
       else if (caps.pdf === 'pages' && this.d.pdfScript) {
         const { images, pages } = await pdfPages(a.path, this.d.pdfScript);
-        const from = out.images.length + 1;
+        const from = first + out.images.length + 1;
         out.images.push(...images.map((p) => ({ path: p, mime: 'image/jpeg' })));
         const cut = images.length < pages;
-        parts.push(`Attached PDF “${name}” (${pages} page${pages === 1 ? '' : 's'}): ${images.length === 1 ? `picture ${from} shows` : `pictures ${from} to ${out.images.length} show`} ${cut ? `the first ${images.length}` : images.length === 1 ? 'it' : 'them, in order'}.`);
+        parts.push(`Attached PDF “${name}” (${pages} page${pages === 1 ? '' : 's'}): ${images.length === 1 ? `picture ${from} shows` : `pictures ${from} to ${first + out.images.length} show`} ${cut ? `the first ${images.length}` : images.length === 1 ? 'it' : 'them, in order'}.`);
         if (cut && !old) out.notes.push(`“${name}” has ${pages} pages. ${profile.displayName} gets a PDF as pictures of its pages, and only the first ${images.length} were sent.`);
       } else throw new WorkspaceError(400, 'no_pdf', `${profile.displayName} can’t take PDFs here.`);
     }
@@ -900,6 +906,13 @@ export class Engine {
     return msg;
   }
 
+  /** The first turn of a session, with what was carried over: the text, and the files that came along with it. */
+  private async withSeed<T extends RunContent>(session: AgentSession, turn: T, profile: Profile, caps: Capabilities): Promise<T> {
+    const event = this.d.repo.listMessages(session.conversationId).find((m) => m.seq === session.startSeq && isHandoff(m));
+    const files = await this.contentFor(event?.content ?? [], session.seedContext ?? '', profile, caps, true, turn.images.length);
+    return { ...turn, text: `${HANDOFF_HEADER}${files.text}\n\n---\n\n${turn.text}`, images: [...turn.images, ...files.images], documents: [...turn.documents, ...files.documents] };
+  }
+
   private async execute(run: ActiveRun, conv: Conversation, adapter: AgentAdapter, content: Prepared, userSeq: number): Promise<void> {
     const { repo } = this.d;
     const { text } = content;
@@ -933,11 +946,11 @@ export class Engine {
           documents = [...left.documents, ...documents];
         }
         if (session.seedContext) {
-          if (history.length && history[0].role === 'user') history[0] = { ...history[0], text: HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + history[0].text };
-          else turnText = HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + text;
+          if (history.length && history[0].role === 'user') history[0] = await this.withSeed(session, history[0], run.profile, caps);
+          else ({ text: turnText, images, documents } = await this.withSeed(session, { text, images, documents }, run.profile, caps));
         }
       } else if (session.seedContext && !session.seedSent) {
-        turnText = HANDOFF_HEADER + session.seedContext + '\n\n---\n\n' + text;
+        ({ text: turnText, images, documents } = await this.withSeed(session, { text, images, documents }, run.profile, caps));
       }
 
       let cwd = conv.workingDir;
@@ -1049,7 +1062,7 @@ export class Engine {
     repo.touchConversation(run.conversationId);
     this.runs.delete(run.conversationId);
     this.bus.publish('message.updated', { conversationId: run.conversationId, message: this.d.repo.getMessage(run.msg.id) });
-    this.bus.publish('conversation.updated', { conversationId: run.conversationId, conversation: repo.getConversation(run.conversationId), sessions: repo.listSessions(run.conversationId).map(sessionView) });
+    this.bus.publish('conversation.updated', { conversationId: run.conversationId, conversation: repo.getConversation(run.conversationId), sessions: repo.listSessions(run.conversationId).map(sessionView), context: this.context(run.conversationId) ?? null });
     if (hasUsage) this.bus.publish('usage.updated', { profileId: run.profile.id });
     this.publishRuns();
 
@@ -1058,6 +1071,7 @@ export class Engine {
     if (Date.now() - run.startedAt > 20_000 && status !== 'interrupted') {
       this.d.notify?.({
         kind: 'done',
+        conversationId: run.conversationId,
         title: status === 'complete' ? 'Reply ready' : 'Reply failed',
         body: { list: [conv ? { name: conv.title } : 'Conversation', { name: run.profile.displayName }] },
         tag: `ws:${run.conversationId}`,
@@ -1170,6 +1184,7 @@ export class Engine {
         u.inputTokens = add(u.inputTokens, e.usage.inputTokens);
         u.outputTokens = add(u.outputTokens, e.usage.outputTokens);
         u.cachedTokens = add(u.cachedTokens, e.usage.cachedTokens);
+        if (e.usage.context) u.context = e.usage.context; // the last word counts, not the sum
         if (e.usage.costUsd !== undefined) {
           u.costUsd = add(u.costUsd, e.usage.costUsd);
           u.costSource = e.usage.costSource ?? 'provider';
@@ -1292,6 +1307,7 @@ export class Engine {
     this.changed(run, true);
     this.d.notify?.({
       kind: 'approval',
+      conversationId: conv.id,
       title: 'Approval needed',
       body: { list: [{ action: redactText(req.title).slice(0, 140) }, { name: conv.title }] },
       tag: `perm:${conv.id}`,
@@ -1362,6 +1378,7 @@ export class Engine {
     this.publishRuns();
     this.d.notify?.({
       kind: 'approval',
+      conversationId: run.conversationId,
       title: 'A question for you',
       body: { list: [{ name: block.questions[0].title.slice(0, 140) }, { name: this.d.repo.getConversation(run.conversationId)?.title ?? '' }] },
       tag: `ask:${run.conversationId}`,
@@ -1523,6 +1540,11 @@ export class Engine {
     return m;
   }
 
+  /** How full the context of the conversation's session is. */
+  context(conversationId: string): ContextState | undefined {
+    return contextState(this.messages(conversationId), this.d.repo.listSessions(conversationId).findLast((s) => s.status !== 'closed'));
+  }
+
   // ------------------------------------------------------------------ switching profiles (handoff)
 
   async previewSwitch(conversationId: string, toProfileId: string, strategy?: HandoffStrategy): Promise<HandoffPreview> {
@@ -1605,7 +1627,7 @@ export class Engine {
     void who;
     const out = repo.updateConversation(conversationId, { activeProfileId: to.id, model, effort })!;
     this.bus.publish('message.created', { conversationId, message: m });
-    this.bus.publish('conversation.updated', { conversationId, conversation: out });
+    this.bus.publish('conversation.updated', { conversationId, conversation: out, sessions: repo.listSessions(conversationId).map(sessionView), context: null });
     return out;
   }
 
@@ -1643,7 +1665,7 @@ export class Engine {
   }
 
   /** Starts a new conversation here from text that another computer's conversation handed over. The original stays there. */
-  receiveTransfer(input: { title: string; text: string; pins: string[]; fromHost: string; strategy: HandoffStrategy; profileId: string; mode: Mode; workingDir?: string; model?: string; confirm: boolean }, who: Who): Conversation {
+  receiveTransfer(input: { title: string; text: string; pins: string[]; attachmentIds?: string[]; fromHost: string; strategy: HandoffStrategy; profileId: string; mode: Mode; workingDir?: string; model?: string; confirm: boolean }, who: Who): Conversation {
     const { repo } = this.d;
     if (!input.confirm) throw new WorkspaceError(400, 'needs_confirm', 'Review what will be sent to the other computer, then confirm.');
     const text = input.text.trim();
@@ -1652,18 +1674,23 @@ export class Engine {
     if (!to) throw new WorkspaceError(400, 'bad_profile', 'That profile no longer exists.');
     const adapter = this.adapter(to.providerId);
     if (!adapter) throw new WorkspaceError(400, 'no_adapter', 'That provider is not available.');
+    const files = this.attached(undefined, input.attachmentIds);
+    const caps = adapter.capabilities(to);
+    if (!caps.images && files.some((b) => b.type === 'image')) throw new WorkspaceError(400, 'no_images', `${to.displayName} can’t take images here.`);
+    if (caps.pdf === 'none' && files.some((b) => kindOf(b.mime) === 'pdf')) throw new WorkspaceError(400, 'no_pdf', `${to.displayName} can’t take PDFs here.`);
     const conv = this.createConversation({ title: input.title, profileId: to.id, mode: input.mode, workingDir: input.workingDir, model: input.model }, who);
     repo.setConversationSource(conv.id, `handoff:${input.fromHost}`.slice(0, 100));
     for (const p of input.pins) repo.addPin(conv.id, p);
     repo.createSession({ conversationId: conv.id, profileId: to.id, providerId: to.providerId, workingDir: conv.workingDir, mode: conv.mode, startSeq: 1, capabilities: adapter.capabilities(to), seedContext: text });
+    repo.linkAttachments(conv.id, files.map((b) => b.attachmentId));
     const message = repo.addMessage({
       conversationId: conv.id,
       role: 'event',
       status: 'complete',
       content: [{
         type: 'handoff', strategy: input.strategy, toProfileId: to.id, fromLabel: input.fromHost, toLabel: to.displayName, newSession: true, contextChars: text.length,
-        note: `${input.strategy === 'checkpoint' ? 'A checkpoint summary' : 'The conversation text'} (${text.length.toLocaleString()} characters) from ${input.fromHost} will be sent with the next message. No files came along, and the original conversation stays there.`,
-      }],
+        note: `${input.strategy === 'checkpoint' ? 'A checkpoint summary' : 'The conversation text'} (${text.length.toLocaleString()} characters) from ${input.fromHost} will be sent with the next message. ${files.length ? 'The files below go with it, and the original conversation stays there.' : 'No files came along, and the original conversation stays there.'}`,
+      }, ...files],
       profileId: to.id,
       providerId: to.providerId,
     });

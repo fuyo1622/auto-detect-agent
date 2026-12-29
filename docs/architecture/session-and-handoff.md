@@ -82,6 +82,22 @@ Rules:
 - Nothing switches by itself. A plan limit pauses the profile and tells the user. It never moves the
   conversation to another account or provider (no automatic account rotation).
 
+## Long conversations
+
+Every message makes the model read the whole conversation again. `src/workspace/context.ts` keeps track of how much that
+is: the provider's own number where it reports one (Codex, Claude Code, Antigravity, opencode, Ollama, the APIs), else an
+estimate from the text. The side panel shows it. From 70% of the model's context, 200,000 tokens, or 100,000 where the
+size isn't known, a note above the message box suggests a new session:
+
+| Text for the new session | Made by |
+|---|---|
+| Key points | the checkpoint below, on this PC, without a model |
+| Recent conversation | the `replay` text above |
+| Summary by the model | one more reply in the old session, only when the user asks for it |
+
+It is the switch above to the same profile: the text is shown, can be edited, and goes along with the next message. The
+conversation keeps all its messages. **Not now** hides the note until the conversation has grown by another quarter.
+
 ## Task checkpoints
 
 Agent-mode conversations have a **task** (its objective is the first message). After each agent turn that finished,
@@ -121,6 +137,8 @@ nothing and sends nothing anywhere.
 | Codex | `read-only` sandbox | `workspace-write` limited to the folder, no network |
 | Claude Code | no tools, no MCP servers | its tools, with approvals through the workspace |
 | Antigravity | an agent without tools, plus deny rules | asks for everything; reads inside the folder are allowed by the workspace |
+| opencode | an agent without tools (not answered by its free models) | asks for everything; reads inside the folder are allowed by the workspace. Changing the mode starts a new session with the text |
+| Ollama, APIs | text only | not available |
 
 Moving a conversation from chat to agent keeps it: same conversation, same provider session, the history stays. It
 needs the folder and an explicit confirmation (`confirm: true`), and a notice in the conversation records the change.
@@ -133,13 +151,13 @@ process start), so the next turn already runs with the new permissions. Moving b
 
 1. Pick the computer, the profile there, the mode and, for agent mode, a folder that computer already knows.
 2. The dialog shows exactly the text that will go: the recent conversation or the checkpoint, with pins and limits. It
-   can be edited.
+   can be edited. Below it are the attached files; the ticked ones (up to 8) go along if the profile there can read them.
 3. After the tick, a **new** conversation starts there. It is marked "Moved here", and the text goes to the agent with
    your first message.
 4. The original stays as it was.
 
-Not sent: logins, tokens, API keys, cookies, files, uncommitted changes, environment variables, running programs, and
-attached files. If the work depends on uncommitted changes, commit and push them yourself first.
+Not sent: logins, tokens, API keys, cookies, the project's files, uncommitted changes, environment variables and running
+programs. If the work depends on uncommitted changes, commit and push them yourself first.
 
 ## Permissions
 

@@ -2,6 +2,7 @@
 // Tokens stay here (sealed on disk, in memory while used); browsers only ever talk to this host.
 import crypto from 'node:crypto';
 import os from 'node:os';
+import { readText, type Text } from '../i18n.ts';
 import type { Logger } from '../log.ts';
 import type { Repo } from '../workspace/repo.ts';
 import type { SecretStore } from '../workspace/secrets.ts';
@@ -19,6 +20,8 @@ export interface HostManagerDeps {
   version: string;
   publish: (type: string, data: Record<string, unknown>, bytes?: number) => void;
   timings?: Partial<HostTimings>;
+  /** Something on another computer waits for the user, or is done. */
+  notify?: (p: { kind: 'host'; title: Text; body: Text; tag: string; url: string }) => void;
 }
 
 /** What a remote host last said about its agents and sessions. Memory only: gone with the host or a restart. */
@@ -46,7 +49,12 @@ export interface PublicHost {
 }
 
 /** What this version lets a paired computer do. Shown for information; the allowlist is what decides. */
-export const HOST_CAPABILITIES = ['workspace', 'events', 'approvals', 'diff', 'transfer', 'pins', 'requests', 'launch'];
+export const HOST_CAPABILITIES = ['workspace', 'events', 'approvals', 'diff', 'transfer', 'pins', 'requests', 'launch', 'transfer-files', 'add-folders'];
+
+/** At most this many pushes per computer in ten minutes: a broken one must not use up what this PC may send. */
+const PUSH_MAX = 10;
+const PUSH_WINDOW = 10 * 60_000;
+const CONVERSATION = /^[0-9a-f-]{36}$/;
 
 const SAFE_TYPES = /^(application\/(json|pdf)|text\/(markdown|plain)|image\/(png|jpeg|gif|webp))\b/;
 
@@ -55,6 +63,9 @@ export class HostManager {
   private readonly timings: HostTimings;
   private readonly links = new Map<string, HostLink>();
   private readonly overviews = new Map<string, Overview>();
+  /** Per host: the conversations that wait for the user, and when something was pushed for it. */
+  private readonly waiting = new Map<string, Set<string>>();
+  private readonly pushed = new Map<string, number[]>();
   private closed = false;
 
   constructor(d: HostManagerDeps) {
@@ -105,7 +116,10 @@ export class HostManager {
         });
       },
       onEvent: (event, bytes) => {
-        if (this.links.get(h.id) === link && event.type !== 'remote' && !String(event.type).startsWith('hosts.')) this.d.publish('remote', { hostId: h.id, event }, bytes);
+        if (this.links.get(h.id) !== link || event.type === 'remote' || String(event.type).startsWith('hosts.')) return;
+        if (event.type === 'runs.updated' && Array.isArray(event.runs)) this.waiting.set(h.id, new Set(event.runs.filter((r: any) => Number(r?.waiting) > 0).map((r: any) => String(r.conversationId))));
+        if (event.type === 'attention') this.attention(h.id, event);
+        else this.d.publish('remote', { hostId: h.id, event }, bytes);
       },
       onReset: () => {
         if (this.links.get(h.id) === link) this.d.publish('remote.reset', { hostId: h.id });
@@ -122,6 +136,27 @@ export class HostManager {
     });
     this.links.set(h.id, link);
     link.start();
+  }
+
+  /**
+   * Pushes to the phones that may use this host. After a broken connection its events arrive late, so an approval is
+   * only pushed if it still waits once the events after it are in.
+   */
+  private attention(id: string, e: { kind?: unknown; conversationId?: unknown; title?: unknown; body?: unknown }): void {
+    const conv = String(e.conversationId);
+    const title = readText(e.title);
+    const body = readText(e.body);
+    if (!CONVERSATION.test(conv) || !title || !body) return;
+    const push = () => {
+      const h = this.closed ? undefined : this.d.repo.getHost(id);
+      if (!h || (e.kind !== 'done' && !this.waiting.get(id)?.has(conv))) return;
+      const recent = (this.pushed.get(id) ?? []).filter((t) => Date.now() - t < PUSH_WINDOW);
+      if (recent.length >= PUSH_MAX) return;
+      this.pushed.set(id, [...recent, Date.now()]);
+      this.d.notify?.({ kind: 'host', title: { list: [title, { name: h.displayName }] }, body, tag: `host:${id}:${conv}`, url: `/#h=${id}&c=${conv}` });
+    };
+    if (e.kind === 'done') push();
+    else setTimeout(push, this.timings.hold).unref();
   }
 
   /** The key that proves who this PC is could not be read or made; the page then shows no pairing code. */
@@ -268,6 +303,8 @@ export class HostManager {
     }
     this.d.secrets.remove(h.credentialRef);
     this.overviews.delete(id);
+    this.waiting.delete(id);
+    this.pushed.delete(id);
     this.d.repo.deleteHost(id);
     this.d.log.info(`removed the host ${h.displayName}${revokedThere ? '' : ' (its access could not be given back: remove this PC there too)'}`);
     this.changed();
@@ -303,7 +340,7 @@ export class HostManager {
    * Passes one allowed operation to a host. A change carries its request id, so it can't run twice there; when the
    * answer gets lost, the host is asked what became of it instead of sending it again.
    */
-  async forward(id: string, req: { method: string; path: string; search: string; body?: Buffer | string; type?: string; requestId?: string; actor: string }): Promise<HostReply> {
+  async forward(id: string, req: { method: string; path: string; search: string; body?: Buffer | string; type?: string; requestId?: string; actor: string; phone?: boolean }): Promise<HostReply> {
     const h = this.remote(id);
     const op = remoteOp(req.method, req.path);
     if (!op || op.link) throw new HostError(403, 'not_remote', 'That can only be done on the computer itself.');
@@ -313,7 +350,7 @@ export class HostManager {
     const token = await this.d.secrets.get(h.credentialRef);
     if (!token) throw new HostError(409, 'host_unauthorized', `The saved access to ${h.displayName} could not be read. Pair it again.`);
     const requestId = req.requestId ?? crypto.randomUUID();
-    const headers: Record<string, string> = { 'X-Agent-Actor': encodeURIComponent(req.actor.slice(0, 60)), ...(op.write ? { 'X-Request-Id': requestId } : {}) };
+    const headers: Record<string, string> = { 'X-Agent-Actor': encodeURIComponent(req.actor.slice(0, 60)), ...(req.phone ? { 'X-Agent-Phone': '1' } : {}), ...(op.write ? { 'X-Request-Id': requestId } : {}) };
     let r: HostReply;
     try {
       r = await call(h.endpoint!, req.method, req.path + req.search, { token, body: req.method === 'GET' ? undefined : (req.body ?? '{}'), type: req.type, headers, timeoutMs: this.timings.request });

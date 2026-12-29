@@ -1,6 +1,6 @@
 {
   "name": "auto-detect-agent",
-  "version": "0.10.8",
+  "version": "0.10.9",
   "private": true,
   "description": "Keeps Claude Code Remote Control reachable from your iPhone: finds sessions on this PC, reconnects them, and alerts you.",
   "type": "module",
@@ -26,9 +26,16 @@
     "e2e:workspace:exe": "node test/e2e/workspace.mjs --exe",
     "e2e:hosts": "node test/e2e/hosts.mjs",
     "e2e:hosts:exe": "node test/e2e/hosts.mjs --exe",
+    "e2e:providers": "node test/e2e/providers.mjs",
+    "e2e:providers:exe": "node test/e2e/providers.mjs --exe",
+    "e2e:update": "node test/e2e/update.mjs",
+    "release": "node scripts/release.ts",
+    "android": "node scripts/android.ts",
     "e2e:window": "node test/e2e/window.mjs",
     "e2e:window:exe": "node test/e2e/window.mjs --exe",
+    "live:android": "node test/live/android.mjs",
     "live:antigravity": "node test/live/antigravity.mjs",
+    "live:opencode": "node test/live/opencode.mjs",
     "icons": "node scripts/make-icons.ts"
   },
   "dependencies": {

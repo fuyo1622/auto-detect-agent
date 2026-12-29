@@ -1,6 +1,6 @@
 // Everything one host may ask another to do. Both sides use this table: the asking host refuses to forward anything
 // else, and the asked host refuses to serve anything else to a paired computer. What is missing here is missing on
-// purpose: provider logins and keys, budgets, new folders, settings, installing or updating programs, pairing, other
+// purpose: provider logins and keys, budgets, settings, installing or updating programs, pairing, other
 // hosts, and any kind of free command.
 
 export interface RemoteOp {
@@ -65,7 +65,8 @@ export const REMOTE_OPS: RemoteOp[] = [
   { method: 'POST', pattern: /^\/api\/ws\/conversations\/transfer$/, action: 'transfer.receive', write: true },
   { method: 'POST', pattern: /^\/api\/ws\/attachments$/, action: 'attachment.add', write: true, raw: 10 * 1024 * 1024 },
   { method: 'POST', pattern: new RegExp(`^/api/ws/profiles/${ID}/resume$`), action: 'profile.resume', write: true },
-  // only folders the host already knows; see checkFolder and Actions.start
+  // Only folders the host already knows (checkFolder, Actions.start). A project may be a new folder if the host's own
+  // user has allowed that computer to add folders.
   { method: 'POST', pattern: /^\/api\/ws\/projects$/, action: 'project.add', write: true },
   { method: 'POST', pattern: /^\/api\/launch$/, action: 'agent.start', write: true },
 ];

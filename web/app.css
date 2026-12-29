@@ -275,6 +275,8 @@ main { padding: 4px var(--gutter) calc(var(--tabbar) + env(safe-area-inset-botto
 }
 .pair input.code { font-size: 30px; letter-spacing: 0.3em; text-align: center; font-variant-numeric: tabular-nums; }
 .pair .error { color: var(--danger); min-height: 1.4em; margin: 0; text-align: center; }
+.pair-app { margin-top: 24px; }
+.pair-app .row { justify-content: center; }
 .steps { text-align: left; background: var(--card); border-radius: var(--radius); padding: 14px 14px 14px 36px; box-shadow: var(--shadow); margin: 20px 0; }
 .steps li { margin: 6px 0; }
 .code-big { font-size: 38px; font-weight: 700; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; margin: 8px 0 0; }

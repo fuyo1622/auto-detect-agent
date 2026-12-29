@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isSea } from 'node:sea';
 import { fileURLToPath } from 'node:url';
+import { UPDATE_KEYS } from './update-keys.ts';
 import { readJsonFile } from './util.ts';
 import type { AgentId, Settings } from './types.ts';
 
@@ -45,10 +46,12 @@ export interface Config {
   agentRefreshMinutes: number;
   /** Per agent: `command` = path to its program (default: found automatically), `enabled: false` hides it. */
   agents: Partial<Record<AgentId, { command?: string; enabled?: boolean }>>;
-  /** Look up whether newer versions of the agents exist (asks `updateRegistry` for a version number, nothing else). */
+  /** Look up whether newer versions of the agents (asks `updateRegistry`) and of Agent Monitor (`selfUpdate`) exist. Sends nothing else. */
   checkUpdates: boolean;
   /** The npm registry that is asked. */
   updateRegistry: string;
+  /** Where Agent Monitor's own newest version is announced, and the public keys that may sign it. No key: it doesn't look. */
+  selfUpdate: { feed: string; keys: string[] };
   /** HTTPS port on the tailnet for opencode's web app (Agent Monitor itself uses 443). */
   opencodePhonePort: number;
   /** Offer the Gemini web app in the workspace. Off: every question and answer has to be copied by hand. */
@@ -93,6 +96,7 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   agents: {},
   checkUpdates: true,
   updateRegistry: 'https://registry.npmjs.org',
+  selfUpdate: { feed: 'https://github.com/fuyo1622/auto-detect-agent/releases/latest/download/update.json', keys: UPDATE_KEYS },
   opencodePhonePort: 8443,
   geminiWeb: false,
 };
@@ -124,6 +128,7 @@ export function loadConfig(file = path.resolve(HOME, process.env.AGENT_MONITOR_C
     ...user,
     defaults: { keepAwake: defaults.keepAwake, autoReconnect: defaults.autoReconnect, startTailscale: defaults.startTailscale },
     agents: { ...(user.agents ?? {}) },
+    selfUpdate: { ...DEFAULTS.selfUpdate, ...(user.selfUpdate ?? {}) },
     // Relative paths in config.json are relative to the project folder (or the AgentMonitor folder when packaged).
     paths: Object.fromEntries(Object.entries({ ...defaultPaths, ...(user.paths ?? {}) }).map(([k, v]) => [k, v && path.resolve(HOME, v)])) as Config['paths'],
   };

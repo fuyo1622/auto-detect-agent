@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { after, beforeEach, test } from 'node:test';
 import webpush from 'web-push';
 import { loadConfig } from '../src/config.ts';
+import { readText } from '../src/i18n.ts';
 import { Notifier, problemPayload } from '../src/notify.ts';
 import type { Device } from '../src/store.ts';
 import { Store } from '../src/store.ts';
@@ -183,13 +185,13 @@ test('states that do not deserve a push are skipped', async () => {
 test('a phone that dropped its subscription (404/410) is cleaned up', async () => {
   const gone = phone('gone');
   const alive = phone('alive');
-  reply.set(gone.push!.subscription.endpoint, 410);
+  reply.set(gone.push!.subscription!.endpoint, 410);
   const r = await notifier.send('system', { title: 't', body: 'b' });
   assert.deepEqual(r, { sent: 1, failed: 1 });
   assert.equal(gone.push, undefined);
   assert.ok(alive.push);
   const flaky = phone('flaky');
-  reply.set(flaky.push!.subscription.endpoint, 500);
+  reply.set(flaky.push!.subscription!.endpoint, 500);
   await notifier.send('system', { title: 't', body: 'b' });
   assert.ok(flaky.push, 'a server error is not a reason to forget the phone');
 });
@@ -280,4 +282,48 @@ test('an agent’s always-on remote control that drops by itself is pushed; chan
   await settle();
   assert.equal(sent.length, 2);
   assert.equal(sent[1].payload.body, 'It was on and now has an error.');
+});
+
+test('what happens on other computers goes only to phones that may use them, and that left it on', async () => {
+  phone('plain');
+  phone('allowed').hosts = true;
+  phone('off', { hosts: false }).hosts = true;
+  const other = phone('desktop');
+  Object.assign(other, { hosts: true, kind: 'desktop' });
+  await notifier.send('hosts', { title: { list: ['Approval needed', { name: 'Tower' }] }, body: 'b' });
+  assert.deepEqual(sent.map((s) => [s.device, s.payload.title]), [['QF-allowed', 'Approval needed · Tower']]);
+});
+
+test('a text from another computer keeps only the known shape', () => {
+  assert.deepEqual(readText({ list: ['a', { name: 'n', extra: 1 }, { action: 'Run x' }] }), { list: ['a', { name: 'n' }, { action: 'Run x' }] });
+  assert.equal((readText('x'.repeat(5000)) as string).length, 200);
+  assert.equal(readText('a\u202eb\u0007'), 'a b ');
+  for (const bad of [undefined, null, 5, {}, { name: 5 }, { list: [5] }, { list: [{ list: [{ list: [] }] }] }]) assert.equal(readText(bad), undefined);
+});
+
+test('the Android app gets its messages over its own connection, and what it missed when it connects again', async () => {
+  const app: Device = { id: 'app', name: 'Pixel', tokenHash: 'x', createdAt: Date.now(), lastSeenAt: Date.now() };
+  store.data.devices.push(app);
+  notifier.subscribe(app, undefined);
+  const connect = (after = 0) => {
+    const res = Object.assign(new EventEmitter(), { text: '', ended: false, writeHead: () => res, write: (s: string) => ((res.text += s), true), end: () => ((res.ended = true), res.emit('close')) });
+    notifier.listen(app, res as never, after);
+    return { res, got: () => [...res.text.matchAll(/^id: (\d+)\ndata: (.*)$/gm)].map((m) => ({ id: Number(m[1]), ...JSON.parse(m[2]) })) };
+  };
+  const first = connect();
+  assert.deepEqual(await notifier.send('system', { title: 'one', body: 'b', url: '/#x' }), { sent: 1, failed: 0 });
+  assert.deepEqual(first.got().map((m) => [m.title, m.url]), [['one', '/#x']]);
+  first.res.end();
+  await notifier.send('system', { title: 'two', body: 'b' });
+  await notifier.send('system', { title: 'three\nlines', body: 'b' });
+  const second = connect(first.got()[0].id);
+  assert.deepEqual(second.got().map((m) => m.title), ['two', 'three\nlines'], 'only what it didn’t have');
+  const third = connect(second.got().at(-1)!.id);
+  assert.equal(second.res.ended, true, 'one connection per phone');
+  notifier.setPrefs(app, { system: false });
+  await notifier.send('system', { title: 'not wanted', body: 'b' });
+  assert.deepEqual(third.got(), []);
+  notifier.unsubscribe(app);
+  assert.equal(third.res.ended, true);
+  assert.equal(sent.length, 0, 'nothing went through a push service');
 });

@@ -104,11 +104,18 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [x] | Editing a sent message and answering the last one again, with the replaced part kept as an earlier version (0.10.8) | U, B, L 2026-12-28: Codex, Claude Code and Antigravity no longer knew what was replaced, and went on correctly after going back. Not live with the API providers |
 | [x] | Putting back files that an agent changed, one reply or everything since, and undoing that (0.10.8) | U, B, L 2026-12-28 with the three agents in a test folder |
 | [x] | Backing up the whole workspace and restoring it, by hand and once a day (0.10.8) | U, B, and a made-up workspace of 400 conversations and 232 MB. Not yet with a real workspace |
+| [~] | opencode in the workspace, with approvals, questions and thinking levels (0.10.9) | U, B, L 2026-12-29 with a free model of opencode 2.6.7 (25 checks). Chat mode with a model of a plan: stand-in only |
+| [~] | Ollama and Gemini API profiles (0.10.9) | U, B with stand-in servers. The real Gemini API only answered an invalid key; Ollama isn't installed here |
+| [x] | A note when a conversation gets long, and going on in a new session with key points, recent text or the model's own summary (0.10.9) | U, B; the size of the context read from real replies of Codex, Antigravity and Claude Code (L 2026-12-29) |
+| [~] | Push messages about conversations on a paired computer (0.10.9) | U, B with two installations on one PC. Not yet on a real phone |
+| [x] | Attached files go along when a conversation moves to another computer; adding a folder there after a yes (0.10.9) | U, B with two installations on one PC |
+| [~] | Agent Monitor updates itself from signed releases, and goes back when the new version doesn't start (0.10.9) | U, B, and the packaged program replacing itself with a test key. Off until there is a signing key and a release |
+| [~] | Android app (0.10.9) | The PC side and the page: U, B with a stand-in for the app. The app is built and signed; its connection code ran in plain Java against a real copy (15 checks, 2026-12-29). Not yet on a phone or an emulator |
 
 ## Still to verify (needs the user)
 
 1. Claude Code live: one agent turn with an approval.
-2. API providers live: put a key in a profile, allow API usage, send one short message (paid).
+2. API providers live: put a key in a profile, allow API usage, send one short message (paid; the Gemini API has a free tier).
 3. A second Codex or Claude Code login in an isolated profile.
 4. Two physical computers over Tailscale: pair them, send a message, answer an approval.
 5. The PWA on the iPhone: open the workspace, send a message, answer an approval from a push notification.

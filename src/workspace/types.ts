@@ -11,8 +11,8 @@ export type AuthType = 'oauth' | 'api_key' | 'external_cli' | 'web' | 'local';
 /** Who pays. `subscription`: a plan's included usage. `api_credit` / `pay_as_you_go`: metered API billing. */
 export type BillingType = 'subscription' | 'api_credit' | 'pay_as_you_go' | 'local';
 
-export type ProviderId = 'codex' | 'claude-code' | 'antigravity' | 'gemini-web' | 'openai-api' | 'anthropic-api';
-export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'antigravity', 'gemini-web', 'openai-api', 'anthropic-api'];
+export type ProviderId = 'codex' | 'claude-code' | 'antigravity' | 'opencode' | 'gemini-web' | 'ollama' | 'openai-api' | 'anthropic-api' | 'gemini-api';
+export const PROVIDER_IDS: readonly ProviderId[] = ['codex', 'claude-code', 'antigravity', 'opencode', 'gemini-web', 'ollama', 'openai-api', 'anthropic-api', 'gemini-api'];
 
 export type Mode = 'chat' | 'agent';
 
@@ -31,19 +31,24 @@ export interface ProfileSettings {
   defaultModel?: string;
   /** Extra model ids offered in the picker (API providers whose list can't be fetched). */
   models?: string[];
-  /** API profiles: metered billing must be switched on explicitly before anything is sent. */
+  /**
+   * API profiles: metered billing must be switched on explicitly before anything is sent. opencode: models that may be
+   * billed per use are offered too. Ollama: models that run in its cloud are offered too.
+   */
   apiEnabled?: boolean;
   dailyBudgetUsd?: number;
   monthlyBudgetUsd?: number;
   /** USD per million tokens, entered by the user (never guessed). Needed for estimates and budgets. */
   pricing?: Record<string, { input: number; output: number }>;
+  /** Ollama: how many tokens a model reads at a time. More needs more memory. */
+  contextTokens?: number;
   /** Claude Code: the user opted in to running their own Claude Code headless inside the workspace. */
   allowHeadless?: boolean;
   /** Anthropic API: retry declined requests on another model server-side (beta). On unless set to false. */
   serverFallback?: boolean;
   /**
    * Agent mode of the CLI providers: 'ask' (the default) asks before every command that is not known to be read-only
-   * (Codex "untrusted", Claude Code "default", Antigravity "ask" rules); 'auto' lets the agent work inside the chosen
+   * (Codex "untrusted", Claude Code "default", Antigravity and opencode "ask" rules); 'auto' lets the agent work inside the chosen
    * folder on its own and asks only to go beyond it (Codex "on-request"; Claude Code "acceptEdits" and Antigravity
    * change files there without asking, but still ask before commands).
    */
@@ -229,6 +234,8 @@ export interface TokenUsage {
   /** Cost the provider itself reported (Claude Code's total_cost_usd), or one estimated from user prices. */
   costUsd?: number;
   costSource?: 'provider' | 'estimate';
+  /** How full the model's context was after the turn, in tokens. `size`: what it can hold, where that is known. */
+  context?: { used: number; size?: number };
 }
 
 export type SessionStatus = 'idle' | 'running' | 'closed' | 'error';

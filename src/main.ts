@@ -8,7 +8,7 @@ import { AutoReconnect } from './auto.ts';
 import { KeepAwake } from './awake.ts';
 import { CLI_COMMANDS, runCliCommand } from './cli.ts';
 import { loadConfig, PACKAGED, ROOT, type Config } from './config.ts';
-import { install, isInstalledCopy, messageBox, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
+import { install, installUpdate, isInstalledCopy, messageBox, startAtSignIn, startInstalled, uninstall, unpackAssets, waitForAgent } from './install.ts';
 import { say, systemLang } from './i18n.ts';
 import { detectClaudeAppId } from './launch.ts';
 import { createLogger, type Logger } from './log.ts';
@@ -19,6 +19,7 @@ import { ProcHelper } from './proc/helper.ts';
 import { Servers } from './server.ts';
 import { Store } from './store.ts';
 import { Tailscale } from './tailscale.ts';
+import { SelfUpdater } from './update.ts';
 import { sleep } from './util.ts';
 import { VERSION } from './version.ts';
 import { closeWindow, openWindow, windowConfig, writeWindowConfig } from './window.ts';
@@ -80,9 +81,14 @@ function inOwnLanguage(cfg: Config): (text: string) => string {
 }
 
 async function installCommand(cfg: Config, which: 'install' | 'uninstall'): Promise<number> {
-  const quiet = args.includes('--quiet');
+  const update = which === 'install' && args.includes('--update'); // started by the version that downloaded this one
+  const quiet = update || args.includes('--quiet');
   const own = inOwnLanguage(cfg);
   try {
+    if (update) {
+      const log = createLogger(path.join(cfg.paths.data, 'agent.log'), false, false);
+      return (await installUpdate(cfg, (s) => log.info('update:', s))) ? 0 : 1;
+    }
     if (which === 'install') await install(cfg, (s) => console.log(own(s)), !quiet);
     else {
       let said = '';
@@ -158,11 +164,13 @@ async function runAgent(cfg: Config): Promise<void> {
       log,
       agents,
       version,
-      notify: (p) => void notifier.send('workspace', { title: p.title, body: p.body, tag: p.tag, url: p.url }),
+      notify: (p) => void notifier.send(p.kind === 'host' ? 'hosts' : 'workspace', { title: p.title, body: p.body, tag: p.tag, url: p.url }),
     });
   } catch (e) {
     log.error('the AI workspace could not start (the monitor keeps running):', e);
   }
+
+  const updater = new SelfUpdater({ cfg, log, version, installed: isInstalledCopy() });
 
   let tray: ChildProcess | undefined;
   let stopping = false;
@@ -172,6 +180,7 @@ async function runAgent(cfg: Config): Promise<void> {
     log.info(`stopping (${why})`);
     monitor.stop();
     agents.stop();
+    updater.stop();
     const closing = Promise.all([servers.close(), closeWindow(cfg)]);
     await awake.release();
     helper.stop();
@@ -197,6 +206,7 @@ async function runAgent(cfg: Config): Promise<void> {
     helperMode: () => helper.mode,
     shutdown: () => void shutdown('requested'),
     startAtSignIn: isInstalledCopy() ? (on) => startAtSignIn(on) : undefined,
+    updater,
     workspace,
   });
   try {
@@ -227,6 +237,7 @@ async function runAgent(cfg: Config): Promise<void> {
   monitor.appId = await detectClaudeAppId();
   log.info('Claude app:', monitor.appId ?? 'not installed');
   monitor.start();
+  updater.start();
   void tailscale.refresh(true).then((s) => {
     log.info('tailscale:', s.installed ? (s.serving ? s.url : s.state) : 'not installed');
     agents.start(); // opencode's phone address needs Tailscale's state

@@ -243,4 +243,6 @@ export interface NotifyPrefs {
   system: boolean;
   /** Workspace: an agent needs approval, a long reply finished, a usage limit was reached. Missing: on. */
   workspace?: boolean;
+  /** The same on the other computers this PC is paired with. Only for phones that may use them. Missing: on. */
+  hosts?: boolean;
 }

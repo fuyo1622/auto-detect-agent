@@ -3,7 +3,7 @@
 // isolated config folder of its own (a separate CODEX_HOME / CLAUDE_CONFIG_DIR with its own login).
 import fs from 'node:fs';
 import path from 'node:path';
-import { isCli, isWeb, PROVIDERS } from './providers.ts';
+import { isCli, isLocal, isWeb, PROVIDERS } from './providers.ts';
 import { newId, type Repo } from './repo.ts';
 import type { BillingType, Profile, ProfileSettings, ProviderId } from './types.ts';
 import { PROVIDER_IDS } from './types.ts';
@@ -14,10 +14,15 @@ const API_KEY_ENV: Partial<Record<ProviderId, string[]>> = {
   'claude-code': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'],
   // Antigravity takes a Gemini API key or a Google Cloud project from its environment.
   antigravity: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION'],
+  // opencode takes the keys of any provider it finds.
+  opencode: [
+    'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'XAI_API_KEY',
+    'MISTRAL_API_KEY', 'DEEPSEEK_API_KEY', 'AWS_BEARER_TOKEN_BEDROCK', 'AZURE_API_KEY', 'OPENCODE_API_KEY',
+  ],
 };
 
 /** The variable that gives a CLI another config folder, for the providers whose login can be isolated. */
-const CONFIG_DIR_ENV: Partial<Record<ProviderId, string>> = { codex: 'CODEX_HOME', 'claude-code': 'CLAUDE_CONFIG_DIR' };
+const CONFIG_DIR_ENV: Partial<Record<ProviderId, string>> = { codex: 'CODEX_HOME', 'claude-code': 'CLAUDE_CONFIG_DIR', opencode: 'XDG_DATA_HOME' };
 
 /**
  * One profile per CLI provider, using the login that CLI already has, and one per web app if those are on (`web`).
@@ -68,6 +73,7 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
   let configDir: string | undefined;
   const cli = isCli(input.providerId);
   const web = isWeb(input.providerId);
+  const local = isLocal(input.providerId);
   if (cli && input.isolated) {
     if (!def.isolatedLogin) throw new Error(def.isolationNote ?? `${def.name} profiles can’t have a login of their own.`);
     configDir = path.join(profilesDir, id);
@@ -77,7 +83,7 @@ export function createProfile(repo: Repo, profilesDir: string, input: NewProfile
     ? repo.createAccount({ providerId: input.providerId, displayName: input.accountName.trim().slice(0, 80), subscription: input.subscription?.trim().slice(0, 60) || undefined })
     : undefined;
   // API providers are always metered; CLI providers default to the plan but may be API-key logins (detected live).
-  const billing: BillingType = web ? 'subscription' : cli ? (input.billingType === 'api_credit' || input.billingType === 'pay_as_you_go' ? input.billingType : 'subscription') : (input.billingType === 'api_credit' ? 'api_credit' : 'pay_as_you_go');
+  const billing: BillingType = local ? 'local' : web ? 'subscription' : cli ? (input.billingType === 'api_credit' || input.billingType === 'pay_as_you_go' ? input.billingType : 'subscription') : (input.billingType === 'api_credit' ? 'api_credit' : 'pay_as_you_go');
   const settings: ProfileSettings = { ...(input.settings ?? {}) };
   if (!cli && !web) settings.apiEnabled = false; // metered billing is never on until the user turns it on
   return repo.createProfile({
@@ -110,7 +116,9 @@ export function prepareConfigDir(provider: ProviderId, dir: string): void {
 /** The environment a profile's CLI runs with: its own config folder, and no API keys unless it is a metered profile. */
 export function profileEnv(profile: Profile, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
-  if (profile.billingType === 'subscription') for (const k of API_KEY_ENV[profile.providerId] ?? []) delete env[k];
+  // In opencode, one sign-in can have both plan and paid models: with a yes to the paid ones, it keeps its keys.
+  const paidToo = profile.providerId === 'opencode' && profile.settings.apiEnabled;
+  if (profile.billingType === 'subscription' && !paidToo) for (const k of API_KEY_ENV[profile.providerId] ?? []) delete env[k];
   // Without an isolated folder the CLI's own setting (or default) is used untouched.
   const dirVar = CONFIG_DIR_ENV[profile.providerId];
   if (dirVar && profile.configDir) env[dirVar] = profile.configDir;

@@ -66,6 +66,7 @@ test('messages of the PC: whole, by sentence, with phrases inside', () => {
   assert.equal(pc('A budget is set for Work, so enter the price of this model (per million tokens) before using it.'), 'Work 已設定預算，使用前請先輸入這個模型的價格（每百萬 token）。');
   assert.equal(pc('Message is missing.'), '缺少訊息。');
   assert.equal(pc('Codex: usage limit reached'), 'Codex：已達用量上限');
+  assert.equal(pc('opencode (your opencode login) has used 81% of a usage window.'), 'opencode（你的 opencode 登入）已使用某個用量週期的 81%。');
   assert.equal(pc('Codex (your Codex login) has used 81% of a usage window.'), 'Codex（你的 Codex 登入）已使用某個用量週期的 81%。');
   assert.match(pc('Gemini (web) can’t take images here.'), /^Gemini（網頁）\p{Script=Han}/u);
   for (const s of ['Stopped', 'Closed', 'Working', 'Limit', 'Week', '5 hours', 'Gemini · week', 'Gemini · 5 hours', 'Opus (latest)', 'refused (wrong or old code)', 'refused (409)', 'message.send', 'whoami', 'ok', 'reconnect · Fix the bug. Then test', 'start · Claude Code · my-app', 'restart · claude-desktop', 'Subscription', 'API key', 'It was asleep for 2 h 5 min. 3 sessions running, 1 needs attention.', 'Stopped unexpectedly. Stopped while it was working', 'Agent Monitor: 2 running, 1 need attention (awake)']) pc(s);

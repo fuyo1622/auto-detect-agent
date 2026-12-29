@@ -400,10 +400,24 @@ test('phone port: push subscription, preferences, test push and unsubscribe', as
   assert.equal(noKeys.status, 400);
 
   const sub = { endpoint: 'https://web.push.apple.com/abc', keys: { p256dh: 'p', auth: 'a' } };
+  // The Android app: no push service, but a connection of its own.
+  assert.equal((await request(PHONE, 'GET', '/api/push/stream', { headers: auth })).status, 409, 'not turned on yet');
+  const app = await request(PHONE, 'POST', '/api/push/subscribe', { headers: auth, body: { app: true } });
+  assert.deepEqual([app.json.push, app.json.app, app.json.prefs.workspace], [true, true, true]);
+  assert.equal((await request(PHONE, 'GET', '/api/push/stream')).status, 401);
+  const line = await fetch(`http://127.0.0.1:${PHONE}/api/push/stream`, { headers: auth });
+  assert.equal(line.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+  const reader = line.body!.pipeThrough(new TextDecoderStream()).getReader();
+  assert.equal((await request(PHONE, 'POST', '/api/push/test', { headers: auth })).json.sent, 1);
+  let got = '';
+  while (!got.includes('data:')) got += (await reader.read()).value;
+  assert.match(got, /^id: \d+\ndata: \{"title":/m);
+  await reader.cancel();
+
   const ok = await request(PHONE, 'POST', '/api/push/subscribe', { headers: auth, body: { subscription: sub } });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.push, true);
-  assert.deepEqual(ok.json.prefs, { problems: true, system: true, workspace: true });
+  assert.deepEqual(ok.json.prefs, { problems: true, system: true, workspace: true, hosts: true });
 
   const prefs = await request(PHONE, 'PATCH', '/api/push/prefs', { headers: auth, body: { prefs: { system: false, problems: 'yes', bogus: true } } });
   assert.equal(prefs.json.prefs.system, false);

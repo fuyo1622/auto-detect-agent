@@ -5,7 +5,8 @@ the app's own window (0.8.0), Traditional Chinese (0.9.0), Claude Code's plan li
 level apart from the model (0.10.1), plan limits next to every conversation (0.10.2), every version of Claude
 Code's models (0.10.3), starting Tailscale from the app (0.10.4), the Gemini web app by hand (0.10.5, hidden by default), importing the conversations that the agents keep on this PC (0.10.6), answering
 Codex's questions (0.10.7), and PDF and text attachments, editing and answering again, putting files back, and backups
-(0.10.8).
+(0.10.8), and opencode, Ollama and the Gemini API in the workspace, a suggestion when a conversation gets long, push
+messages, files and new folders across computers, self-update and an Android app (0.10.9).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 
@@ -15,25 +16,23 @@ Nothing here is promised or dated. The state of each finished item is in [mvp-ch
 - The iPhone on a remote host, through the PC it is paired with.
 - Antigravity's official Remote Control switched on while the workspace uses Antigravity.
 - Claude Code: one agent turn with an approval (chat works).
-- OpenAI and Anthropic APIs: one short message each (needs a key and paid usage).
+- OpenAI, Anthropic and Gemini APIs: one short message each (needs a key; the first two need paid usage).
+- Ollama with a real model (needs a download of about 2.5 GB).
+- opencode in chat mode with a model of a plan (its free models work in agent mode only).
+- **The Android app** on a phone: installing, pairing, notifications in the background, attaching files and downloads.
 - Two real logins of the same program in separate profiles.
 - The workspace on a real iPhone: a message, an approval from a push notification.
 - `claude update`, `agy update` and `opencode upgrade` started from the app (only `codex update` has really been run).
 
 ## Later
 
-- **Updating Agent Monitor itself.** Needs a place to publish releases and a signed program, so an update can be
-  checked before it replaces the running copy.
-- **Push for approvals on another computer**, sent by the PC the phone is paired with.
-- **opencode in the workspace** through its ACP server, with the same client as Antigravity.
-- **Attached files** when a conversation moves to another computer.
+- **The first release.** Self-update is built and tested with a test key. It starts to work with the first published
+  version that has a real signing key; that one still has to be installed by hand.
+- **An Authenticode certificate** (paid), so that Windows doesn't warn about the first download.
 - **Backups into a folder of your choice**, such as another disk or a synced folder.
-- **Adding a folder on a paired computer** from there, after a yes on that computer.
-- **More providers:** the Gemini API (own key), Ollama and other OpenAI-compatible servers. The adapter interface and the
-  OpenAI-compatible adapter are the starting point.
-- **Questions with options from Claude Code and Antigravity**, with the card that Codex has.
+- **Questions with options from Claude Code and Antigravity**, with the card that Codex and opencode have.
 - **More languages.** One file like `web/i18n/zh-TW.js` each; the pages and the push messages take it from there.
-- **Automatic checkpoint choice** when a conversation gets long, with the same preview and consent as today.
+- **A native iPhone app.** Needs a Mac and a paid Apple developer account; the Home Screen app covers the same.
 
 ## Not planned
 

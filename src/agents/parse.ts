@@ -174,7 +174,7 @@ export function parseOpencodeAuth(text: string): { signedIn?: boolean; plan?: st
     const cols = line.trim().split(/\s{2,}/);
     if (cols.length >= 2 && /stored|oauth|api|env|active/i.test(cols[cols.length - 1])) providers.add(cols[0]);
   }
-  if (!providers.size) return /no (credentials|providers)|not (logged|signed) in/i.test(text) ? { signedIn: false } : {};
+  if (!providers.size) return /no (authenticated integrations|credentials|providers)|not (logged|signed) in/i.test(text) ? { signedIn: false } : {};
   return { signedIn: true, plan: [...providers].join(', ') };
 }
 

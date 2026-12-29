@@ -45,6 +45,11 @@ This lets A work on B. For the other direction, do the same with the roles swapp
 **On a phone:** a phone paired with A doesn't see A's other computers until you allow it on A: Computers → "Phones that
 may use the other computers through this one".
 
+Its notifications then also cover A's other computers: see below.
+
+**To add folders on B from A**, tick **May add folders of this computer** under A's name on B (Computers). Without it, A
+is told so when it tries. Drive roots, the user folder, Windows folders and the like stay refused either way.
+
 **To end it:** on B, Computers → "Computers that may work on this one" → **Remove**. A is disconnected at once. On A,
 **Remove** forgets B and gives the access back if B can be reached.
 
@@ -95,9 +100,22 @@ Any number of pages can watch one conversation. All see the same reply being wri
 answered them ("Allowed by Laptop", "iPhone via Laptop"). Stop is meant for one particular reply, so a late one can't
 hit the next.
 
+## Notifications
+
+When an agent on B needs an answer, is done after a long reply, or reached a limit, B tells A over the open connection.
+A sends a push to the phones that may use the other computers (kind **Other computers** in the phone's settings). It
+names B, and a tap opens the conversation through A.
+
+- Only the kind of news, the title and one line go along, in B's words; A translates them for the phone.
+- Something that is answered within two seconds sends nothing. At most 10 a host in 10 minutes.
+- A has to be running and connected to B. After a short break it hears what it missed, and pushes a question or approval
+  only if it still waits.
+- A phone paired with both PCs would hear everything twice: turn the kind off there.
+
 ## Moving a conversation
 
-**… → Move to another computer** starts a new conversation on the other host with text you see and can edit first. See
+**… → Move to another computer** starts a new conversation on the other host with text you see and can edit first, and
+with the attached files you tick. See
 [session-and-handoff.md](session-and-handoff.md#moving-to-another-computer).
 
 ## Versions
@@ -116,11 +134,10 @@ update** and nothing is sent. Agent Monitor 0.6.0 and older can't be controlled.
 | "Access was removed" | It was removed on B. Choose **Pair again** |
 | "Not the same computer" | B was reinstalled, or the address now belongs to another PC. If you know why, remove it and add it again |
 | B sleeps while nobody is there | On B: Monitor → Settings → **Keep the PC awake → Always** |
-| A folder is missing in the list | Only folders B already knows are offered. Use it once on B |
+| A folder is missing in the list | Only folders B already knows are offered. Use it once on B, or allow A to add folders (above) |
 
 ## Known limitations
 
-- Push notifications come from the PC a phone is paired with. Approvals on B show on A's pages, not as a push from A.
-  Pair the phone with B too if you want them.
+- Notifications about B, files with a moved conversation and adding folders need 0.10.9 or newer on both computers.
 - Starting a terminal session on B opens the terminal on B's screen.
 - Tested with two installations on one PC. Two physical computers over Tailscale have not been tried yet.

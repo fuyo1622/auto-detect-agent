@@ -16,6 +16,19 @@ export const systemLang = (): Lang => pick('auto', [Intl.DateTimeFormat().resolv
 /** A text of a push message: English to translate, a name that stays as it is, what an agent asks to do, or a list of these. */
 export type Text = string | { name: string } | { action: string } | { list: Text[] };
 
+/** A text that another computer sent: only this shape, and not endlessly long. Undefined when it is something else. */
+export function readText(v: unknown, depth = 0): Text | undefined {
+  const short = (x: unknown) => (typeof x === 'string' ? x.replace(/\p{C}/gu, ' ').slice(0, 200) : undefined);
+  if (typeof v === 'string') return short(v);
+  const o = v as { name?: unknown; action?: unknown; list?: unknown } | null;
+  if (!o || typeof o !== 'object') return undefined;
+  if (typeof o.name === 'string') return { name: short(o.name)! };
+  if (typeof o.action === 'string') return { action: short(o.action)! };
+  if (!Array.isArray(o.list) || depth > 1) return undefined;
+  const list = o.list.slice(0, 5).map((x) => readText(x, depth + 1));
+  return list.every((x) => x !== undefined) ? { list: list as Text[] } : undefined;
+}
+
 export function say(text: Text, lang?: Lang): string {
   if (typeof text === 'string') return speak(lang).fromPC(text);
   // The PC itself names the first profile of an agent like this; every other name was given by someone.

@@ -12,6 +12,7 @@ import { getAsset, getAssetKeys } from 'node:sea';
 import { HOME, PACKAGED, type Config } from './config.ts';
 import { BUILD, VERSION } from './version.ts';
 import { normPath, sleep } from './util.ts';
+import { recordUpdate, updatesDir } from './update.ts';
 import { closeWindow, openWindow } from './window.ts';
 
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
@@ -134,7 +135,7 @@ export function startInstalled(): void {
   spawn(INSTALLED_EXE, ['--background'], { detached: true, stdio: 'ignore', windowsHide: true, cwd: INSTALL_DIR }).unref();
 }
 
-// AM_PROGRAMS, AM_STARTUP and AM_APPROVED stand in for the real folders and registry key in tests.
+// AM_PROGRAMS, AM_STARTUP, AM_APPROVED and AM_UNINSTALL stand in for the real folders and registry keys in tests.
 const SHORTCUT = `
 $ErrorActionPreference = 'Stop'
 $programs = $(if ($env:AM_PROGRAMS) { $env:AM_PROGRAMS } else { [Environment]::GetFolderPath('Programs') })
@@ -175,7 +176,7 @@ $flag = (Get-ItemProperty -Path $approved -Name 'Agent Monitor.lnk' -ErrorAction
 
 const UNINSTALL_ENTRY = `
 $ErrorActionPreference = 'Stop'
-$k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentMonitor'
+$k = $(if ($env:AM_UNINSTALL) { $env:AM_UNINSTALL } else { 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentMonitor' })
 New-Item -Path $k -Force | Out-Null
 Set-ItemProperty -Path $k -Name DisplayName -Value 'Agent Monitor'
 Set-ItemProperty -Path $k -Name DisplayVersion -Value $env:AM_VERSION
@@ -214,7 +215,7 @@ export async function startAtSignIn(on?: boolean, env: Record<string, string> = 
  * Copies this exe into place, adds the Start menu shortcut and the Settings > Apps entry, and starts it. Starting at
  * sign-in stays as it was: off for a new install.
  */
-export async function install(cfg: Config, say: (s: string) => void, openPage = true): Promise<void> {
+export async function install(cfg: Config, say: (s: string) => void, openPage = true, waitMs = 30000): Promise<void> {
   if (!PACKAGED) throw new Error('Only AgentMonitor.exe can be installed. Build it with: npm run build');
   if (await stopRunning(cfg.adminPort)) say('Stopped the running Agent Monitor.');
   await closeWindow(cfg); // still open when the agent had stopped by itself
@@ -238,7 +239,7 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
   });
   say(`Installed Agent Monitor ${VERSION} in ${INSTALL_DIR}.`);
   startInstalled();
-  const running = await waitForAgent(cfg.adminPort, 30000); // by then the window is unpacked
+  const running = await waitForAgent(cfg.adminPort, waitMs); // by then the window is unpacked
   const app = fs.existsSync(cfg.paths.windowExe) ? cfg.paths.windowExe : INSTALLED_EXE;
   await writeShortcut({ AM_EXE: app, AM_DIR: path.dirname(app) });
   if (!running) throw new Error(`Agent Monitor did not start. See the log in ${path.join(HOME, 'data', 'agent.log')}`);
@@ -249,6 +250,55 @@ export async function install(cfg: Config, say: (s: string) => void, openPage = 
   if (!openPage) return;
   say('Opening Agent Monitor...');
   openWindow(cfg, '#pc');
+}
+
+/** Ends what still runs from the installed exe: a version that started but doesn't answer would keep the file in use. */
+const END_INSTALLED = `
+$ErrorActionPreference = 'Stop'
+Get-Process -Name AgentMonitor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:AM_EXE } | Stop-Process -Force
+`;
+
+const updateSteps = {
+  install: (cfg: Config, say: (s: string) => void) => install(cfg, say, false, 60000),
+  version: async (cfg: Config) => ((await fetch(`http://127.0.0.1:${cfg.adminPort}/api/whoami`).then((r) => r.json())) as { version?: string }).version,
+  stop: async (cfg: Config) => {
+    await stopRunning(cfg.adminPort);
+    await powershell(END_INSTALLED, { AM_EXE: INSTALLED_EXE });
+    await sleep(500);
+  },
+  start: async (cfg: Config) => {
+    startInstalled();
+    await waitForAgent(cfg.adminPort, 60000);
+  },
+  open: (cfg: Config) => openWindow(cfg),
+};
+
+/**
+ * What a downloaded update does: it takes the installed copy's place, like a copy started by hand. If it can't, or
+ * doesn't run afterwards, the version from before is put back. What happened is left for whichever runs in the end.
+ */
+export async function installUpdate(cfg: Config, say: (s: string) => void, steps: Partial<typeof updateSteps> = {}, target = INSTALLED_EXE, dir = updatesDir()): Promise<boolean> {
+  const s = { ...updateSteps, ...steps };
+  const previous = path.join(dir, 'previous.exe');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(target, previous);
+  try {
+    await s.install(cfg, say);
+    const runs = await s.version(cfg);
+    if (runs !== VERSION) throw new Error('Agent Monitor did not start.');
+    recordUpdate(dir, { version: VERSION, ok: true, at: Date.now() });
+    s.open(cfg);
+    return true;
+  } catch (e) {
+    say((e as Error).message);
+    // Written first: the version from before reads it when it starts.
+    recordUpdate(dir, { version: VERSION, ok: false, at: Date.now(), error: `Version ${VERSION} didn’t start on this PC, so the version from before was put back.` });
+    await s.stop(cfg).catch(() => {});
+    if (!fs.readFileSync(target).equals(fs.readFileSync(previous))) fs.copyFileSync(previous, target);
+    await s.start(cfg);
+    s.open(cfg);
+    return false;
+  }
 }
 
 /** Removes the program, shortcuts, Settings > Apps entry and the phone address. Keeps paired phones unless purge. */

@@ -8,6 +8,8 @@ import type { LocalList } from './local.ts';
 
 export interface ModelInfo extends ModelOption {
   images?: boolean;
+  /** How many tokens it can read at a time. */
+  contextTokens?: number;
 }
 
 export interface AccountStatus {

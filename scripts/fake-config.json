@@ -17,6 +17,9 @@
     },
     "antigravity": {
       "command": "test/fixtures/fake-agy.mjs"
+    },
+    "opencode": {
+      "command": "test/fixtures/fake-opencode.mjs"
     }
   }
 }

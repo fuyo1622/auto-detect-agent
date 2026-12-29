@@ -32,7 +32,7 @@ cfg.paths.data = path.join(dir, 'data');
 cfg.paths.claudeHome = path.join(dir, 'claude-home');
 cfg.paths.agyHome = path.join(dir, 'gemini', 'antigravity-cli');
 fs.mkdirSync(cfg.paths.data, { recursive: true });
-cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') }, antigravity: { command: path.join(FIXTURES, 'fake-agy.mjs') } };
+cfg.agents = { codex: { command: path.join(FIXTURES, 'fake-codex.mjs') }, claude: { command: path.join(FIXTURES, 'fake-claude.mjs') }, antigravity: { command: path.join(FIXTURES, 'fake-agy.mjs') }, opencode: { command: path.join(FIXTURES, 'fake-opencode.mjs') } };
 const log = memoryLog();
 const store = new Store(path.join(dir, 'state.json'), cfg.defaults);
 const notifier = new Notifier(cfg, store, log);
@@ -144,7 +144,7 @@ test('bootstrap: the PC sees admin rights; a paired phone does not; an unpaired 
   const a = await admin('GET', '/api/ws/bootstrap');
   assert.equal(a.status, 200);
   assert.equal(a.json.admin, true);
-  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex', 'gemini-web']);
+  assert.deepEqual(a.json.profiles.map((p: any) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex', 'gemini-web', 'opencode']);
   const p = await phone('GET', '/api/ws/bootstrap');
   assert.equal(p.status, 200);
   assert.equal(p.json.admin, false);
@@ -158,7 +158,7 @@ test('Gemini web is hidden unless the config turns it on, also with a profile fr
   try {
     for (const ask of [admin, phone]) {
       const boot = (await ask('GET', '/api/ws/bootstrap')).json;
-      assert.ok(boot.profiles.length === 3 && !JSON.stringify([boot.profiles, boot.providers]).includes('gemini-web'));
+      assert.ok(boot.profiles.length === 4 && !JSON.stringify([boot.profiles, boot.providers]).includes('gemini-web'));
       assert.ok(!(await ask('GET', '/api/ws/profiles')).text.includes('gemini-web'));
       assert.ok(!(await ask('GET', '/api/ws/usage')).text.includes(gemini.id));
     }
@@ -166,7 +166,7 @@ test('Gemini web is hidden unless the config turns it on, also with a profile fr
     assert.deepEqual([add.status, /Unknown provider/.test(add.text)], [400, true]);
     // A fresh installation doesn't get the profile either, and nothing can be sent with it.
     const other = new Workspace({ cfg, log, agents: { exe: () => undefined, folders: () => [] } as never, dbFile: path.join(dir, 'no-gemini.db') });
-    assert.deepEqual(other.repo.listProfiles().map((p) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex']);
+    assert.deepEqual(other.repo.listProfiles().map((p) => p.providerId).sort(), ['antigravity', 'claude-code', 'codex', 'opencode']);
     assert.equal(other.engine.adapter('gemini-web'), undefined);
     await other.close();
   } finally {
@@ -668,6 +668,83 @@ test('Antigravity: chat, then agent mode with an approval from the phone, a diff
   assert.deepEqual((await phone('GET', `/api/ws/profiles/${p.id}/models`)).json.models.map((m: any) => m.id), ['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator']);
 });
 
+test('opencode: chat, then agent mode with an approval from the phone, and a question with answers', async () => {
+  const p = await profileOf('opencode');
+  assert.deepEqual([p.billingType, p.metered, p.status.signedIn], ['subscription', false, true]);
+  assert.equal((await admin('PATCH', `/api/ws/profiles/${p.id}`, { settings: { apiEnabled: true } })).json.code, 'needs_confirm', 'models that may be billed need a yes');
+  const { models } = (await phone('GET', `/api/ws/profiles/${p.id}/models`)).json;
+  const model = models.find((m: any) => m.isDefault).id;
+
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: p.id, mode: 'agent', workingDir: project, model })).json;
+  assert.equal(c.mode, 'agent', JSON.stringify(c));
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'please edit' });
+  const perm = await pendingPermission(c.id);
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/permissions/${encodeURIComponent(perm.id)}`, { decision: 'allow' })).status, 200);
+  const done = await settled(c.id);
+  assert.equal(done.messages.at(-1).status, 'complete');
+  assert.equal(done.messages.at(-1).content.find((b: any) => b.type === 'permission').by, 'Test iPhone');
+  assert.deepEqual([done.context.used > 0, done.context.size, done.context.long], [true, 200000, false]);
+});
+
+test('Ollama: a profile without a key or a budget, answered by the program on this PC', async (t) => {
+  const seen: any[] = [];
+  const { fakeServer } = await import('./api-server.ts');
+  const srv = await fakeServer((req, res) => {
+    const json = (b: unknown) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(b));
+    if (req.url === '/api/version') return json({ version: '0.20.1' });
+    if (req.url === '/api/tags') return json({ models: [{ name: 'tiny:1b', model: 'tiny:1b', digest: 'a' }] });
+    if (req.url === '/api/show') return json({ capabilities: ['completion'] });
+    if (req.url === '/api/ps') return json({ models: [{ model: 'tiny:1b', context_length: 4096 }] });
+    seen.push(req.body);
+    res.writeHead(200).end(`${JSON.stringify({ message: { content: 'From this PC' }, done: false })}\n${JSON.stringify({ message: { content: '' }, done: true, done_reason: 'stop', prompt_eval_count: 3000, eval_count: 4 })}\n`);
+  });
+  t.after(srv.close);
+  const made = await admin('POST', '/api/ws/profiles', { providerId: 'ollama', displayName: 'On this PC', settings: { baseUrl: srv.url, contextTokens: 4096 } });
+  assert.equal(made.status, 200, made.text);
+  const p = made.json;
+  assert.deepEqual([p.metered, p.billingType, p.billingLabel], [false, 'local', 'Local']);
+  assert.equal((await admin('PATCH', `/api/ws/profiles/${p.id}`, { settings: { apiEnabled: true } })).json.code, 'needs_confirm', 'cloud models need a yes');
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: p.id })).json;
+  await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'Hi' });
+  const v = await settled(c.id);
+  assert.equal(lastText(v), 'From this PC');
+  assert.deepEqual(v.context, { used: 3004, size: 4096, long: true });
+  assert.deepEqual([seen[0].model, seen[0].options], ['tiny:1b', { num_ctx: 4096 }]);
+  const u = (await admin('GET', '/api/ws/usage')).json.profiles.find((x: any) => x.profileId === p.id);
+  assert.deepEqual([u.billingType, u.metered, u.today.inputTokens], ['local', false, 3000]);
+  await admin('DELETE', `/api/ws/profiles/${p.id}`);
+});
+
+// ---------------------------------------------------------------- long conversations
+
+test('a long conversation is noticed, and goes on in a new session of the same profile with the text the user saw', async () => {
+  const codex = await profileOf('codex');
+  const c = (await phone('POST', '/api/ws/conversations', { profileId: codex.id })).json;
+  const say = async (text: string) => {
+    await phone('POST', `/api/ws/conversations/${c.id}/messages`, { text });
+    return settled(c.id);
+  };
+  assert.deepEqual((await say('Never use tabs.')).context, { used: 120, size: 200000, long: false });
+  const full = await say('now fill-up');
+  assert.deepEqual(full.context, { used: 150020, size: 200000, long: true });
+  const before = full.sessions.at(-1);
+
+  const pv = (await phone('POST', `/api/ws/conversations/${c.id}/handoff/preview`, { toProfileId: codex.id, strategy: 'checkpoint' })).json;
+  assert.deepEqual([pv.strategy, pv.crossProvider, pv.crossAccount], ['checkpoint', false, false]);
+  assert.match(pv.text, /Never use tabs/);
+  const go = { toProfileId: codex.id, strategy: 'checkpoint', text: 'KEY POINTS' };
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/handoff`, go)).json.code, 'needs_confirm');
+  assert.equal((await phone('POST', `/api/ws/conversations/${c.id}/handoff`, { ...go, confirm: true })).status, 200);
+  const fresh = (await phone('GET', `/api/ws/conversations/${c.id}`)).json;
+  assert.equal(fresh.context, undefined);
+  assert.equal(fresh.sessions.filter((s: any) => s.status !== 'closed').length, 1);
+  const next = await say('and now?');
+  assert.notEqual(next.sessions.at(-1).nativeSessionId, before.nativeSessionId);
+  assert.deepEqual(next.context, { used: 120, size: 200000, long: false });
+  const chars = Number(/got (\d+) chars/.exec(lastText(next))![1]);
+  assert.ok(chars > 'KEY POINTSand now?'.length && chars < 1000, 'the text went along, and nothing else');
+});
+
 // ---------------------------------------------------------------- model and thinking level
 
 test('the versions of Claude Code’s models are offered, and one can be chosen and given up again', async () => {
@@ -834,7 +911,7 @@ test('import from this PC: lists what the agents keep, without the workspace’s
   const before = [contents(cfg.paths.claudeHome), contents(cfg.paths.agyHome)];
   const list = await local();
   const of = (id: string) => list.find((s) => s.providerId === id)!;
-  assert.deepEqual(list.map((s) => [s.providerId, s.problem]).sort(), [['antigravity', undefined], ['claude-code', undefined], ['codex', undefined]]);
+  assert.deepEqual(list.map((s) => [s.providerId, s.problem]).sort(), [['antigravity', undefined], ['claude-code', undefined], ['codex', undefined], ['opencode', undefined]]);
   // Not the workspace's own thread, nor one that is a part of another.
   assert.deepEqual(of('codex').conversations.map((c) => [c.title, c.folder]), [['Fix the login page', project], ['Which index does this query need?', 'Z:\\no\\such\\folder'], ['Morning check', process.cwd()]]);
   assert.deepEqual(of('claude-code').conversations.map((c) => c.title), ['Dark theme and print view', 'What does this regex do?']);

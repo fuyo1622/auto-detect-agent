@@ -16,8 +16,10 @@ export interface HostTimings {
   poll: number;
   /** Pause after problems that only the user can solve. */
   blocked: number;
+  /** An approval that is asked for on the host is pushed to the phones if it still waits after this long. */
+  hold: number;
 }
-export const HOST_TIMINGS: HostTimings = { request: 60_000, silence: 40_000, retryMin: 1000, retryMax: 60_000, poll: 15_000, blocked: 5 * 60_000 };
+export const HOST_TIMINGS: HostTimings = { request: 60_000, silence: 40_000, retryMin: 1000, retryMax: 60_000, poll: 15_000, blocked: 5 * 60_000, hold: 2000 };
 
 export interface HostReply {
   status: number;

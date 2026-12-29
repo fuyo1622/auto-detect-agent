@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="setup_title">連線到你的電腦</string>
+  <string name="setup_text">在電腦上開啟 Agent Monitor，選「配對手機」。用相機掃描 QR code，再點「用 App 開啟」，或輸入那裡顯示的網址。電腦和手機都要開啟 Tailscale。</string>
+  <string name="setup_open">開啟</string>
+  <string name="setup_bad">網址必須以 https:// 開頭</string>
+  <string name="other_title">要使用這台電腦嗎？</string>
+  <string name="other_text">%1$s\n\n確定是你自己的電腦才繼續：App 會顯示它的頁面，並接收它的通知。</string>
+  <string name="yes">使用</string>
+  <string name="no">取消</string>
+  <string name="unreachable">連不到你的電腦。請確認電腦已開機，且這支手機的 Tailscale 已連線。</string>
+  <string name="retry">再試一次</string>
+  <string name="change">換一個網址</string>
+  <string name="saved">已存到「下載」：%1$s</string>
+  <string name="not_saved">無法儲存檔案。</string>
+  <string name="channel_messages">電腦傳來的訊息</string>
+  <string name="channel_connection">與電腦的連線</string>
+  <string name="listening">正在接收電腦的訊息</string>
+  <string name="waiting">目前連不到你的電腦</string>
+</resources>

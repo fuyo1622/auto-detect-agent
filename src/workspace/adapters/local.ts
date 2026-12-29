@@ -1,4 +1,4 @@
-// Conversations the agents themselves keep on this PC (Codex threads, Claude Code and Antigravity sessions), which can
+// Conversations the agents themselves keep on this PC (Codex threads; Claude Code, Antigravity and opencode sessions), which can
 // be copied into the workspace. The agent's own conversation is only read; continuing one continues a copy of it.
 import type { ImportedMessage } from '../importers.ts';
 
@@ -16,15 +16,17 @@ export interface LocalList {
   conversations: LocalConversation[];
   /** There are older ones that are not listed. */
   more?: boolean;
+  /** The agent isn't on this PC, so there is nothing to show about it. */
+  absent?: boolean;
 }
 
 /** At most this many per login are listed. */
 export const LOCAL_LIMIT = 500;
 
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const ID = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|ses_[0-9a-z]{16,40})$/i;
 
-/** All three agents use UUIDs. Ids become part of a file name, so nothing else is accepted. */
-export const isNativeId = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
+/** The agents use UUIDs, and opencode ids like ses_d40b7951…. Ids become part of a file name, so nothing else is accepted. */
+export const isNativeId = (v: unknown): v is string => typeof v === 'string' && ID.test(v);
 
 /** A title from a longer text. */
 export function firstLine(text: string, max = 80): string {

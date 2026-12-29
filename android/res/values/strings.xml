@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">Agent Monitor</string>
+  <string name="setup_title">Connect to your PC</string>
+  <string name="setup_text">On the PC, open Agent Monitor and choose “Pair a phone”. Scan the QR code with the camera and tap “Open in the app”, or type the address shown there. Tailscale has to be on, on both.</string>
+  <string name="setup_hint">https://my-pc.example.ts.net</string>
+  <string name="setup_open">Open</string>
+  <string name="setup_bad">That isn’t an address that starts with https://</string>
+  <string name="other_title">Use this computer?</string>
+  <string name="other_text">%1$s\n\nOnly go on if this is your own PC: the app shows its pages and gets notifications from it.</string>
+  <string name="yes">Use it</string>
+  <string name="no">Cancel</string>
+  <string name="unreachable">Can’t reach your PC. Check that it is on and that Tailscale is connected on this phone.</string>
+  <string name="retry">Try again</string>
+  <string name="change">Another address</string>
+  <string name="saved">Saved in Downloads: %1$s</string>
+  <string name="not_saved">The file could not be saved.</string>
+  <string name="channel_messages">Messages from your PC</string>
+  <string name="channel_connection">Connection to your PC</string>
+  <string name="listening">Listening for messages from your PC</string>
+  <string name="waiting">Your PC can’t be reached right now</string>
+</resources>

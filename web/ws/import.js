@@ -1,4 +1,4 @@
-// "From this PC" on the import page: the conversations Codex, Claude Code and Antigravity keep here, to pick from.
+// "From this PC" on the import page: the conversations Codex, Claude Code, Antigravity and opencode keep here, to pick from.
 // Only draws and keeps the choice; main.js asks the PC.
 import { T, tr } from '../i18n/index.js';
 import { esc } from './markdown.js';
@@ -63,7 +63,7 @@ function resultHtml(r) {
 
 export function localHtml(L, h) {
   return T`<section class="ws-section"><div class="ws-section-h"><h2>From this PC</h2></div>
-    <p>Copy conversations that Codex, Claude Code and Antigravity keep on this PC. The originals are only read, never changed.</p>
+    <p>Copy conversations that Codex, Claude Code, Antigravity and opencode keep on this PC. The originals are only read, never changed.</p>
     <ul class="ws-small">
       <li>If the folder of a conversation is still there, your next message continues it there in agent mode, in a new session. The agent then reads the earlier conversation again, which counts toward your plan.</li>
       <li>Only the text is copied: no commands, file changes or images. Paired phones can see the copies, as with every conversation here.</li>

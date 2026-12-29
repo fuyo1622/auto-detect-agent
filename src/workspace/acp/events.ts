@@ -10,13 +10,16 @@ const MAX_OUTPUT = 200_000;
 export class TurnMapper {
   private readonly emit: EmitEvent;
   private readonly cwd: string;
-  private readonly tools = new Map<string, { call: AcpToolCall; done: boolean }>();
+  private readonly tools = new Map<string, { call: AcpToolCall; shown: boolean; done: boolean }>();
+  private readonly hidden: readonly string[];
   private messageId: string | undefined;
   private open = false;
 
-  constructor(emit: EmitEvent, cwd: string) {
+  /** `hidden`: tools that are shown in another way, by name. */
+  constructor(emit: EmitEvent, cwd: string, hidden: readonly string[] = []) {
     this.emit = emit;
     this.cwd = cwd;
+    this.hidden = hidden;
   }
 
   handle(u: Record<string, any>): void {
@@ -47,12 +50,28 @@ export class TurnMapper {
 
   /** Tools that never reported an end (the turn was stopped or the process ended). */
   finish(): void {
-    for (const [id, t] of this.tools) if (!t.done) this.emit({ type: 'tool.completed', id, status: 'failed' });
+    for (const [id, t] of this.tools) {
+      if (t.done) continue;
+      this.show(t);
+      this.emit({ type: 'tool.completed', id, status: 'failed' });
+    }
     this.open = false;
   }
 
   /** The user said no: the agent reports the tool as failed, which is shown as declined. */
   readonly declined = new Set<string>();
+
+  /** What a permission request says about its tool: some agents show the change there and not in the updates. */
+  asked(call: AcpToolCall): void {
+    const { status: _, title, ...rest } = call;
+    this.tool({ ...rest, ...(this.tools.has(call.toolCallId) ? {} : { title }) } as AcpToolCall);
+  }
+
+  private show(t: { call: AcpToolCall; shown: boolean }): void {
+    if (t.shown) return;
+    t.shown = true;
+    this.emit({ type: 'tool.started', id: t.call.toolCallId, tool: TOOL_NAME[t.call.kind ?? ''] ?? t.call.name ?? 'tool', title: toolTitle(t.call, this.cwd), input: toolInput(t.call) });
+  }
 
   private tool(u: AcpToolCall): void {
     const id = String(u.toolCallId ?? '');
@@ -61,14 +80,20 @@ export class TurnMapper {
     let t = this.tools.get(id);
     if (t?.done) return;
     const merged: AcpToolCall = { ...(t?.call ?? {}), ...definedOnly(u), toolCallId: id };
-    if (!t) {
-      t = { call: merged, done: false };
-      this.tools.set(id, t);
-      this.emit({ type: 'tool.started', id, tool: TOOL_NAME[merged.kind ?? ''] ?? merged.name ?? 'tool', title: toolTitle(merged, this.cwd), input: toolInput(merged) });
-    } else t.call = merged;
-    if (merged.status === 'completed' || merged.status === 'failed') {
+    // The end of a change may say only that it worked: what changed was said before.
+    const diffs = (c: unknown) => (Array.isArray(c) ? c.filter((x) => x?.type === 'diff') : []);
+    if (t && diffs(t.call.content).length && !diffs(merged.content).length) merged.content = [...diffs(t.call.content), ...(merged.content as unknown[])];
+    if (!t && merged.name && this.hidden.includes(merged.name)) t = { call: merged, shown: true, done: true };
+    else if (!t) t = { call: merged, shown: false, done: false };
+    t.call = merged;
+    this.tools.set(id, t);
+    if (t.done) return;
+    const ended = merged.status === 'completed' || merged.status === 'failed';
+    // Announced while the model is still writing the call: shown once it is known what it does.
+    if (ended || !(merged.status === 'pending' && isEmpty(merged.rawInput) && (merged.kind === 'execute' || !toolFiles(merged).length))) this.show(t);
+    if (ended) {
       t.done = true;
-      const status: ToolStatus = this.declined.has(id) ? 'declined' : merged.status;
+      const status: ToolStatus = this.declined.has(id) ? 'declined' : (merged.status as ToolStatus);
       const files = merged.kind === 'edit' || merged.kind === 'delete' || merged.kind === 'move' ? toolFiles(merged) : [];
       this.emit({ type: 'tool.completed', id, status, output: toolOutput(merged), exitCode: exitCode(merged), files: files.length ? files : undefined });
     }
@@ -77,6 +102,11 @@ export class TurnMapper {
 
 function definedOnly(u: AcpToolCall): Partial<AcpToolCall> {
   return Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined && v !== null)) as Partial<AcpToolCall>;
+}
+
+/** Nothing in it yet, or nothing but the folder it will run in. */
+function isEmpty(input: unknown): boolean {
+  return !!input && typeof input === 'object' && Object.keys(input).every((k) => k === 'cwd');
 }
 
 function chunkText(content: any): string {
@@ -110,7 +140,11 @@ const VERB: Record<string, string> = { edit: 'Edit', delete: 'Delete', move: 'Mo
 export function toolTitle(t: AcpToolCall, cwd: string): string {
   const verb = VERB[t.kind ?? ''];
   const files = verb ? toolFiles(t) : [];
-  if (!files.length) return t.title ?? t.name ?? 'Tool';
+  if (!files.length) {
+    const title = t.title ?? t.name ?? 'Tool';
+    const pattern = (t.rawInput as { pattern?: unknown } | undefined)?.pattern;
+    return t.kind === 'search' && title === t.name && typeof pattern === 'string' ? `${title} ${pattern}` : title;
+  }
   const show = files.map((f) => {
     const rel = path.relative(cwd, path.resolve(cwd, f));
     return rel === '' ? '.' : rel.startsWith('..') || path.isAbsolute(rel) ? f : rel;
@@ -130,7 +164,7 @@ function toolInput(t: AcpToolCall): string | undefined {
 
 function exitCode(t: AcpToolCall): number | undefined {
   const r = t.rawOutput as any;
-  const c = r?.exit_code ?? r?.exitCode;
+  const c = r?.exit_code ?? r?.exitCode ?? r?.metadata?.exit;
   return typeof c === 'number' ? c : undefined;
 }
 

@@ -94,7 +94,7 @@ export async function api(path, { method = 'GET', body } = {}) {
 }
 
 /** The first profile of an agent is named "Codex (your Codex login)" by the PC. Names that people gave stay as they are. */
-export const profileName = (name) => (/^((Claude Code|Codex|Antigravity) \(your \2 login\)|Gemini \(web\))$/.test(name) ? fromPC(name) : name);
+export const profileName = (name) => (/^((Claude Code|Codex|Antigravity|opencode) \(your \2 login\)|Gemini \(web\))$/.test(name) ? fromPC(name) : name);
 
 /** Sends a file as the raw request body. */
 export async function upload(path, file, onProgress) {
@@ -138,10 +138,26 @@ export async function blobUrl(path) {
   return p;
 }
 
-export async function download(path, filename) {
+export async function fetchBlob(path) {
   const r = await fetch(path, { headers: headers() });
   if (!r.ok) throw new ApiError(T`The PC answered ${r.status}.`, r.status);
-  const url = URL.createObjectURL(await r.blob());
+  return r.blob();
+}
+
+function base64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] ?? '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+export async function download(path, filename) {
+  const blob = await fetchBlob(path);
+  // The Android app can't follow a link to data that only this page has: it saves the file itself.
+  if (window.AgentMonitorApp) return void window.AgentMonitorApp.save(filename, blob.type, await base64(blob));
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;

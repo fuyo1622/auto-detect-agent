@@ -307,7 +307,7 @@ async function turn(p, turnId) {
     await sleep(/\bslow\b/i.test(text) ? 100 : 10);
   }
   n('item/completed', { item: { ...msg, text: said } });
-  n('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 100, outputTokens: 20, cachedInputTokens: 0 } } });
+  n('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: /\bfill-up\b/.test(text) ? 150_000 : 100, outputTokens: 20, cachedInputTokens: 0 }, modelContextWindow: 200_000 } });
   notify('account/rateLimits/updated', { rateLimits: rateLimits(15) });
   done('completed');
 }

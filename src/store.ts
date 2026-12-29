@@ -16,9 +16,12 @@ export interface Device {
   installationId?: string;
   /** This phone may also use the other computers this PC is paired with. Off unless turned on at the PC. */
   hosts?: boolean;
+  /** This computer may add folders here that this PC doesn't know yet. Off unless turned on at this PC. */
+  folders?: boolean;
   /** The language of its pages, for push messages. Missing: English. */
   lang?: Lang;
-  push?: { subscription: PushSubscription; prefs: NotifyPrefs; updatedAt: number };
+  /** Where its notifications go: to its browser's push service, or (without `subscription`) to the Android app, which keeps a connection to this PC. */
+  push?: { subscription?: PushSubscription; prefs: NotifyPrefs; updatedAt: number };
 }
 
 export interface StoreData {

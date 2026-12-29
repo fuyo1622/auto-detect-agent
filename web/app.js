@@ -26,6 +26,9 @@ function storeSet(k, v) {
 }
 
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isAndroid = /Android/.test(navigator.userAgent);
+/** Set inside the Android app (see android/): it shows notifications and saves files for the page. */
+const nativeApp = window.AgentMonitorApp;
 const isStandalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 
 const S = {
@@ -938,9 +941,11 @@ function settingsHtml() {
   } else {
     const p = device.prefs || {};
     const toggle = (id, label, help) => `<div class="row"><div class="grow">${label}<small>${help}</small></div>
-      <label class="toggle"><input type="checkbox" data-act="pref" data-pref="${id}" ${p[id] ? 'checked' : ''}><span></span><span class="sr">${label}</span></label></div>`;
+      <label class="toggle"><input type="checkbox" data-act="pref" data-pref="${id}" ${p[id] ?? true ? 'checked' : ''}><span></span><span class="sr">${label}</span></label></div>`;
     notify = T`${toggle('problems', tr('Problems'), tr('Remote Control lost, or a session stopped unexpectedly'))}
       ${toggle('system', tr('PC status'), tr('The PC woke up or came back online'))}
+      ${toggle('workspace', tr('Workspace'), tr('An agent needs an answer, a long reply is done, or a plan limit was reached'))}
+      ${device.hosts ? toggle('hosts', tr('Other computers'), tr('An agent on a computer paired with this PC needs an answer or is done. Turn it off if this phone is paired with that computer too')) : ''}
       <div class="row"><button class="btn small" data-act="push-test">Send a test</button><span class="grow"></span><button class="btn small danger" data-act="push-off">Turn off</button></div>`;
   }
 
@@ -990,11 +995,25 @@ function settingsHtml() {
 }
 
 function pushSupported() {
+  if (nativeApp) return true;
   return window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 }
 
 async function pushOn() {
   if (!pushSupported()) return toast(tr('Notifications aren’t available here.'), 'error');
+  if (nativeApp) {
+    const allowed = nativeApp.mayNotify(); // yes, no, or asking: then agentmonitor:may-notify follows if the answer is yes
+    if (allowed === 'no') toast(tr('Notifications are blocked. Allow them in Android Settings → Apps → Agent Monitor.'), 'error');
+    if (allowed !== 'yes') return;
+    try {
+      S.who.device = await api('/api/push/subscribe', { method: 'POST', body: { app: true } });
+      nativeApp.listen(S.token);
+      toast(tr('Notifications are on.'));
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    return render();
+  }
   // iOS only shows the permission prompt when it's requested straight from a tap.
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') {
@@ -1014,9 +1033,10 @@ async function pushOn() {
 }
 
 async function pushOff() {
+  nativeApp?.stop();
   try {
-    const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
+    const reg = nativeApp ? null : await navigator.serviceWorker.ready;
+    const sub = await reg?.pushManager.getSubscription();
     if (sub) await sub.unsubscribe();
   } catch {
     /* the server side is what matters */
@@ -1156,16 +1176,30 @@ function pairingHtml() {
       <label for="pair-code">Pairing code</label>
       <input id="pair-code" class="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000 000" value="${esc(code)}" required>
       <label for="pair-name">Name for this phone</label>
-      <input id="pair-name" maxlength="40" value="iPhone">
+      <input id="pair-name" maxlength="40" value="${isIOS ? 'iPhone' : isAndroid ? 'Android' : tr('Phone')}">
       <button class="btn primary block" type="submit">Pair</button>
       <p class="error" id="pair-error"></p>
     </form>
+    ${isAndroid && !nativeApp && S.apk ? T`<div class="pair-app"><p>There is an Android app too. Install it from this PC, then open this page in it.</p>
+      <div class="row"><a class="btn small" href="/agent-monitor.apk" download>${tr('Get the app')}</a><a class="btn small tinted" href="${esc(appLink())}">${tr('Open in the app')}</a></div></div>` : ''}
   </div>`;
+}
+
+/** Hands the address and the pairing code to the installed Android app. */
+function appLink() {
+  return `agentmonitor://open?url=${encodeURIComponent(`${location.origin}/${S.pairCode ? `#pair=${S.pairCode}` : ''}`)}`;
+}
+
+/** The PC has the Android app only in builds that were made with it. */
+async function findApk() {
+  if (!isAndroid || nativeApp || paired()) return;
+  S.apk = await fetch('/agent-monitor.apk', { method: 'HEAD' }).then((r) => r.ok, () => false);
+  if (S.apk) render();
 }
 
 async function submitPair(form) {
   const code = form.querySelector('#pair-code').value.replace(/\D/g, '');
-  const name = form.querySelector('#pair-name').value.trim() || 'iPhone';
+  const name = form.querySelector('#pair-name').value.trim() || tr('Phone');
   const errorEl = form.querySelector('#pair-error');
   const button = form.querySelector('button[type=submit]');
   if (code.length !== 6) {
@@ -1193,6 +1227,7 @@ async function submitPair(form) {
 
 function unpaired(message) {
   if (stream) stream.abort();
+  nativeApp?.stop();
   S.token = null;
   S.who = null;
   S.state = null;
@@ -1456,5 +1491,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
   });
 }
 
+addEventListener('agentmonitor:may-notify', () => void pushOn());
+
 handleUrl(location.href);
-start();
+void start().then(findApk);

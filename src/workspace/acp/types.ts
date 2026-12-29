@@ -10,6 +10,7 @@ export interface AcpCapabilities {
   resumeSession: boolean;
   listSessions: boolean;
   closeSession: boolean;
+  deleteSession: boolean;
   forkSession: boolean;
   images: boolean;
   /** Sign-in methods the agent offers, by id. They are shown as information; the workspace never signs in for the user. */
@@ -28,6 +29,9 @@ export interface AcpSessionInfo {
   currentModel?: string;
   modes: string[];
   currentMode?: string;
+  /** The thinking levels of the current model, for agents that have them as an option of the session. */
+  efforts?: string[];
+  currentEffort?: string;
   /** Untouched `_meta`, for the provider adapter (Antigravity puts the plan there). */
   meta?: Record<string, unknown>;
 }
@@ -78,6 +82,8 @@ export type AcpPermissionOutcome = { outcome: 'selected'; optionId: string } | {
 export interface AcpSessionHandler {
   update(update: Record<string, any>): void;
   permission(req: AcpPermissionRequest): Promise<AcpPermissionOutcome>;
+  /** A form for the user (elicitation/create). Only asked for when the client was started with `forms`. */
+  form?(params: Record<string, any>): Promise<unknown>;
   /** The agent's process ended. */
   exit?(why: string): void;
 }

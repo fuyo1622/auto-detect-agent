@@ -8,3 +8,5 @@ build/
 dist/
 data-fake/
 vendor/
+web/agent-monitor.apk
+/updates/

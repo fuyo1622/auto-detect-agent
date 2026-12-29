@@ -94,7 +94,10 @@ kbd { padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px;
 }
 .ws-logo.p-codex, .ws-logo.p-openai-api { background: #10a37f; }
 .ws-logo.p-claude-code, .ws-logo.p-anthropic-api { background: #c96442; }
+.ws-logo.p-gemini-api { background: #1a73e8; }
+.ws-logo.p-ollama { background: #57534e; }
 .ws-logo.p-antigravity { background: #3b6fd4; }
+.ws-logo.p-opencode { background: #3f3f46; }
 .ws-logo.p-gemini-web { background: #7a5bd6; }
 
 /* Sidebar */
@@ -235,8 +238,8 @@ kbd { padding: 1px 6px; border: 1px solid var(--line); border-bottom-width: 2px;
 .ws-main.drop::after { content: ""; position: absolute; inset: 6px; z-index: 5; border: 2px dashed var(--accent); border-radius: 12px; background: var(--accent-soft); pointer-events: none; }
 
 /* Changing an earlier message, and the versions it had */
-.ws-editing { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 6px; padding: 8px 8px 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 13px; }
-.ws-editing > div { flex: 1; min-width: 0; }
+.ws-editing { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; margin-bottom: 6px; padding: 8px 8px 8px 12px; border-radius: 10px; background: var(--accent-soft); font-size: 13px; }
+.ws-editing > div { flex: 1 1 260px; min-width: 0; }
 .ws-editing .ws-btn { flex: none; }
 .ws-msg.editing .ws-user-text { outline: 2px solid var(--accent); }
 .ws-mini.on { color: var(--accent); }
@@ -253,6 +256,9 @@ a.ws-btn { text-decoration: none; }
 .ws-restore-text { display: block; }
 .ws-radio:has(input:disabled) { cursor: default; color: var(--text-3); }
 
+.ws-move-files { max-height: 168px; overflow-y: auto; }
+.ws-move-files .ws-check span { overflow-wrap: anywhere; }
+.ws-check.disabled { opacity: 0.6; }
 .ws-handoff { margin: 2px 0; padding: 8px 12px; border: 1px dashed var(--line); border-radius: 8px; font-size: 13px; }
 
 /* Tool cards */

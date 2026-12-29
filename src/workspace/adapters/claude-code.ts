@@ -294,6 +294,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     let native = input.fork ? undefined : (sessionId ?? newId);
     /** The last message of the reply: a later turn can be started again from there. */
     let last: string | undefined;
+    let lastCall: { model: string; used: number } | undefined;
     let stderr = '';
     let buf = '';
     let sawResult = false;
@@ -344,6 +345,7 @@ export class ClaudeCodeAdapter implements AgentAdapter {
         case 'assistant': {
           if (m.parent_tool_use_id) break;
           if (typeof m.uuid === 'string' && m.message?.model !== '<synthetic>') last = m.uuid;
+          if (m.message?.usage && m.message.model !== '<synthetic>') lastCall = { model: m.message.model, used: tokensIn(m.message.usage) + num(m.message.usage.output_tokens) };
           for (const b of m.message?.content ?? []) {
             if (b.type === 'text' && !streamedText && typeof b.text === 'string' && b.text) {
               // No partial messages arrived (older CLI): use the complete block.
@@ -385,9 +387,11 @@ export class ClaudeCodeAdapter implements AgentAdapter {
           emit({
             type: 'usage.updated',
             usage: {
-              inputTokens: num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens),
+              inputTokens: tokensIn(u),
               outputTokens: num(u.output_tokens),
               cachedTokens: num(u.cache_read_input_tokens),
+              // `usage` adds up all calls of the turn; what the context holds is what the last one read and wrote.
+              ...(lastCall ? { context: { used: lastCall.used, size: num(contextOf(m.modelUsage, lastCall.model)) || undefined } } : {}),
               ...(typeof m.total_cost_usd === 'number' ? { costUsd: m.total_cost_usd, costSource: 'provider' as const } : {}),
             },
           });
@@ -459,6 +463,15 @@ export class ClaudeCodeAdapter implements AgentAdapter {
     }
     return d === 'deny' ? { behavior: 'deny', message: 'The user declined this in the Agent Monitor workspace.' } : { behavior: 'allow', updatedInput: toolInputValue };
   }
+}
+
+/** What a call read, however it was billed. */
+const tokensIn = (u: Json): number => num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
+
+/** The size of a model's context, from the list of models a turn used. Its keys can carry an ending ("[1m]"). */
+function contextOf(used: Json, model: string): unknown {
+  const all = Object.entries(used ?? {}) as [string, Json][];
+  return (all.find(([k]) => k === model) ?? all.find(([k]) => k.startsWith(model)))?.[1]?.contextWindow;
 }
 
 function num(v: unknown): number {

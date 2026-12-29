@@ -3,7 +3,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import http from 'node:http';
 import path from 'node:path';
 import { test } from 'node:test';
 import Anthropic from '@anthropic-ai/sdk';
@@ -16,9 +15,9 @@ import { gitState } from '../src/workspace/git.ts';
 import { parseChatGPT, parseClaude, readZipEntries } from '../src/workspace/importers.ts';
 import { AnthropicAdapter } from '../src/workspace/adapters/anthropic.ts';
 import { OpenAICompatAdapter } from '../src/workspace/adapters/openai-compat.ts';
-import type { RunInput } from '../src/workspace/adapters/types.ts';
 import type { AgentEvent, Profile } from '../src/workspace/types.ts';
 import { renderMarkdown } from '../web/ws/markdown.js';
+import { apiProfile, fakeServer, runInput, sse } from './api-server.ts';
 import { tempDir } from './helpers.ts';
 
 // ---------------------------------------------------------------- database
@@ -234,34 +233,6 @@ test('import: a Claude export keeps the active branch and text, and names attach
 });
 
 // ---------------------------------------------------------------- API adapters
-
-function apiProfile(providerId: 'openai-api' | 'anthropic-api', baseUrl: string, extra: Record<string, unknown> = {}): Profile {
-  return { id: `p-${providerId}`, providerId, displayName: 'Test', authType: 'api_key', billingType: 'pay_as_you_go', settings: { apiEnabled: true, baseUrl, ...extra }, isDefault: false, enabled: true, createdAt: 0, updatedAt: 0 } as Profile;
-}
-function runInput(profile: Profile, events: AgentEvent[], extra: Partial<RunInput> = {}): RunInput {
-  return { conversationId: 'c', profile, mode: 'chat', cwd: '.', text: 'Hi', images: [], documents: [], history: [{ role: 'user', text: 'earlier', images: [], documents: [] }, { role: 'assistant', text: 'reply', images: [], documents: [] }], signal: new AbortController().signal, emit: (e) => events.push(e), requestPermission: async () => 'deny', ask: async () => undefined, apiKey: 'sk-test-key-1234567890abcdef', ...extra };
-}
-type Seen = { method: string; url: string; headers: http.IncomingHttpHeaders; body: any };
-async function fakeServer(handler: (req: Seen, res: http.ServerResponse) => void): Promise<{ url: string; seen: Seen[]; close: () => void }> {
-  const seen: Seen[] = [];
-  const srv = http.createServer((req, res) => {
-    let raw = '';
-    req.on('data', (d) => (raw += d));
-    req.on('end', () => {
-      const s = { method: req.method!, url: req.url!, headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
-      seen.push(s);
-      handler(s, res);
-    });
-  });
-  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-  const port = (srv.address() as { port: number }).port;
-  return { url: `http://127.0.0.1:${port}`, seen, close: () => srv.close() };
-}
-const sse = (res: http.ServerResponse, events: [string | null, unknown][]) => {
-  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-  for (const [name, data] of events) res.write(`${name ? `event: ${name}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
-  res.end();
-};
 
 test('OpenAI-compatible: streams text and usage, sends the history, and maps errors', async (t) => {
   let mode = 'ok';

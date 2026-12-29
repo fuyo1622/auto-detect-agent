@@ -55,7 +55,7 @@ export class LocalImport {
   }
 
   /** One entry per login: profiles that share the program's own login see the same conversations. */
-  list(profiles: Profile[]): Promise<LocalSource[]> {
+  async list(profiles: Profile[]): Promise<LocalSource[]> {
     const seen = new Set<string>();
     const logins = profiles.filter((p) => {
       const key = `${p.providerId}|${p.configDir ?? ''}`;
@@ -63,13 +63,14 @@ export class LocalImport {
       seen.add(key);
       return true;
     });
-    return Promise.all(logins.map((p) => this.source(p)));
+    return (await Promise.all(logins.map((p) => this.source(p)))).filter((s) => !!s);
   }
 
-  private async source(p: Profile): Promise<LocalSource> {
+  private async source(p: Profile): Promise<LocalSource | undefined> {
     const out: LocalSource = { profileId: p.id, providerId: p.providerId, name: p.displayName, conversations: [] };
     try {
-      const { conversations, more } = await this.d.adapter(p.providerId)!.listLocal!(p);
+      const { conversations, more, absent } = await this.d.adapter(p.providerId)!.listLocal!(p);
+      if (absent) return undefined;
       this.listed.set(p.id, conversations);
       const own = this.ownSessions(p.providerId);
       for (const c of conversations) {

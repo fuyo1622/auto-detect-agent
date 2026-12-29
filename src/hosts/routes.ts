@@ -37,6 +37,7 @@ export function hostRoutes(o: { hosts: HostManager; identity: HostIdentity; repo
         type: String(c.req.headers['content-type'] ?? 'application/json'),
         requestId: requestId(c.req.headers['x-request-id']),
         actor: c.who,
+        phone: !c.admin,
       });
       c.res.writeHead(reply.status, {
         'Content-Type': reply.type,

@@ -159,7 +159,7 @@ function toSession(r: Row): AgentSession {
 }
 
 const PROFILE_SETTING_KEYS: (keyof ProfileSettings)[] = [
-  'baseUrl', 'defaultModel', 'models', 'apiEnabled', 'dailyBudgetUsd', 'monthlyBudgetUsd', 'pricing', 'allowHeadless', 'serverFallback', 'agentApprovals',
+  'baseUrl', 'defaultModel', 'models', 'apiEnabled', 'dailyBudgetUsd', 'monthlyBudgetUsd', 'pricing', 'allowHeadless', 'serverFallback', 'agentApprovals', 'contextTokens',
 ];
 
 const MODEL_ID = /^[\w.:/@[\]-]{1,100}$/;
@@ -196,6 +196,9 @@ export function cleanSettings(s: Record<string, unknown> | undefined): ProfileSe
         if (n !== undefined) out[k] = n;
         break;
       }
+      case 'contextTokens':
+        if (typeof v === 'number' && Number.isInteger(v) && v >= 2048 && v <= 2_000_000) out.contextTokens = v;
+        break;
       case 'pricing':
         if (typeof v === 'object' && !Array.isArray(v)) {
           const pr: Record<string, { input: number; output: number }> = {};

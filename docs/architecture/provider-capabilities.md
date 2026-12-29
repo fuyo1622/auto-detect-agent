@@ -6,7 +6,7 @@ What each integration can do, how it is done, and how sure we are. Status values
 - **Experimentally verified**: tested live against the real provider on this PC (date given), outside the vendor's
   promises.
 - **Stand-in only**: implemented and covered by automated tests against a local stand-in that speaks the
-  protocol (`test/fixtures/fake-codex.mjs`, `fake-claude.mjs`, `fake-agy.mjs`, local HTTP servers), but not yet seen with the real
+  protocol (`test/fixtures/fake-codex.mjs`, `fake-claude.mjs`, `fake-agy.mjs`, `fake-opencode.mjs`, local HTTP servers), but not yet seen with the real
   provider.
 - **Unsupported**: not possible, or not allowed, through this integration.
 - **Unknown**: not checked.
@@ -112,6 +112,57 @@ terminal with Remote Control.
 | Separate profiles (`CLAUDE_CONFIG_DIR`) | its own config folder; API key variables removed from the environment | Unknown (needs a second real login) |
 | Terminal fallback (Remote Control) | the monitor's launcher | Experimentally verified (monitor end-to-end test, 0.4.0) |
 
+## opencode (`opencode acp`)
+
+Runs the user's own opencode through its official Agent Client Protocol server, in a process of the workspace's own: its
+background service and its settings files are not touched. The rules go to that process only and come after all others.
+Checked with opencode 2.6.7 and a free model on 2026-12-29 (`npm run live:opencode`).
+
+| Capability | How | Status |
+|---|---|---|
+| Interface | `opencode acp`: documented by opencode for any ACP client | Officially supported |
+| Sign-ins | `opencode auth list`; free models need none | Experimentally verified 2026-12-29 |
+| Models and thinking levels | the session's options. Each model is sorted into plan (OpenCode Go, GitHub Copilot), free, on this PC, or maybe billed per use; opencode doesn't say it itself, so what isn't known counts as billed | Experimentally verified 2026-12-29 |
+| Models that may be billed per use | left out and refused, until the profile allows them (with a confirmation) | Refusal experimentally verified 2026-12-29 |
+| Agent mode approvals | every tool set to "ask"; reads inside the folder are answered by the workspace after checking the real path. Allow once or deny: "always" is not offered. A declined tool ends opencode's turn, and the reply says so | Experimentally verified 2026-12-29 |
+| "Auto inside the folder" (opt-in) | file changes inside the folder answered by the workspace; commands still asked | Experimentally verified 2026-12-29 |
+| Chat (no tools at all) | an agent whose every tool is denied | Stand-in only. The free models refuse requests without tools, which is said clearly (seen 2026-12-29); a plan's model has not been tried |
+| Questions with options | `elicitation/create` with a form | Experimentally verified 2026-12-29 |
+| Continue after a restart, lost session | `session/resume`; a new session with the conversation so far | Experimentally verified 2026-12-29 |
+| Stop, add to a running turn | `session/cancel`, a second `session/prompt` | Experimentally verified 2026-12-29 |
+| Images; PDFs as pictures of their pages | image blocks, for models that read them | Stand-in only |
+| A project's own settings, plugins, MCP servers | not loaded, since opencode starts them without asking. Its `AGENTS.md` and `CLAUDE.md` are given to it | Experimentally verified 2026-12-29 |
+| Helper agents | denied: they go on when the turn has ended | Experimentally verified 2026-12-29 |
+| Changing between chat and agent mode | a new session with the conversation as text | Stand-in only |
+| What is left of OpenCode Go | not reported to other programs | Unsupported |
+| Separate profiles (`XDG_DATA_HOME`) | its own data folder | Experimentally verified 2026-12-29 without a sign-in; not with two logins |
+
+## Ollama
+
+Models on this PC, through Ollama's own HTTP API (`/api/chat`). No key and no costs.
+
+| Capability | How | Status |
+|---|---|---|
+| Interface | `/api/tags`, `/api/show`, `/api/chat`, `/api/ps`: documented by Ollama | Officially supported |
+| Streaming text, token usage, stop | newline-separated JSON | Stand-in only (Ollama is not installed on this PC) |
+| Models, thinking on/off or levels, pictures | what `/api/show` says each one can do; embedding models are left out | Stand-in only |
+| Context length | `num_ctx` from the profile, else as set in Ollama. When older messages don't fit, the reply says so | Stand-in only |
+| Models in Ollama's cloud | recognized by their remote host; left out and refused until the profile allows them | Stand-in only |
+| Another address | https, or plain http on this PC only | Stand-in only |
+| Tools, file access | not in this integration | Unsupported (chat only) |
+
+## Gemini API (bring your own key)
+
+| Capability | How | Status |
+|---|---|---|
+| Interface | `streamGenerateContent` with `alt=sse`, key in a header | Officially supported |
+| Key refused | seen with an invalid key: status 400 with a reason, told apart from other mistakes | Experimentally verified 2026-12-29 |
+| Streaming text, token usage, thinking levels, model list | | Stand-in only |
+| Images, PDFs | inline data; larger requests are refused before they are sent | Stand-in only |
+| Blocked questions and stopped answers | shown as errors with Google's reason | Stand-in only |
+| Free tier | Google doesn't say which tier a key has, so cost is shown from the prices in the profile | Unknown |
+| Tools, file access | not in this integration | Unsupported (chat only) |
+
 ## Gemini (web): the Gemini app, by hand
 
 Checked 2026-12-28: Google documents no way for another program to use the Gemini app's plan. Gemini CLI stopped
@@ -181,6 +232,7 @@ commands, file changes and images stay out, and so does everything a program put
 |---|---|---|---|
 | Codex | `thread/list`, `thread/read` of its app-server | `thread/fork` | Experimentally verified 2026-12-28 |
 | Claude Code | its session files (`~/.claude/projects/*/*.jsonl`); there is no command that lists them, so a new version may need changes here | `claude -p --resume <id> --fork-session` | Experimentally verified 2026-12-28 (2.1.358) |
+| opencode | `session/list`, `session/load` | a new session with the text of the copy | Experimentally verified 2026-12-29 |
 | Antigravity | `session/list`; `session/load` on a copy of the conversation's file | `session/fork` on a copy | Experimentally verified 2026-12-28. Conversations of `agy -p` are not in its own list, so they aren't offered |
 
 The original is never written to: each agent makes a session of its own with the earlier conversation in it. That happens
@@ -190,14 +242,11 @@ the workspace are left out. At most 500 per agent are listed.
 
 ## Kept from the monitor
 
-opencode stays managed by the monitor (status, remote control, starting sessions). It is not a workspace chat provider.
-It has an ACP server too, so it is the natural next one. Antigravity's sessions outside the workspace, its usage and
-its official Remote Control also stay in the monitor.
+The sessions of Antigravity and opencode outside the workspace, their official remote control, and Antigravity's usage
+stay in the monitor.
 
-## Architecture only (no provider yet)
+## Without a provider of their own
 
-- **Gemini API**: would be a new adapter. Nothing implemented.
-- **Ollama and other local servers**: an OpenAI API profile with a `http://127.0.0.1:…/v1` base URL can reach an
-  OpenAI-compatible local server, but it is treated as a metered API (needs a key and API usage switched on). A
-  proper `local` billing type exists in the data model; no provider uses it yet.
-- **Other OpenAI-compatible providers**: through the OpenAI API provider's `baseUrl`.
+- **Other local servers** (LM Studio, llama.cpp, …): an OpenAI API profile with a `http://127.0.0.1:…/v1` base URL. It is
+  treated as a metered API (needs a key and API usage switched on).
+- **Other OpenAI-compatible providers**: the same, with their https address.
