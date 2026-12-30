@@ -4,6 +4,7 @@
 //   ping                  -> {"ok":true}
 //   snap <a.exe,b.exe>    -> every process with one of those image names: pid, ppid, name,
 //                            start time, command line, executable path and working directory
+//   pids <12,34>          -> the same for the processes with these ids
 //   awake <0|1>           -> keep the PC from idle-sleeping (1) or release it (0)
 //   exit
 // Output is pure ASCII (everything else is \u-escaped) so console code pages never matter.
@@ -98,7 +99,8 @@ static class ProcHelper
             try
             {
                 if (line == "ping") reply = "{\"ok\":true}";
-                else if (line == "snap" || line.StartsWith("snap ")) reply = Snap(line.Length > 5 ? line.Substring(5) : "");
+                else if (line == "snap" || line.StartsWith("snap ")) reply = Snap(line.Length > 5 ? line.Substring(5) : "", false);
+                else if (line.StartsWith("pids ")) reply = Snap(line.Substring(5), true);
                 else if (line.StartsWith("awake ")) reply = Awake(line.EndsWith("1"));
                 else reply = "{\"ok\":false,\"error\":\"unknown command\"}";
             }
@@ -122,10 +124,10 @@ static class ProcHelper
         return "{\"ok\":" + (previous != 0 ? "true" : "false") + "}";
     }
 
-    static string Snap(string namesArg)
+    static string Snap(string wanted, bool byId)
     {
         HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string n in namesArg.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) names.Add(n.Trim());
+        foreach (string n in wanted.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) names.Add(n.Trim());
 
         List<Entry> found = new List<Entry>();
         IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -138,7 +140,7 @@ static class ProcHelper
             {
                 do
                 {
-                    if (e.th32ProcessID == 0 || !names.Contains(e.szExeFile)) continue;
+                    if (e.th32ProcessID == 0 || !names.Contains(byId ? e.th32ProcessID.ToString() : e.szExeFile)) continue;
                     Entry x = new Entry();
                     x.Pid = e.th32ProcessID;
                     x.Ppid = e.th32ParentProcessID;

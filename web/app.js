@@ -206,6 +206,33 @@ function primaryAction(v) {
   return undefined;
 }
 
+/** What this phone may do beyond sessions: turned on for it on the PC. */
+const may = (right) => !!(S.who?.admin || S.who?.device?.[right]);
+
+/** A session goes on in the workspace, in a copy: the original, in the Claude app for example, stays as it is. */
+const canTakeOver = (v) => may('files') && !!v.sessionId;
+
+async function takeOver(key, confirmed = false) {
+  const v = S.state?.sessions.find((s) => s.key === key);
+  if (!v) return toast(tr('That session is no longer listed.'), 'error');
+  if (!confirmed) {
+    const text = tr('A copy with the whole conversation opens in the workspace, and you go on there, in the same folder. The original stays as it is: what you write in the copy does not show up in it.');
+    return openSheet({ type: 'confirm', title: tr('Continue it here?'), text: v.busy ? `${text} ${tr('It is still working. Wait until it is done, or both change the same files.')}` : text, yes: tr('Continue here'), run: { kind: 'take-over', key } });
+  }
+  closeSheet();
+  S.busy.add(key);
+  renderMain();
+  try {
+    const r = await api('/api/ws/continue', { method: 'POST', body: { agent: v.agent || 'claude', id: v.sessionId } });
+    location.hash = `c=${r.conversationId}`; // the workspace opens it
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    S.busy.delete(key);
+    renderMain();
+  }
+}
+
 async function sessionAction(key, action, { confirmed = false, force = false } = {}) {
   const v = S.state?.sessions.find((s) => s.key === key);
   if (!v) return toast(tr('That session is no longer listed.'), 'error');
@@ -276,6 +303,8 @@ async function connect() {
     const res = await fetch('/api/events', { headers, signal: ctrl.signal, cache: 'no-store' });
     if (res.status === 401) return unpaired(tr('This phone was unpaired on the PC. Pair it again.'));
     if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
+    // The PC ends the connection when it changes what this phone may do.
+    if (S.who?.device) askWho().then(render).catch(() => {});
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -546,6 +575,7 @@ function cardHtml(v) {
       `<button class="btn primary grow ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${primary}">${busy ? tr('Working…') : esc(actionInfo(v, primary).label)}</button>`,
     );
   }
+  if (!link && !primary && v.alive && v.host === 'desktop' && canTakeOver(v)) btns.push(`<button class="btn tinted grow ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}">${busy ? tr('Working…') : tr('Continue here')}</button>`);
   if (link) btns.push(T`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
   btns.push(
     btns.length
@@ -689,6 +719,8 @@ function sheetBody(sheet) {
   if (link) {
     items.push(T`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>`);
   }
+  if (canTakeOver(v)) items.push(T`<button class="action-item ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}"><b>Continue here</b><span>Go on in the workspace with a copy of this conversation. The original stays as it is.</span></button>`);
+  if (v.cwd && may('files')) items.push(T`<a class="action-item" href="#files=${encodeURIComponent(v.cwd)}" data-act="close-later"><b>Files</b><span>Look at the files in its folder.</span></a>`);
   for (const act of v.actions) {
     const info = actionInfo(v, act);
     const cls = act === primary ? 'primary' : info.danger ? 'danger' : '';
@@ -701,6 +733,7 @@ function sheetBody(sheet) {
     <h2>${esc(v.title)}</h2>
     <div class="h-${v.health}"><div class="detail">${esc(fromPC(v.detail))}</div></div>
     <div class="action-list">${items.join('')}</div>
+    ${S.who?.device && !may('files') && v.host === 'desktop' && !link ? T`<p class="help">You can’t continue it from this phone yet. On the PC, turn on “See files, pages and conversations” for this phone: Monitor → Phone setup → Paired devices.</p>` : ''}
     <dl class="facts">${factsHtml}</dl>`;
 }
 
@@ -747,14 +780,14 @@ function agentCardHtml(a) {
   if (a.actions.includes('phone-link')) btns.push(T`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
   const u = a.update || { state: 'idle' };
   if (u.state === 'running') btns.push(T`<button class="btn small busy" disabled>Updating…</button>`);
-  else if (S.who?.admin && a.actions.includes('update')) btns.push(`<button class="btn small ${u.available ? 'tinted' : ''} ${busy('update') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="update">${u.available ? T`Update to ${esc(u.latest)}` : tr('Check for update')}</button>`);
+  else if (may('updates') && a.actions.includes('update')) btns.push(`<button class="btn small ${u.available ? 'tinted' : ''} ${busy('update') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="update">${u.available ? T`Update to ${esc(u.latest)}` : tr('Check for update')}</button>`);
   const recent = u.message && Date.now() - (u.at || 0) < 15 * 60_000;
   const updateNote =
     u.state === 'failed' && recent
       ? `<div class="detail warn-detail" role="status">${esc(fromPC(u.message))}</div>`
       : u.state !== 'idle' && recent
         ? `<small class="note" role="status">${esc(fromPC(u.message))}</small>`
-        : u.available && !S.who?.admin
+        : u.available && !may('updates')
           ? T`<small class="note">Version ${esc(u.latest)} is available. Update it on the PC.</small>`
           : '';
   if (r.url && (r.state === 'on' || r.state === 'standby')) btns.push(T`<a class="btn small tinted" href="${esc(r.url)}" target="_blank" rel="noopener">Open ${esc(r.app || a.name)} ${ICON.ext}</a>`);
@@ -813,17 +846,56 @@ async function agentAction(id, action, { confirmed = false, force = false, cwd }
 
 // ---------------------------------------------------------------- new session
 
+/** Makes a folder by name, in the place the PC has for new ones. `S.newFolder`: the field is open. */
+function newFolderHtml() {
+  if (!may('folders')) return '';
+  if (!S.place) return S.who?.admin ? '' : T`<p class="help">New folders can’t be made yet: choose on the PC where they go (Monitor → Phone setup → Paired devices).</p>`;
+  if (!S.newFolder) return T`<button class="btn small newf" data-act="newf">${ICON.plus} New folder</button>`;
+  return T`<div class="newf"><input id="newf-name" class="field" placeholder="Name of the new folder" aria-label="Name of the new folder" maxlength="80" autocomplete="off" spellcheck="false" value="${esc(S.newFolder.name)}">
+    <div class="btns"><button class="btn small primary ${S.busy.has('newf') ? 'busy' : ''}" data-act="newf-go">Create</button><button class="btn small" data-act="newf-not">Cancel</button></div>
+    <p class="help">It is made in ${esc(S.place)} on the PC.</p></div>`;
+}
+
+async function loadFolders() {
+  S.newFolder = null;
+  try {
+    const [folders, place] = await Promise.all([api('/api/folders'), may('folders') ? api('/api/new-folder') : {}]);
+    S.folders = folders;
+    S.place = place.place || '';
+  } catch (e) {
+    S.folders = S.folders || [];
+    toast(e.message, 'error');
+  }
+}
+
+async function makeFolder() {
+  const name = document.getElementById('newf-name')?.value.trim();
+  if (!name || S.busy.has('newf')) return;
+  S.newFolder.name = name;
+  S.busy.add('newf');
+  renderSheet();
+  try {
+    const made = await api('/api/new-folder', { method: 'POST', body: { name } });
+    await loadFolders();
+    if (!S.folders.some((f) => f.path === made.path)) S.folders = [{ path: made.path, name: made.name, trustedBy: [] }, ...S.folders];
+    if (S.sheet?.type === 'always') {
+      if (alwaysFolders().some((f) => f.path === made.path)) S.always.cwd = made.path;
+      else toast(T`${made.name} is ready, but Claude Code asks on the PC first whether to trust it. Start a session there from the workspace instead.`, 'error');
+    } else if (S.launch) Object.assign(S.launch, { cwd: made.path, custom: '' });
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    S.busy.delete('newf');
+    if (S.sheet) renderSheet();
+  }
+}
+
 async function openLaunch(agentId) {
   const agents = (S.state?.agents || []).filter((a) => a.installed);
   const pick = agents.find((a) => a.id === agentId) || agents.find((a) => a.id === S.launch?.agent) || agents[0];
   S.launch = { agent: pick?.id, cwd: S.launch?.cwd || '', custom: '', model: '', effort: '', remote: true };
   openSheet({ type: 'launch' });
-  try {
-    S.folders = await api('/api/folders');
-  } catch (e) {
-    S.folders = S.folders || [];
-    toast(e.message, 'error');
-  }
+  await loadFolders();
   if (!S.launch.cwd || !S.folders.some((f) => f.path === S.launch.cwd)) S.launch.cwd = defaultFolder(S.launch.agent);
   if (S.sheet?.type === 'launch') renderSheet();
 }
@@ -832,12 +904,7 @@ async function openLaunch(agentId) {
 async function openAlways() {
   S.always = { cwd: S.always?.cwd || '', custom: '' };
   openSheet({ type: 'always' });
-  try {
-    S.folders = await api('/api/folders');
-  } catch (e) {
-    S.folders = S.folders || [];
-    toast(e.message, 'error');
-  }
+  await loadFolders();
   if (!alwaysFolders().some((f) => f.path === S.always.cwd)) S.always.cwd = alwaysFolders()[0]?.path || '';
   if (S.sheet?.type === 'always') renderSheet();
 }
@@ -864,7 +931,7 @@ function alwaysHtml() {
   return T`<div class="sheet-head"><div class="status">On ${esc(S.state?.agent.host || tr('the PC'))}</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
     <h2>Turn on ${esc(name)} remote control</h2>
     <p class="help">${esc(name)} keeps running in this folder on the PC. Start and continue conversations there in the Claude app or on claude.ai, signed in to your account.</p>
-    <div class="label">Folder</div>${field}${custom}
+    <div class="label">Folder</div>${field}${custom}${newFolderHtml()}
     <button class="btn primary block go" data-act="always-go" ${L.custom.trim() || L.cwd ? '' : 'disabled'}>Turn on</button>
     <p class="help">It stays on until you turn it off here. After a restart of the PC, it comes back when Agent Monitor runs again.</p>${asleep}`;
 }
@@ -897,7 +964,7 @@ function launchHtml() {
     const opts = folderOptions(S.folders, L.cwd);
     folderField = S.folders.length
       ? T`<select id="l-folder" class="field" data-act="l-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${opts}</select>`
-      : T`<p class="help">No folders yet. ${S.who?.admin ? tr('Type one below.') : tr('Start a session from the PC first, or open the folder once with any agent.')}</p>`;
+      : T`<p class="help">No folders yet. ${S.who?.admin ? tr('Type one below.') : may('folders') ? tr('Make one below.') : tr('Start a session from the PC first, or open the folder once with any agent.')}</p>`;
   }
   const custom = S.who?.admin
     ? T`<input id="l-path" class="field" data-act="l-path" placeholder="Or type a folder on this PC, e.g. D:\\project" value="${esc(L.custom)}" autocomplete="off" spellcheck="false">`
@@ -935,7 +1002,7 @@ function launchHtml() {
   const busy = S.busy.has('launch');
   return T`${head}
     <div class="label">Agent</div><div class="picks">${picks}</div>
-    <div class="label">Folder</div>${folderField}${custom}${trustNote}
+    <div class="label">Folder</div>${folderField}${custom}${newFolderHtml()}${trustNote}
     ${models}${effort}
     <div class="label">Remote</div>${remote}
     <button class="btn primary block go ${busy ? 'busy' : ''}" data-act="launch-go" ${cwd ? '' : 'disabled'}>${busy ? tr('Starting…') : T`Start ${esc(a.name)}`}</button>
@@ -974,6 +1041,28 @@ async function launchGo() {
 }
 
 // ---------------------------------------------------------------- settings
+
+/** What a phone can be allowed on the PC, one by one. */
+const RIGHTS = [
+  ['folders', tr('Make new folders'), tr('To start a project from the phone. Only by name, in the place below.')],
+  ['updates', tr('Update programs'), tr('Agent Monitor and the agents, after a confirmation on the phone.')],
+  ['files', tr('See files, pages and conversations'), tr('Files in the folders this PC knows (read-only, without those that hold keys), web pages running in them, and the conversations of the agents’ own apps, to continue them. Pages get an address on port 8444 in your tailnet.')],
+];
+
+function rightsHtml(d) {
+  if (d.kind === 'desktop') return '';
+  return RIGHTS.map(([id, label, help]) => `<div class="row sub"><div class="grow">${label}<small>${help}</small></div>
+    <label class="toggle"><input type="checkbox" data-act="pc-right" data-id="${esc(d.id)}" data-right="${id}" ${d[id] ? 'checked' : ''}><span></span><span class="sr">${esc(d.name)}: ${label}</span></label></div>`).join('');
+}
+
+/** Where a phone makes new folders. Shown once one may. */
+function placeHtml() {
+  if (!(S.devices || []).some((d) => d.kind !== 'desktop' && d.folders)) return '';
+  const chosen = S.state?.agent.settings?.newFoldersIn || '';
+  return T`<form class="row" id="place-form"><div class="grow">New folders go in<small>${chosen ? tr('Leave it empty to use the place where most of your folders are.') : S.place ? T`Now ${esc(S.place)}, where most of your folders are.` : tr('Type a folder, or a drive like D:\\.')}</small>
+    <input id="place" class="field inset" aria-label="New folders go in" placeholder="${esc(S.place || 'D:\\')}" value="${esc(S.placeText ?? chosen)}" autocomplete="off" spellcheck="false"></div>
+    <button class="btn small" type="submit">Save</button></form>`;
+}
 
 function settingsHtml() {
   const st = S.state;
@@ -1035,6 +1124,8 @@ function settingsHtml() {
     ? T`<div class="label">This phone</div>
       <div class="group">
         <div class="row"><div class="grow">${esc(device.name)}<small>Paired ${esc(clock(device.createdAt))}</small></div></div>
+        <div class="row"><div class="grow">Also allowed on the PC<small>${esc(RIGHTS.filter(([id]) => device[id]).map(([, label]) => label).join(' · ') || tr('Nothing yet. Turn it on there: Monitor → Phone setup → Paired devices.'))}</small></div></div>
+        ${device.updates ? T`<div class="row"><div class="grow">Updates for Agent Monitor</div><a class="btn small" href="#settings">Open</a></div>` : ''}
         <div class="row"><button class="btn small danger" data-act="unpair">Unpair this phone</button></div>
       </div>`
     : '';
@@ -1168,7 +1259,7 @@ function pcHtml() {
   const devices = (S.devices || [])
     .map(
       (d) => T`<div class="row"><div class="grow">${esc(d.name)}<small>${d.kind === 'desktop' ? tr('Computer · ') : ''}Paired ${esc(clock(d.createdAt))} · last seen ${esc(ago(d.lastSeenAt, Date.now()))}${d.push ? tr(' · notifications on') : ''}</small></div>
-        <button class="btn small danger" data-act="pc-remove" data-id="${esc(d.id)}">Remove</button></div>`,
+        <button class="btn small danger" data-act="pc-remove" data-id="${esc(d.id)}">Remove</button></div>${rightsHtml(d)}`,
     )
     .join('');
   return T`<div class="label">1 · Phone address</div><div class="group">${tsRows}</div>
@@ -1181,14 +1272,15 @@ function pcHtml() {
       <li>In the app’s Settings tab, turn on notifications.</li>
     </ol>
     <div class="label">Paired devices</div>
-    <div class="group">${devices || T`<div class="row"><div class="grow">No device is paired yet. Computers are added in Workspace → Computers.</div></div>`}
+    <div class="group">${devices || T`<div class="row"><div class="grow">No device is paired yet. Computers are added in Workspace → Computers.</div></div>`}${placeHtml()}
       ${S.devices?.length ? T`<div class="row"><button class="btn small" data-act="push-test-all">Send a test notification</button></div>` : ''}</div>`;
 }
 
 async function loadPc(renew = false) {
   try {
-    const [pc, devices] = await Promise.all([api('/api/admin/pairing', { method: renew ? 'POST' : 'GET' }), api('/api/admin/devices')]);
+    const [pc, devices, folder] = await Promise.all([api('/api/admin/pairing', { method: renew ? 'POST' : 'GET' }), api('/api/admin/devices'), api('/api/new-folder').catch(() => ({}))]);
     S.pc = pc;
+    S.place = folder.place || '';
     S.devices = devices;
   } catch (e) {
     toast(e.message, 'error');
@@ -1328,6 +1420,18 @@ document.addEventListener('click', (e) => {
     case 'ag':
       agentAction(d.agent, d.action);
       break;
+    case 'newf':
+    case 'newf-not':
+      S.newFolder = d.act === 'newf' ? { name: '' } : null;
+      renderSheet();
+      document.getElementById('newf-name')?.focus();
+      break;
+    case 'newf-go':
+      makeFolder();
+      break;
+    case 'take-over':
+      takeOver(d.key);
+      break;
     case 'always-go':
       agentAction('claude', 'remote-on', { confirmed: true, cwd: S.always.custom.trim() || S.always.cwd });
       break;
@@ -1365,6 +1469,7 @@ document.addEventListener('click', (e) => {
       const run = S.sheet?.run;
       if (!run) return closeSheet();
       if (run.kind === 'session') sessionAction(run.key, run.action, { confirmed: true, force: !!run.force });
+      else if (run.kind === 'take-over') takeOver(run.key, true);
       else if (run.kind === 'agent') agentAction(run.id, run.action, { confirmed: true, force: !!run.force });
       else appAction(run.id, run.action, { confirmed: true, force: !!run.force });
       break;
@@ -1438,6 +1543,11 @@ document.addEventListener('change', (e) => {
         S.who.device = device;
       })
       .catch((err) => toast(err.message, 'error'));
+  } else if (d.act === 'pc-right') {
+    api(`/api/admin/devices/${encodeURIComponent(d.id)}`, { method: 'PATCH', body: { [d.right]: el.checked } })
+      .then(() => toast(tr('Saved.')))
+      .catch((err) => toast(err.message, 'error'))
+      .finally(() => loadPc());
   } else if (d.act === 'auto') {
     saveSettings({ autoReconnect: el.checked });
   } else if (d.act === 'start-tailscale') {
@@ -1464,10 +1574,16 @@ document.addEventListener('submit', (e) => {
   if (e.target.id === 'pair-form') {
     e.preventDefault();
     submitPair(e.target);
+  } else if (e.target.id === 'place-form') {
+    e.preventDefault();
+    S.placeText = undefined;
+    saveSettings({ newFoldersIn: document.getElementById('place').value.trim() }).then(() => loadPc());
   }
 });
 
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'newf-name' && S.newFolder) return void (S.newFolder.name = e.target.value);
+  if (e.target.id === 'place') return void (S.placeText = e.target.value);
   if (e.target.id === 'o-path' && S.always) {
     S.always.custom = e.target.value;
     const go = document.querySelector('[data-act="always-go"]');
@@ -1491,6 +1607,7 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.id === 'newf-name') makeFolder();
   if (e.key === 'Escape') closeSheet();
 });
 

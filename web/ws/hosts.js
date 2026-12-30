@@ -82,7 +82,7 @@ function localHtml(local, o) {
         <p class="ws-small">To let another computer work on this one, show a code here and enter it there under Computers → Add a computer. It can then use the agents and folders this computer already has. It can’t change logins, keys, budgets or settings, and it can’t reach the computers this one is paired with.</p>
         ${p
           ? T`<div class="ws-callout"><dl class="ws-dl">
-              <dt>Address</dt><dd>${p.url ? `<code>${esc(p.url)}</code>` : T`<span class="ws-bad">Not on yet. Turn on the phone address in Monitor → This PC first: it needs Tailscale on both computers.</span>`}</dd>
+              <dt>Address</dt><dd>${p.url ? `<code>${esc(p.url)}</code>` : T`<span class="ws-bad">Not on yet. Turn on the phone address in Monitor → Phone setup first: it needs Tailscale on both computers.</span>`}</dd>
               <dt>Code</dt><dd><strong class="ws-code-big">${esc(code)}</strong> <span class="ws-muted ws-small">works once, until ${new Date(p.expiresAt).toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })}</span></dd>
               <dt>Fingerprint</dt><dd>${print(o.info?.fingerprint ?? tr('not available'))}<div class="ws-muted ws-small">The other computer shows this too before it connects. If it differs, stop there.</div></dd>
             </dl></div>`

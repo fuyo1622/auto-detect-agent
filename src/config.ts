@@ -54,6 +54,11 @@ export interface Config {
   selfUpdate: { feed: string; keys: string[] };
   /** HTTPS port on the tailnet for opencode's web app (Agent Monitor itself uses 443). */
   opencodePhonePort: number;
+  /** Shows web pages of this PC to phones: port here, and HTTPS port on the tailnet (opened when a phone first uses it). */
+  pagesPort: number;
+  pagesPhonePort: number;
+  /** Address phones reach `pagesPort` at. Empty = through Tailscale. */
+  pagesUrl: string;
   /** Offer the Gemini web app in the workspace. Off: every question and answer has to be copied by hand. */
   geminiWeb: boolean;
   paths: {
@@ -98,6 +103,9 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   updateRegistry: 'https://registry.npmjs.org',
   selfUpdate: { feed: 'https://github.com/fuyo1622/auto-detect-agent/releases/latest/download/update.json', keys: UPDATE_KEYS },
   opencodePhonePort: 8443,
+  pagesPort: 7422,
+  pagesPhonePort: 8444,
+  pagesUrl: '',
   geminiWeb: false,
 };
 

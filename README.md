@@ -167,6 +167,31 @@ talk to each other directly over your tailnet. A task goes on when you disconnec
 
 Problems, limits and how it works: [multi-host.md](docs/architecture/multi-host.md).
 
+## What a phone may do
+
+A paired phone can use the agents from the start: conversations, approvals, new sessions in folders the PC knows, remote
+control. Three more things are off until you turn them on **for that phone, on the PC**: Monitor → Phone setup → **Paired
+devices**. They can be turned off there again, and end at once.
+
+- **Make new folders:** **New folder** wherever a folder is chosen. The phone sends only a name; the folder is made in
+  the place set below the switches (without one, where most of your folders are).
+- **Update programs:** the **Update** buttons of the agents and of Agent Monitor work on the phone too, after a
+  confirmation there.
+- **See files, pages and conversations:**
+  - **Files & pages** in the workspace's menu lists the folders the PC knows: text, Markdown, pictures and PDFs open on
+    the phone, others can be saved to it. Nothing can be changed. Files that usually hold keys (`.env`, `*.pem`, `.git`…)
+    are only named, and what looks like a key inside other files is hidden.
+  - The same page lists the web pages that run on the PC in one of those folders, for example after `npm run dev`. **Open**
+    gives a link that works once. An HTML file opens the same way, with the files next to it.
+  - **Continue here** on a session goes on with it in the workspace, also with one of the Claude app that has no remote
+    control. It is a copy with the text so far: the original stays as it is and doesn't get what you write in the copy.
+    The conversations under **Import** can be taken over too.
+
+Pages reach the phone through a second address of this PC in your tailnet, on port 8444. It is set up when a phone first
+opens a page, and removed when no phone may see pages any more. Limits: a page that calls another port of `localhost`
+itself doesn't work from the phone, dev servers with their own HTTPS aren't listed, and pages can't install service
+workers.
+
 ## Updating the agents
 
 **Agents & accounts** in the workspace, and the **Agents** tab of the monitor, show the installed and the newest version
@@ -179,7 +204,8 @@ of each program. **Update** asks first, then runs the vendor's own updater witho
 | opencode | `opencode upgrade` | npm (`@opencode/cli`) |
 | Antigravity | `agy update` | not published there: **Check for update** runs its updater, which checks |
 
-- Only the PC can start an update. A phone just sees that there is one.
+- A phone sees that there is one. It can start it once you allow that on the PC (see
+  [What a phone may do](#what-a-phone-may-do)).
 - Nothing is updated without a click. Claude Code may still update itself, as its own settings say.
 - New models appear in the workspace without a restart, also after an update in a terminal (within `agentRefreshMinutes`).
   A reply that is running finishes on the old version. Open terminal sessions keep the old version until restarted.
@@ -314,6 +340,8 @@ npm run e2e:providers  browser test of opencode, Ollama and the Gemini API with 
                        dist\AgentMonitor.exe).
 npm run e2e:remote     browser test of Claude Code's always-on remote control from the phone, with a stand-in (about a minute;
                        e2e:remote:exe tests dist\AgentMonitor.exe)
+npm run e2e:phone      browser test of what a phone can be allowed to do: folders, updates, files, pages, going on with a
+                       session (under a minute; e2e:phone:exe tests dist\AgentMonitor.exe)
 npm run e2e:update     lets a copy of dist\AgentMonitor.exe update itself, in folders of its own (about two minutes)
 npm run e2e:window     test of the app's window, which shows on the screen for a moment (about a minute;
                        e2e:window:exe tests dist\AgentMonitor.exe).
@@ -394,6 +422,8 @@ Copy `config.example.json` to `config.json` (see Files) and change what you need
 - `selfUpdate`: `feed`, where Agent Monitor looks for its own new versions, and `keys`, the public keys it accepts instead
   of the built-in ones
 - `opencodePhonePort` (8443): the tailnet HTTPS port for opencode phone access
+- `pagesPort` (7422) and `pagesPhonePort` (8444): where web pages of this PC are shown to phones, here and on the
+  tailnet. `pagesUrl` (empty = through Tailscale): the address phones use instead
 - `geminiWeb` (false): offer the Gemini web app in the workspace, by hand. Each question gets a button that copies it and
   opens gemini.google.com, and you paste the answer back. It uses the Gemini app's own limits. Google offers no way for
   other programs to use that plan, so the workspace doesn't automate the site.
@@ -440,10 +470,15 @@ them straight from the PC), the version checks, and the app's own traffic over y
 - **What the phone can do in the monitor:** only the listed actions (reconnect or resume known sessions, restart or start the Claude
   app, start an agent, turn an agent's remote control on or off) and the settings above, except Start when you sign
   in. It can never run arbitrary commands: it starts only the four agents' own programs, in a folder from the list,
-  with a model and thinking level from the agent's list, and nothing else on the command line. It can't install or update programs.
+  with a model and thinking level from the agent's list, and nothing else on the command line. It updates programs only when you allowed that for it.
 - **What the phone can do in the workspace:** read and write conversations, use agent mode in folders from the list, and
   answer approvals. An approval lets the agent run that command on this PC, so pair only phones you trust. Profiles, API
-  keys, budgets, imports and new folders are PC-only.
+  keys and budgets are PC-only.
+- **What you can allow a phone:** new folders, updates, and seeing files, pages and the agents' own conversations, each
+  for one phone and only on the PC. Files are read-only and only from folders the PC knows, with links followed before
+  the check; your Windows profile's settings folders are never shown. A page gets a port of its own (7422), so it can't
+  read or use Agent Monitor, and it needs a one-time link from a phone that may. While a dev server is shown, the phone
+  can use everything that server offers.
 - **Other computers:** each one is paired by hand and gets a fixed list of operations, less than a phone in the monitor.
   The address must be HTTPS, and the other PC has to prove with its key that it is the one you paired. What each device
   may do, and how it is enforced: [remote-security.md](docs/architecture/remote-security.md).

@@ -335,6 +335,10 @@ code { font-family: var(--mono); font-size: 13px; background: var(--card-2); pad
 .field:disabled { opacity: 0.5; }
 .sheet .go { margin-top: 18px; }
 .muted { color: var(--text-3); }
+.newf { margin-top: 8px; }
+.newf .btns { display: flex; gap: 8px; margin-top: 8px; }
+.row.sub { padding-left: 28px; }
+.field.inset { margin-top: 8px; background: var(--card-2); }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 

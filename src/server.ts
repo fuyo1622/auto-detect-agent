@@ -12,15 +12,19 @@ import type { Logger } from './log.ts';
 import { isLang, speak, systemLang } from './i18n.ts';
 import type { Monitor } from './monitor.ts';
 import type { Notifier } from './notify.ts';
+import { PAGE_HEADER, type Pages } from './pages.ts';
+import type { DevServers } from './dev-servers.ts';
+import type { FileView } from './file-view.ts';
 import type { Pairing } from './pairing.ts';
 import type { Device, Store } from './store.ts';
-import type { Tailscale } from './tailscale.ts';
+import { isLocalPort, type Tailscale } from './tailscale.ts';
 import type { SelfUpdater } from './update.ts';
 import type { Workspace } from './workspace/service.ts';
 import { remoteOp } from './hosts/allowlist.ts';
 import { cleanName } from './hosts/identity.ts';
 import { HOST_CAPABILITIES } from './hosts/manager.ts';
-import { HttpError, readJson, readRaw, readToFile, type Ctx, type Handler, type Route } from './http-util.ts';
+import { HttpError, may, need, readJson, readRaw, readToFile, type Ctx, type Handler, type Route } from './http-util.ts';
+import { checkPlace, folderName, makeFolder, placeFor } from './new-folders.ts';
 import {
   AGENT_IDS,
   PROBLEM_HEALTHS,
@@ -32,6 +36,7 @@ import {
   type PublicState,
   type SessionAction,
 } from './types.ts';
+import { FolderError } from './workspace/folders.ts';
 
 export interface ServerDeps {
   cfg: Config;
@@ -52,6 +57,8 @@ export interface ServerDeps {
   startAtSignIn?: (on?: boolean) => Promise<boolean>;
   /** Agent Monitor's own updates. */
   updater?: SelfUpdater;
+  /** Looking at files and web pages of this PC. */
+  look?: { files: FileView; servers: DevServers; pages: Pages };
   /** The AI workspace's routes (chat, agents, profiles); missing when it could not start. */
   workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note' | 'engine'>;
 }
@@ -111,6 +118,7 @@ export class Servers {
     clearInterval(this.heartbeat);
     for (const res of this.clients.keys()) res.end();
     const ws = this.d.workspace?.close();
+    this.d.look?.pages.close();
     this.phone.close();
     this.admin.close();
     return Promise.resolve(ws);
@@ -156,6 +164,8 @@ export class Servers {
     res.setHeader('Content-Security-Policy', CSP);
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
+      // A web page that is shown to a phone reaches the programs of this PC through here, but never Agent Monitor.
+      if (req.headers[PAGE_HEADER]) throw new HttpError(403, 'Not for pages shown from the PC');
       if (admin) this.checkAdminRequest(req);
       if (url.pathname.startsWith('/api/')) {
         await this.api(req, res, url, admin);
@@ -164,7 +174,8 @@ export class Servers {
       } else {
         throw new HttpError(405, 'Method not allowed');
       }
-    } catch (e) {
+    } catch (err) {
+      const e = err instanceof FolderError ? new HttpError(400, err.message, 'bad_folder') : err;
       const status = e instanceof HttpError ? e.status : 500;
       if (status === 500) this.d.log.error('request failed:', req.method, req.url, e);
       if (!res.headersSent) sendJson(res, status, { error: status === 500 ? 'Something went wrong on the PC.' : (e as Error).message, code: e instanceof HttpError ? e.code : undefined });
@@ -279,6 +290,37 @@ export class Servers {
         return result;
       }),
       r('GET', /^\/api\/folders$/, 'any', () => d.agents.folders()),
+      // A new folder, by name, in the place the PC chose for them.
+      r('GET', /^\/api\/new-folder$/, 'any', (c) => (may(c, 'folders') ? { allowed: true, place: this.newFolderPlace() } : { allowed: false })),
+      r('POST', /^\/api\/new-folder$/, 'any', (c) => {
+        need(c, 'folders');
+        const place = this.newFolderPlace();
+        if (!place) throw new HttpError(409, 'Choose where new folders go on the PC first: Monitor → Phone setup → Paired devices.', 'no_place');
+        const name = String(c.body?.name ?? '');
+        if (d.cfg.dryRun) return { ok: true, message: 'Dry run, nothing was changed.', path: path.join(place, folderName(name)), name: folderName(name) };
+        const dir = makeFolder(place, name, d.cfg.paths.data);
+        d.agents.rememberFolder(dir);
+        d.log.info(`[${c.who}] new folder: ${dir}`);
+        this.audit(c, 'folder.new', 'ok');
+        return { ok: true, path: dir, name: path.basename(dir) };
+      }),
+      // Files of the known folders, read-only, and web pages of this PC.
+      r('GET', /^\/api\/files\/folders$/, 'any', (c) => this.look(c).files.folders()),
+      r('GET', /^\/api\/files\/list$/, 'any', (c) => this.look(c).files.list(c.url.searchParams.get('path'))),
+      r('GET', /^\/api\/files\/read$/, 'any', (c) => this.look(c).files.read(c.url.searchParams.get('path'))),
+      r('GET', /^\/api\/files\/raw$/, 'any', (c) => {
+        const { data, type, name } = this.look(c).files.raw(c.url.searchParams.get('path'));
+        // Never shown as a page of its own: this address is Agent Monitor's.
+        c.res.writeHead(200, { 'Content-Type': type, 'Content-Length': data.length, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`, 'Cache-Control': 'no-store' });
+        c.res.end(data);
+        return undefined;
+      }),
+      r('GET', /^\/api\/pages$/, 'any', (c) => this.look(c).servers.pages()),
+      r('POST', /^\/api\/pages\/open$/, 'any', async (c) => {
+        const out = await this.look(c).pages.open({ file: c.body?.path, port: c.body?.port }, c.device?.id);
+        this.audit(c, 'page.open', 'ok');
+        return out;
+      }),
       r('POST', /^\/api\/launch$/, 'any', async (c) => {
         const b = c.body ?? {};
         if (!AGENT_IDS.includes(b.agent)) throw new HttpError(400, 'Unknown agent');
@@ -302,20 +344,22 @@ export class Servers {
         if (!AGENT_IDS.includes(id as AgentId) || !AGENT_ACTIONS.has(action as AgentAction)) throw new HttpError(400, 'Unknown agent or action');
         const folder = c.body?.cwd;
         if (folder !== undefined && (typeof folder !== 'string' || folder.length > 400)) throw new HttpError(400, 'Choose a folder');
-        const result = await d.actions.agent(id as AgentId, action as AgentAction, { force: !!c.body?.force, dryRun: !!c.body?.dryRun, by: c.who, admin: c.admin, folder });
+        const result = await d.actions.agent(id as AgentId, action as AgentAction, { force: !!c.body?.force, dryRun: !!c.body?.dryRun, by: c.who, admin: c.admin, updates: may(c, 'updates'), folder });
+        if (action === 'update' && result.ok) this.audit(c, 'agent.update', 'ok');
         this.broadcast();
         return result;
       }),
       r('PATCH', /^\/api\/settings$/, 'any', async (c) => {
         const s = d.store.data.settings;
         const b = c.body ?? {};
-        if (b.startTailscale !== undefined && !c.admin) throw new HttpError(403, 'This can only be changed on the PC.');
+        if ((b.startTailscale !== undefined || b.newFoldersIn !== undefined) && !c.admin) throw new HttpError(403, 'This can only be changed on the PC.');
         if (b.keepAwake !== undefined) {
           if (!KEEP_AWAKE.has(b.keepAwake)) throw new HttpError(400, 'keepAwake must be off, while-working or always');
           s.keepAwake = b.keepAwake;
         }
         if (b.autoReconnect !== undefined) s.autoReconnect = !!b.autoReconnect;
         if (b.startTailscale !== undefined) s.startTailscale = !!b.startTailscale;
+        if (b.newFoldersIn !== undefined) s.newFoldersIn = b.newFoldersIn ? checkPlace(b.newFoldersIn, d.cfg.paths.data) : undefined;
         d.store.saveNow();
         d.log.info(`[${c.who}] settings:`, s);
         await d.awake.update(d.monitor.sessions);
@@ -387,14 +431,21 @@ export class Servers {
           dev.hosts = c.body.hosts || undefined;
         }
         if (typeof c.body?.folders === 'boolean') {
-          if (dev.kind !== 'desktop') throw new HttpError(400, 'Only another computer can be allowed to add folders.');
           dev.folders = c.body.folders || undefined;
-          d.log.info(`${dev.name} ${dev.folders ? 'may' : 'may no longer'} add folders here`);
         }
+        for (const right of ['updates', 'files'] as const) {
+          if (typeof c.body?.[right] !== 'boolean') continue;
+          if (dev.kind === 'desktop') throw new HttpError(400, 'Only a phone can be allowed that.');
+          dev[right] = c.body[right] || undefined;
+        }
+        if (c.body?.files === false) this.closePages(dev.id);
+        for (const right of ['folders', 'updates', 'files'] as const) if (typeof c.body?.[right] === 'boolean') d.log.info(`${dev.name}: ${right} ${dev[right] ? 'on' : 'off'}`);
         d.store.saveNow();
-        if (typeof c.body?.hosts === 'boolean') {
-          this.d.workspace?.hosts.changed(); // among the events it gets when its stream starts again, now with the new rights
+        if (typeof c.body?.hosts === 'boolean') this.d.workspace?.hosts.changed(); // among the events it gets when its stream starts again, now with the new rights
+        // A phone asks again what it may do when it comes back. A computer learns it with its next request: its work goes on.
+        if (dev.kind !== 'desktop') {
           this.d.workspace?.dropDevice(dev.id);
+          for (const [res, device] of this.clients) if (device === dev.id) res.end();
         }
         return publicDevice(dev);
       }),
@@ -433,23 +484,34 @@ export class Servers {
         this.broadcast();
         return result;
       }),
-      // Agent Monitor's own updates: only at this PC, and never without being asked to.
-      r('GET', /^\/api\/admin\/update$/, 'admin', () => d.updater?.get() ?? { supported: false, version: d.version, state: 'idle' }),
-      r('POST', /^\/api\/admin\/update\/check$/, 'admin', async () => {
-        try {
-          return await d.updater?.check();
-        } catch (e) {
-          throw new HttpError(502, (e as Error).message);
-        }
-      }),
-      r('POST', /^\/api\/admin\/update\/install$/, 'admin', (c) => {
-        const u = d.updater?.get();
-        if (!u?.supported || !u.latest) throw new HttpError(409, 'There is no newer version to install.');
-        const running = d.workspace?.engine.activeRuns().length ?? 0;
-        if (running && c.body?.stopRuns !== true) throw new HttpError(409, 'Replies are running in the workspace. Installing the update stops them.', 'busy');
-        d.log.info(`[${c.who}] update to ${u.latest}`);
-        d.updater!.install().catch((e) => d.log.warn('update:', (e as Error).message)); // the page follows it with GET
-        return d.updater!.get();
+      // Agent Monitor's own updates: at this PC, or from a phone that may. Never without being asked to.
+      ...(['admin', 'any'] as const).flatMap((scope) => {
+        const at = scope === 'admin' ? 'admin\\/' : '';
+        return [
+          r('GET', new RegExp(`^\\/api\\/${at}update$`), scope, (c) => {
+            need(c, 'updates');
+            return d.updater?.get() ?? { supported: false, version: d.version, state: 'idle' };
+          }),
+          r('POST', new RegExp(`^\\/api\\/${at}update\\/check$`), scope, async (c) => {
+            need(c, 'updates');
+            try {
+              return await d.updater?.check();
+            } catch (e) {
+              throw new HttpError(502, (e as Error).message);
+            }
+          }),
+          r('POST', new RegExp(`^\\/api\\/${at}update\\/install$`), scope, (c) => {
+            need(c, 'updates');
+            const u = d.updater?.get();
+            if (!u?.supported || !u.latest) throw new HttpError(409, 'There is no newer version to install.');
+            const running = d.workspace?.engine.activeRuns().length ?? 0;
+            if (running && c.body?.stopRuns !== true) throw new HttpError(409, 'Replies are running in the workspace. Installing the update stops them.', 'busy');
+            d.log.info(`[${c.who}] update to ${u.latest}`);
+            this.audit(c, 'app.update', 'ok');
+            d.updater!.install().catch((e) => d.log.warn('update:', (e as Error).message)); // the page follows it with GET
+            return d.updater!.get();
+          }),
+        ];
       }),
       r('POST', /^\/api\/admin\/shutdown$/, 'admin', () => {
         setTimeout(() => d.shutdown(), 200);
@@ -477,11 +539,36 @@ export class Servers {
   private revoke(id: string): boolean {
     const gone = this.d.store.data.devices.find((x) => x.id === id);
     const ok = this.d.pairing.revoke(id);
+    if (gone?.files) this.closePages(id);
     if (gone && ok) this.d.workspace?.note({ id, name: gone.name, kind: gone.kind ?? 'phone' }, 'device.remove', 'ok');
     for (const [res, device] of this.clients) if (device === id) res.end();
     this.d.workspace?.dropDevice(id);
     this.d.notifier.drop(id);
     return ok;
+  }
+
+  private look(c: Ctx): NonNullable<ServerDeps['look']> {
+    need(c, 'files');
+    if (!this.d.look) throw new HttpError(503, 'The workspace is not running on this computer.');
+    return this.d.look;
+  }
+
+  /** A phone may no longer see pages. Without any phone that may, their address goes too. */
+  private closePages(deviceId: string): void {
+    const { look, store, tailscale, cfg, log } = this.d;
+    look?.pages.drop(deviceId);
+    const port = String(cfg.pagesPhonePort);
+    if (store.data.devices.some((x) => x.files) || cfg.dryRun || !isLocalPort(tailscale.status.proxies?.[port] ?? '', cfg.pagesPort)) return;
+    tailscale.serveOther(cfg.pagesPhonePort, undefined).catch((e) => log.warn('pages:', (e as Error).message));
+  }
+
+  /** Among the things other devices did here, unless it was the PC itself. */
+  private audit(c: Ctx, action: string, outcome: string): void {
+    if (c.device) this.d.workspace?.note({ id: c.device.id, name: c.device.name, kind: c.device.kind ?? 'phone' }, action, outcome);
+  }
+
+  private newFolderPlace(): string | undefined {
+    return placeFor(this.d.store.data.settings.newFoldersIn, this.d.agents.folders(), this.d.cfg.paths.data);
   }
 
   /** For the tray icon, with its texts in the language of this PC. */
@@ -565,7 +652,7 @@ function whoIs(req: http.IncomingMessage, device: Device | undefined): string {
 }
 
 function publicDevice(d: Device) {
-  return { id: d.id, name: d.name, kind: d.kind ?? 'phone', hosts: !!d.hosts, folders: !!d.folders, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, app: !!d.push && !d.push.subscription, prefs: d.push?.prefs };
+  return { id: d.id, name: d.name, kind: d.kind ?? 'phone', hosts: !!d.hosts, folders: !!d.folders, updates: !!d.updates, files: !!d.files, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, app: !!d.push && !d.push.subscription, prefs: d.push?.prefs };
 }
 
 function pickPrefs(p: any) {

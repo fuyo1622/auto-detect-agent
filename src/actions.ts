@@ -21,6 +21,8 @@ export interface ActionRequest {
   by: string;
   /** Asked from this PC's dashboard (which may start agents in any folder), not from a phone. */
   admin?: boolean;
+  /** Asked from a phone that may update programs. */
+  updates?: boolean;
   /** Where to turn Claude Code's always-on remote control on. */
   folder?: string;
 }
@@ -231,8 +233,8 @@ export class Actions extends EventEmitter {
 
   /** Updates the agent's program with the vendor's own updater. It goes on in the background: the agent's status says how it went. */
   private async updateAgent(id: AgentId, status: AgentStatus, agents: Agents, req: ActionRequest): Promise<ActionResult> {
-    // Installing software on the PC is decided at the PC, not from a phone.
-    if (!req.admin) return { ok: false, message: `${status.name} can only be updated on the PC.` };
+    // Installing software on the PC is decided at the PC: there, or by a phone that was allowed to there.
+    if (!req.admin && !req.updates) return { ok: false, message: `${status.name} can only be updated on the PC, or from a phone that is allowed to.` };
     const command = agents.updateCommand(id);
     if (!req.force && !req.dryRun) {
       const { version, update, vendor, name } = status;

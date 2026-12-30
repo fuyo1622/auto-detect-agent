@@ -224,9 +224,9 @@ export function parseExport(buf: Buffer): { kind: ExportKind; conversations: Imp
   return { kind, conversations: kind === 'chatgpt' ? parseChatGPT(all) : parseClaude(all) };
 }
 
-/** The copy that was made of a conversation earlier, if it is still here. */
+/** The newest copy that was made of a conversation earlier, if one is still here. */
 export function findImported(repo: Repo, source: string): string | undefined {
-  return (repo.db.prepare('select id from conversations where source = ? limit 1').get(source) as { id: string } | undefined)?.id;
+  return (repo.db.prepare('select id from conversations where source = ? order by rowid desc limit 1').get(source) as { id: string } | undefined)?.id;
 }
 
 /** Saves one conversation with the times it had. */

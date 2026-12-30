@@ -470,7 +470,7 @@ test('a new folder on B can be added from A once B allows it: never by A’s pho
 
   const pair = await request(A.phone, 'POST', '/api/pair', { headers: H, body: { code: await A.code(), name: 'iPhone' } });
   await A.api('PATCH', `/api/admin/devices/${pair.json.device.id}`, { hosts: true });
-  assert.equal((await A.api('PATCH', `/api/admin/devices/${pair.json.device.id}`, { folders: true })).status, 400, 'nothing a phone can be allowed');
+  assert.equal((await A.api('PATCH', `/api/admin/devices/${pair.json.device.id}`, { folders: true })).status, 200, 'for new folders on A only');
   assert.equal((await A.remote(pair.json.token, 'POST', `/api/hosts/${bId}/api/ws/projects`, { path: fresh })).json.code, 'folders_off');
   await A.api('DELETE', `/api/admin/devices/${pair.json.device.id}`);
 

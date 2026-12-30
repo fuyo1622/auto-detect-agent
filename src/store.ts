@@ -16,8 +16,12 @@ export interface Device {
   installationId?: string;
   /** This phone may also use the other computers this PC is paired with. Off unless turned on at the PC. */
   hosts?: boolean;
-  /** This computer may add folders here that this PC doesn't know yet. Off unless turned on at this PC. */
+  /** A computer: it may add folders here that this PC doesn't know yet. A phone: it may make new ones. Off unless turned on at this PC. */
   folders?: boolean;
+  /** This phone may update Agent Monitor and the agents. Off unless turned on at the PC. */
+  updates?: boolean;
+  /** This phone may see the files of the known folders, web pages that run there, and the agents' own conversations. Off unless turned on at the PC. */
+  files?: boolean;
   /** The language of its pages, for push messages. Missing: English. */
   lang?: Lang;
   /** Where its notifications go: to its browser's push service, or (without `subscription`) to the Android app, which keeps a connection to this PC. */
@@ -58,6 +62,7 @@ export class Store {
         keepAwake: loaded?.settings?.keepAwake ?? defaults.keepAwake,
         autoReconnect: loaded?.settings?.autoReconnect ?? defaults.autoReconnect,
         startTailscale: loaded?.settings?.startTailscale ?? defaults.startTailscale,
+        ...(typeof loaded?.settings?.newFoldersIn === 'string' ? { newFoldersIn: loaded.settings.newFoldersIn } : {}),
         ...(isLang(loaded?.settings?.language) ? { language: loaded.settings.language } : {}),
       },
       dismissed: loaded?.dismissed ?? {},

@@ -398,6 +398,10 @@ export class Agents extends EventEmitter {
     // Started from Agent Monitor before.
     for (const l of Object.values(this.d.store.data.launched)) add(l.path, undefined, l.at);
 
+    // Claude Code trusts what is inside a folder it trusts: also a new one, which it has no record of yet.
+    const trusted = [...byKey].filter(([, f]) => f.trustedBy.includes('claude')).map(([key]) => (key.endsWith('\\') ? key : `${key}\\`));
+    for (const [key, f] of byKey) if (!f.trustedBy.includes('claude') && trusted.some((t) => key.startsWith(t))) f.trustedBy.push('claude');
+
     const list = [...byKey.values()].sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) || a.name.localeCompare(b.name)).slice(0, 60);
     this.folderCache = { at: Date.now(), list };
     return list;

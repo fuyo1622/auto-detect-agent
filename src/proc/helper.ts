@@ -93,6 +93,13 @@ export class ProcHelper {
     return fallbackSnapshot(images);
   }
 
+  /** These processes, with their working folders. Only the helper can tell those: nothing without it. */
+  async byIds(pids: number[]): Promise<ProcInfo[]> {
+    if (this.mode !== 'ok' || !pids.length) return [];
+    const r = await this.request(`pids ${pids.join(',')}`, 15000);
+    return r.ok ? buildSnapshot(Date.now(), r.procs).procs : [];
+  }
+
   /** Keep the PC from idle-sleeping. Only the helper can hold this state. */
   async setAwake(on: boolean): Promise<boolean> {
     this.awakeWanted = on;

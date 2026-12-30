@@ -18,6 +18,18 @@ export interface Ctx {
   who: string;
 }
 
+/** What a phone may do here only after it was turned on for it at the PC. */
+export type PhoneRight = 'folders' | 'updates' | 'files';
+
+/** The PC itself, or a phone with that right. Never another computer, nor a phone that comes through one. */
+export function may(c: Pick<Ctx, 'admin' | 'device'>, right: PhoneRight): boolean {
+  return c.admin || (!!c.device && c.device.kind !== 'desktop' && c.device[right] === true);
+}
+
+export function need(c: Pick<Ctx, 'admin' | 'device'>, right: PhoneRight): void {
+  if (!may(c, right)) throw new HttpError(403, 'This phone may not do that yet. Allow it on the PC: Monitor → Phone setup → Paired devices.', 'not_allowed');
+}
+
 export type Handler = (c: Ctx) => Promise<unknown> | unknown;
 
 export interface Route {

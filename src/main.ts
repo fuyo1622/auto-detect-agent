@@ -15,6 +15,9 @@ import { detectClaudeAppId } from './launch.ts';
 import { createLogger, type Logger } from './log.ts';
 import { Monitor } from './monitor.ts';
 import { Notifier } from './notify.ts';
+import { DevServers } from './dev-servers.ts';
+import { FileView } from './file-view.ts';
+import { pagesAddress, Pages } from './pages.ts';
 import { Pairing } from './pairing.ts';
 import { ProcHelper } from './proc/helper.ts';
 import { Servers } from './server.ts';
@@ -172,6 +175,18 @@ async function runAgent(cfg: Config): Promise<void> {
     log.error('the AI workspace could not start (the monitor keeps running):', e);
   }
 
+  const known = () => workspace?.knownFolders() ?? [];
+  const files = new FileView(known);
+  const devServers = new DevServers({ byIds: (pids) => helper.byIds(pids), known, notPorts: () => [cfg.phonePort, cfg.adminPort, cfg.pagesPort] });
+  const pages = new Pages({
+    port: cfg.pagesPort,
+    files,
+    servers: devServers,
+    log,
+    allowed: (id) => id === undefined || !!store.data.devices.find((d) => d.id === id)?.files,
+    publish: () => pagesAddress(cfg, tailscale),
+  });
+
   const updater = new SelfUpdater({ cfg, log, version, installed: isInstalledCopy() });
 
   let tray: ChildProcess | undefined;
@@ -210,6 +225,7 @@ async function runAgent(cfg: Config): Promise<void> {
     startAtSignIn: isInstalledCopy() ? (on) => startAtSignIn(on) : undefined,
     updater,
     workspace,
+    look: workspace && { files, servers: devServers, pages },
   });
   try {
     await servers.listen();

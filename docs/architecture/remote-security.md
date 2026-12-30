@@ -17,12 +17,14 @@ serves nothing else to a paired computer, whatever a route's own rule says.
 | Put back files that an agent changed, in the conversation's folder | yes | yes | yes |
 | Answer approvals | yes | yes | yes |
 | Agent mode in a folder the PC already knows | yes | yes | yes |
-| Add another folder and use it in agent mode | yes | only when allowed on the PC, for each computer (off by default) | **no** |
+| Add another folder and use it in agent mode | yes | only when allowed on the PC, for each computer (off by default) | only a new one, by name, in the place set on the PC; when allowed (off by default) |
+| See files (read-only), web pages running there, and the agents' own conversations | yes | **no** | only when allowed on the PC, for each phone (off by default) |
 | Choose an existing profile, switch with preview and consent | yes | yes | yes |
 | Start an agent in a terminal, in a known folder | yes | yes | yes |
 | Close, resume or reconnect terminal sessions; restart the Claude app; official remote control | yes | **no** | yes |
 | Sign in, add profiles, API keys, budgets, paid usage | yes | **no** | **no** |
-| Change settings, install or update programs | yes | **no** | some settings |
+| Change settings | yes | **no** | some settings |
+| Update the agents and Agent Monitor | yes | **no** | only when allowed on the PC, for each phone (off by default) |
 | Make, download, open or restore a backup | yes | **no** | **no** |
 | Pair or remove devices, see the audit log | yes | **no** | **no** |
 | Add, remove or rename other computers | yes | **no** | **no** |
@@ -31,6 +33,21 @@ serves nothing else to a paired computer, whatever a route's own rule says.
 
 **An approval is real power.** Whoever may answer approvals can let an agent run a command on that PC. Pair only
 computers and phones you trust.
+
+## Files and pages on a phone
+
+- Files: `src/file-view.ts` reads only, in the folders the PC knows, after following links. Names that usually hold keys
+  are refused, text goes through the same filter as the log, and a file in which that filter finds something can't be
+  saved. The settings folders of the Windows profile (`AppData`, `.ssh`…) are never shown.
+- Pages: `src/pages.ts` has a port of its own (7422 on 127.0.0.1, 8444 on the tailnet), because a page from the PC's
+  folders is not trusted: another origin means it can't read Agent Monitor's storage or use its token. A link opens it
+  once, within 5 minutes, and gives that browser a cookie for 12 hours that JavaScript can't read. Only the server that
+  was chosen answers: its port has to belong to a program that runs in a known folder, which is checked again while it is
+  used. Requests that come through there never reach Agent Monitor's own ports.
+- What a dev server offers, such as a page that runs commands, the phone can use too. Its rights are those of a program
+  the agent or you started on the PC.
+- Taking the permission away ends open pages, streams and links at once. When no phone has it, the address is removed
+  from Tailscale.
 
 ## How it is enforced
 
@@ -56,7 +73,7 @@ computers and phones you trust.
 | Size | answers over 32 MB and events over 16 MB are refused; what is kept for reconnecting pages is limited to 32 MB |
 
 Agent Monitor changes no firewall rule and publishes nothing to the internet. The phone address (`tailscale serve`) is
-the only way in, and only the user turns it on.
+the only way in, and only the user turns it on. The address for pages is the same kind, on another port.
 
 ## What stays on a host
 

@@ -1,6 +1,6 @@
 // Agent Monitor updating itself, with the built dist\AgentMonitor.exe "installed" in a sandbox: its program folder, Start
 // menu, Settings > Apps entry, data and ports (17430/17431) are stand-ins, and so is the place that publishes updates.
-// It takes a signed update, refuses a changed one, replaces itself and answers again; then a version that can't start
+// It takes a signed update (asked for by a phone that may), refuses a changed one, replaces itself and answers again; then a version that can't start
 // is taken back. The app's window opens for a moment. About two minutes. `npm run build` first, then `npm run e2e:update`.
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -69,6 +69,12 @@ const api = async (method, p, body) => {
   const r = await fetch(`http://127.0.0.1:${ADMIN}${p}`, { method, headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) }).catch(() => undefined);
   return r && { status: r.status, json: await r.json().catch(() => ({})) };
 };
+/** The same from a paired phone. */
+const phone = async (method, p, body) => {
+  const r = await fetch(`http://127.0.0.1:${PHONE}${p}`, { method, headers: { 'Content-Type': 'application/json', 'X-Agent-Client': 'e2e', Authorization: `Bearer ${token}` }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) }).catch(() => undefined);
+  return r && { status: r.status, json: await r.json().catch(() => ({})) };
+};
+let token;
 const update = async () => (await api('GET', '/api/admin/update'))?.json;
 const startedAt = async () => (await api('GET', '/api/state'))?.json?.agent?.startedAt;
 const last = () => { try { return JSON.parse(fs.readFileSync(path.join(UPDATES, 'last.json'), 'utf8')); } catch { return undefined; } };
@@ -92,12 +98,17 @@ try {
   const refused = await until(async () => { const u = await update(); return u?.error && u.state === 'idle' && u; });
   check('is deleted, and this version keeps running', /isn’t the one that was published/.test(refused?.error ?? '') && !fs.readdirSync(UPDATES).some((f) => /exe|part/.test(f)) && (await startedAt()) === first, JSON.stringify(refused));
 
-  step('the published file');
+  step('the published file, from a phone');
   published['/AgentMonitor.exe'] = next;
-  await api('POST', '/api/admin/update/install', {});
+  token = (await phone('POST', '/api/pair', { code: (await api('POST', '/api/admin/pairing')).json.code, name: 'Self-test phone' })).json.token;
+  check('a phone may not do it by itself', (await phone('POST', '/api/update/install', {})).status === 403 && (await phone('POST', '/api/admin/update/install', {})).status === 404);
+  await api('PATCH', `/api/admin/devices/${(await api('GET', '/api/admin/devices')).json[0].id}`, { updates: true });
+  check('one that is allowed to sees the new version', (await phone('GET', '/api/update')).json.latest === '98.0.0');
+  await phone('POST', '/api/update/install', {});
   const again = await until(async () => { const s = await startedAt(); return s && s !== first && s; }, 90000);
   check('the new version runs', !!again);
   check('from the program folder', sha(fs.readFileSync(INSTALLED)) === sha(next));
+  check('and the phone gets its answer there', await until(async () => (await phone('GET', '/api/update'))?.status === 200, 10000));
   check('the installer finished', await until(() => last()?.ok === true, 60000), JSON.stringify(last()));
   check('its shortcut and its entry in Settings > Apps are the sandbox’s', fs.existsSync(path.join(PROGRAMS, 'Agent Monitor.lnk')) && ps('(Get-ItemProperty $env:K).DisplayName', { K: ENTRY }) === 'Agent Monitor');
   check('the window is open again', await until(() => windows() === 1, 20000));

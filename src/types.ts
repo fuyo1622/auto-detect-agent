@@ -240,6 +240,8 @@ export interface Settings {
   autoReconnect: boolean;
   /** Open Tailscale when Agent Monitor starts and it is off. Changed on the PC only. */
   startTailscale: boolean;
+  /** Where phones make new folders. Missing: where most of the known ones are. Changed on the PC only. */
+  newFoldersIn?: string;
   /** The language of the pages on this PC, for the tray icon. Missing: that of Windows. */
   language?: Lang;
 }

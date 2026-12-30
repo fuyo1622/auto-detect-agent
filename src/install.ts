@@ -308,7 +308,7 @@ export async function uninstall(cfg: Config, opts: { purge: boolean }, say: (s: 
   await stopRunning(cfg.adminPort);
   await closeWindow(cfg);
   await stopLeftServer(cfg.paths.data).catch(() => {});
-  await turnOffPhoneAddress(cfg.phonePort).catch(() => {});
+  await turnOffPhoneAddress(cfg).catch(() => {});
   await powershell(REMOVE_SHORTCUTS_AND_ENTRY);
   // The web view's own processes let go of their files a moment after the window has closed.
   fs.rmSync(path.join(HOME, opts.purge ? '' : 'app'), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
@@ -336,14 +336,15 @@ export function removeFolderWhenFree(dir: string): ChildProcess {
   return child;
 }
 
-/** Stops `tailscale serve` from publishing the phone port (only when it points at Agent Monitor). */
-async function turnOffPhoneAddress(phonePort: number): Promise<void> {
+/** Stops `tailscale serve` from publishing the phone port and the pages (only when they point at Agent Monitor). */
+async function turnOffPhoneAddress({ phonePort, pagesPort, pagesPhonePort }: Config): Promise<void> {
   const exe = [path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Tailscale', 'tailscale.exe')].find((f) => fs.existsSync(f));
   if (!exe) return;
   const run = (args: string[]) =>
     new Promise<string>((resolve) => execFile(exe, args, { windowsHide: true, timeout: 20000 }, (_e, out) => resolve(String(out ?? ''))));
   const status = (await run(['serve', 'status', '--json'])).replace(/\s/g, '');
   if (status.includes(`127.0.0.1:${phonePort}`)) await run(['serve', '--https=443', 'off']);
+  if (status.includes(`127.0.0.1:${pagesPort}`)) await run(['serve', `--https=${pagesPhonePort}`, 'off']);
 }
 
 /** A Windows message box, for messages that must be seen when there is no console to read. */

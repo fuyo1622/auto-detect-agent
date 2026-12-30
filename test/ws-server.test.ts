@@ -998,6 +998,58 @@ test('import from this PC: the next message goes on in a copy of the session, th
   assert.equal((await local()).flatMap((s) => s.conversations).length, 6);
 });
 
+test('going on with a session from a phone: only when it may, with what the session has by now, and the session stays as it is', async () => {
+  const claudeProfile = await profileOf('claude-code');
+  const refusedYet = await phone('POST', '/api/ws/continue', { agent: 'claude', id: CLAUDE_ID });
+  assert.deepEqual([refusedYet.status, refusedYet.json.code], [403, 'not_allowed']);
+  store.data.devices[0].files = true;
+  try {
+    await admin('PATCH', `/api/ws/profiles/${claudeProfile.id}`, { settings: { allowHeadless: false } });
+    const off = await phone('POST', '/api/ws/continue', { agent: 'claude', id: CLAUDE_ID });
+    assert.deepEqual([off.status, off.json.code], [409, 'headless_off']);
+    await admin('PATCH', `/api/ws/profiles/${claudeProfile.id}`, { settings: { allowHeadless: true }, confirm: true });
+
+    // The copy from the test above goes as far as the session does: that one is opened.
+    const before = contents(cfg.paths.claudeHome);
+    const first = await phone('POST', '/api/ws/continue', { agent: 'claude', id: CLAUDE_ID });
+    assert.equal(first.json.result, 'duplicate', first.text);
+
+    // The session went on in the meantime.
+    const file = (fs.readdirSync(cfg.paths.claudeHome, { recursive: true }) as string[]).map((f) => path.join(cfg.paths.claudeHome, f)).find((f) => f.endsWith(`${CLAUDE_ID}.jsonl`))!;
+    const original = fs.readFileSync(file, 'utf8');
+    const entries = original.trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+    const last = entries.findLast((e) => e.type === 'assistant' && !e.isSidechain);
+    const at = new Date(Date.now() - 1000).toISOString();
+    fs.appendFileSync(file, `${JSON.stringify({ type: 'user', uuid: 'aaaaaaaa-0000-4000-8000-000000000001', parentUuid: last.uuid, cwd: project, sessionId: CLAUDE_ID, timestamp: at, message: { role: 'user', content: 'And a footer' } })}\n${JSON.stringify({ type: 'assistant', uuid: 'aaaaaaaa-0000-4000-8000-000000000002', parentUuid: 'aaaaaaaa-0000-4000-8000-000000000001', cwd: project, sessionId: CLAUDE_ID, timestamp: at, message: { role: 'assistant', model: 'claude-x', content: [{ type: 'text', text: 'The footer is there.' }] } })}\n`);
+    try {
+      const now = await phone('POST', '/api/ws/continue', { agent: 'claude', id: CLAUDE_ID });
+      assert.equal(now.json.result, 'imported', now.text);
+      assert.notEqual(now.json.conversationId, first.json.conversationId);
+      const c = (await phone('GET', `/api/ws/conversations/${now.json.conversationId}`)).json;
+      assert.equal(texts(c).at(-1), 'assistant: The footer is there.');
+      assert.deepEqual([c.conversation.mode, c.conversation.activeProfileId], ['agent', claudeProfile.id]);
+      // The earlier copy had been written in: it stays where it is. Asking again opens the new one.
+      assert.equal((await conv(first.json.conversationId)).conversation.archived, false);
+      assert.deepEqual((await phone('POST', '/api/ws/continue', { agent: 'claude', id: CLAUDE_ID })).json.conversationId, now.json.conversationId);
+
+      const sent = await phone('POST', `/api/ws/conversations/${now.json.conversationId}/messages`, { text: 'recall please' });
+      assert.equal(sent.status, 200, sent.text);
+      const done = await settled(now.json.conversationId);
+      assert.equal(done.messages.at(-1).status, 'complete');
+      assert.notEqual(done.sessions.at(-1).nativeSessionId, CLAUDE_ID);
+      const audit = (await admin('GET', '/api/ws/audit?limit=50')).json;
+      assert.ok((audit.entries ?? audit).some((a: any) => a.action === 'conversation.continue' && a.actorName === 'Test iPhone'), JSON.stringify(audit).slice(0, 300));
+      await admin('DELETE', `/api/ws/conversations/${now.json.conversationId}`);
+    } finally {
+      fs.writeFileSync(file, original);
+    }
+    assert.deepEqual(contents(cfg.paths.claudeHome)[path.relative(cfg.paths.claudeHome, file)], before[path.relative(cfg.paths.claudeHome, file)]);
+    for (const body of [{ agent: 'nobody', id: CLAUDE_ID }, { agent: 'claude', id: '..\\..\\state' }, {}]) assert.ok([400, 409].includes((await phone('POST', '/api/ws/continue', body)).status));
+  } finally {
+    delete store.data.devices[0].files;
+  }
+});
+
 test('import from this PC: without its folder only the text comes, and a profile has to be chosen', async () => {
   const list = await local();
   const claude = list.find((s) => s.providerId === 'claude-code')!;

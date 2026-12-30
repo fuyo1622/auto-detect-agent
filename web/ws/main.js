@@ -6,6 +6,7 @@
 import { api, ApiError, blobUrl, download, fetchBlob, fetchText, hostPath, LiveStream, profileName, settle, token, upload } from './api.js';
 import { answersOf, applyInput, askHtml, newDraft } from './ask.js';
 import { backupsHtml, restoreModal } from './backups.js';
+import { filesHtml, pageModal } from './browse.js';
 import { accepted, attachmentHtml, changesHtml, diffHtml, MAX_FILES, readyFiles, refusal, takesAny, textFileModal, undoModal, undoProblemHtml } from './files.js';
 import { contextText, freshBannerHtml, freshModal, summaryOf, summaryRequest } from './fresh.js';
 import { activeHtml, addHostModal, hostsHtml, moveFiles, moveModal, STATUS } from './hosts.js';
@@ -42,6 +43,12 @@ const W = {
   /** May the viewed computer be administered from here? Only the PC itself, never a remote one. */
   admin: false,
   localAdmin: false,
+  /** What this phone may do on the PC beyond conversations. Turned on there; everything on the PC itself. */
+  may: { folders: false, updates: false, files: false },
+  files: null,
+  newFolder: null,
+  /** The agents' own conversations on this PC, on the Import page. */
+  toImport: null,
   /** The PC that serves this page, and every computer it knows (undefined list: this device may not use others). */
   local: null,
   hosts: [],
@@ -225,6 +232,23 @@ function announce(text) {
 
 // ------------------------------------------------------------------ boot and data
 
+async function loadRights() {
+  const before = JSON.stringify(W.may);
+  try {
+    const d = W.localAdmin ? undefined : (await api('/api/whoami')).device;
+    W.may = Object.fromEntries(['folders', 'updates', 'files'].map((r) => [r, W.localAdmin || !!d?.[r]]));
+  } catch {
+    return; // asked again with the next connection
+  }
+  if (!W.may.files && (W.view === 'files' || (W.view === 'import' && !W.localAdmin))) W.view = 'chat';
+  if (!W.may.files) W.files = null;
+  if (JSON.stringify(W.may) === before) return;
+  if (W.ready) void loadFolders(), void checkNet(), render();
+}
+
+/** Those are for this PC only, not for the computers it is paired with. */
+const mayHere = (right) => !W.hostId && W.may[right];
+
 async function boot() {
   try {
     W.boot = await api('/api/ws/bootstrap');
@@ -238,6 +262,7 @@ async function boot() {
     return;
   }
   W.admin = W.localAdmin = W.boot.admin;
+  await loadRights();
   W.local = W.boot.host ?? null;
   W.hosts = W.boot.hosts ?? [];
   W.hostId = '';
@@ -302,7 +327,7 @@ async function viewHost(key, then = {}) {
   W.limits.clear();
   W.models.clear();
   W.newForm = { profileId: '', mode: 'chat', folder: '', model: '', effort: '' };
-  if (key && ['import', 'hosts', 'active'].includes(W.view)) W.view = 'chat';
+  if (key && ['import', 'files', 'hosts', 'active'].includes(W.view)) W.view = 'chat';
   if (then.view) W.view = then.view;
   W.boot = { profiles: [], providers: W.boot?.providers ?? [], projects: [], programs: [], runs: [] };
   const h = hostOf(key);
@@ -484,8 +509,9 @@ async function loadFolders() {
     if (!same()) return;
     W.boot.projects = r.projects;
     W.folders = r.folders;
+    if (mayHere('folders')) W.place = (await api('/api/new-folder')).place ?? '';
   } catch {
-    W.folders = [];
+    W.folders ??= [];
   }
 }
 
@@ -574,6 +600,7 @@ const live = new LiveStream({
   onEvent: (e) => onLive(e),
   onReset: () => void resync(true),
   onState: (s) => {
+    if (s === 'live' && W.ready && !W.localAdmin) void loadRights(); // the PC ends the connection when it changes them
     W.conn = s;
     const el = $('#ws-conn');
     if (el) {
@@ -931,7 +958,8 @@ function renderSide() {
       ${multi() ? navBtn('active', tr('Running now'), running ? `<span class="ws-tag">${running}</span>` : '') : ''}
       ${navBtn('accounts', tr('Agents & accounts'), (W.boot.programs ?? []).filter((p) => p.update?.available).length ? T`<span class="ws-tag">Update</span>` : '')}
       ${navBtn('usage', tr('Usage'))}
-      ${W.admin ? navBtn('import', tr('Import')) : ''}
+      ${mayHere('files') ? navBtn('files', tr('Files & pages')) : ''}
+      ${W.admin || mayHere('files') ? navBtn('import', tr('Import')) : ''}
       ${W.localAdmin || multi() ? navBtn('hosts', tr('Computers')) : ''}
       ${navBtn('settings', tr('Settings'))}
       <button class="ws-nav" data-w="monitor">Monitor <span class="ws-muted">sessions on this PC</span></button>
@@ -959,10 +987,10 @@ function paintNet() {
 /** Asked again once a minute, and more often while it is off: it may be turned on outside the app too. */
 async function checkNet() {
   clearTimeout(netTimer);
-  if (!W.localAdmin) return;
+  if (!W.may.updates) return;
   if (document.visibilityState === 'visible') {
     try {
-      [W.net, W.update] = await Promise.all([api('/api/admin/tailscale'), api('/api/admin/update')]);
+      [W.net, W.update] = await Promise.all([W.localAdmin ? api('/api/admin/tailscale') : null, api(updatePath())]);
       paintUpdate();
       if (['downloading', 'installing'].includes(W.update.state)) void followUpdate(); // started before this page was opened
     } catch {
@@ -973,7 +1001,9 @@ async function checkNet() {
   netTimer = setTimeout(checkNet, W.net?.installed && !W.net.running ? 10_000 : 60_000);
 }
 
-const updateNote = () => updateNoteHtml(W.localAdmin ? W.update : null, store.get('ws.update', ''));
+/** A phone that may update has an address of its own for it: the PC's is only there on the PC. */
+const updatePath = (rest = '') => `/api/${W.localAdmin ? 'admin/' : ''}update${rest}`;
+const updateNote = () => updateNoteHtml(W.may.updates ? W.update : null, store.get('ws.update', ''));
 
 function paintUpdate() {
   const el = $('#ws-update');
@@ -985,7 +1015,7 @@ async function checkUpdate() {
   W.update = { ...W.update, state: 'checking' };
   paintUpdate();
   try {
-    W.update = await api('/api/admin/update/check', { method: 'POST', body: {} });
+    W.update = await api(updatePath('/check'), { method: 'POST', body: {} });
   } catch (e) {
     W.update = { ...W.update, state: 'idle' };
     fail(e);
@@ -1002,7 +1032,7 @@ function askUpdate() {
     ok: tr('Update'),
     danger: n > 0,
     onOk: async () => {
-      W.update = await api('/api/admin/update/install', { method: 'POST', body: { stopRuns: n > 0 } });
+      W.update = await api(updatePath('/install'), { method: 'POST', body: { stopRuns: n > 0 } });
       paintUpdate();
       void followUpdate();
     },
@@ -1017,7 +1047,7 @@ async function followUpdate() {
   while (['downloading', 'installing'].includes(W.update.state) || gone) {
     await new Promise((r) => setTimeout(r, 700));
     try {
-      W.update = await api('/api/admin/update');
+      W.update = await api(updatePath());
       if (gone) return location.reload();
     } catch {
       gone ||= W.update.state === 'installing';
@@ -1085,8 +1115,11 @@ function drawMain(el) {
     el.innerHTML = topBar(tr('Usage')) + `<div class="ws-scroll"><div class="ws-page">${usageHtml()}</div></div>`;
     if (!W.usage) void loadUsage();
   } else if (W.view === 'import') {
-    if (!W.local) void loadLocal();
+    if (!W.toImport) void loadLocal();
     el.innerHTML = topBar(tr('Import conversations')) + `<div class="ws-scroll"><div class="ws-page">${importHtml()}</div></div>`;
+  } else if (W.view === 'files') {
+    if (!W.files) void openFiles('');
+    el.innerHTML = topBar(tr('Files & pages')) + `<div class="ws-scroll"><div class="ws-page" id="ws-files">${filesHtml(W.files ?? {})}</div></div>`;
   } else if (W.view === 'settings') {
     if (W.admin && !W.backups) void loadBackups();
     el.innerHTML = topBar(tr('Settings')) + `<div class="ws-scroll"><div class="ws-page">${settingsHtml()}</div></div>`;
@@ -1794,9 +1827,101 @@ function newConvHtml() {
         <option value="">Choose a folder…</option>
         ${folders.map((d) => `<option value="${esc(d.path)}" ${f.folder === d.path ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}
       </select>
-      ${W.localAdmin ? T`<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(f.typed ?? (folders.some((d) => d.path === f.folder) ? '' : f.folder))}"><button class="ws-btn" data-w="add-folder">Use</button></div>${W.hostId ? T`<p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : ''}` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? tr('that computer') : tr('the PC')} itself.</p>`}
+      ${W.localAdmin ? T`<div class="ws-row"><input id="ws-new-path" class="ws-input" placeholder="Or type a folder path, like D:\\code\\my-app" value="${esc(f.typed ?? (folders.some((d) => d.path === f.folder) ? '' : f.folder))}"><button class="ws-btn" data-w="add-folder">Use</button></div>${W.hostId ? T`<p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : ''}` : mayHere('folders') ? '' : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows. Add others on ${W.hostId ? tr('that computer') : tr('the PC')} itself.</p>`}
+      ${newFolderHtml()}
     </div>` : ''}
     ${p && p.metered ? T`<div class="ws-callout warn">${esc(p.displayName)} is billed per token by the API account${p.settings.apiEnabled ? '' : tr(', and API usage is off for it. Switch it on in Agents & accounts to use it')}.</div>` : ''}`;
+}
+
+/** A new folder is made by name, in the place the PC has for them. */
+function newFolderHtml() {
+  if (!mayHere('folders')) return '';
+  if (!W.place) return W.localAdmin ? '' : T`<p class="ws-muted ws-small">New folders can’t be made yet: choose on the PC where they go (Monitor → Phone setup → Paired devices).</p>`;
+  if (!W.newFolder) return T`<button type="button" class="ws-btn sm ws-newf" data-w="newf">New folder…</button>`;
+  return T`<div class="ws-row"><input id="ws-newf-name" class="ws-input" placeholder="Name of the new folder" aria-label="Name of the new folder" maxlength="80" autocomplete="off" spellcheck="false" value="${esc(W.newFolder.name)}"><button type="button" class="ws-btn primary" data-w="newf-go">Create</button><button type="button" class="ws-btn" data-w="newf-not">Cancel</button></div>
+    <p class="ws-muted ws-small">It is made in ${esc(W.place)} on the PC.</p>`;
+}
+
+async function makeFolder(el) {
+  const name = $('#ws-newf-name')?.value.trim();
+  if (!name) return $('#ws-newf-name')?.focus();
+  await act(async () => {
+    const made = await api('/api/new-folder', { method: 'POST', body: { name } });
+    W.newFolder = null;
+    await loadFolders();
+    if (!folderOptions().some((f) => f.path === made.path)) (W.folders ??= []).unshift({ path: made.path, name: made.name });
+    if (W.modal?.type === 'agent') W.modal.folder = made.path;
+    else {
+      W.newForm.folder = made.path;
+      W.newForm.typed = undefined;
+    }
+    redrawFolders();
+    toast(T`${made.name} is ready.`);
+  }, el);
+}
+
+/** Where the choice of a folder is right now: the dialog, or the page for a new conversation. */
+function redrawFolders() {
+  if (W.modal?.type === 'agent') renderModal();
+  else renderMain();
+  $('#ws-newf-name')?.focus();
+}
+
+// ------------------------------------------------------------------ files and pages of the PC
+
+function paintFiles() {
+  const el = $('#ws-files');
+  if (el && W.view === 'files') el.innerHTML = filesHtml(W.files ?? {});
+}
+
+/** A folder or a file, or (without a path) the start: the known folders and the pages that run now. */
+async function openFiles(path, isFile = false) {
+  const F = (W.files = { path, isFile, busy: !!path });
+  paintFiles();
+  const now = () => W.files === F;
+  try {
+    if (!path) {
+      const pages = api('/api/pages').then((p) => (F.pages = p), (e) => (F.pages = [], now() && fail(e))).then(() => now() && paintFiles());
+      F.folders = await api('/api/files/folders');
+      paintFiles();
+      return void (await pages);
+    }
+    const q = `?path=${encodeURIComponent(path)}`;
+    if (!isFile) F.list = await api(`/api/files/list${q}`);
+    else {
+      F.file = await api(`/api/files/read${q}`);
+      if (F.file.kind === 'image') {
+        fetchBlob(`/api/files/raw${q}`)
+          .then((b) => (F.url = URL.createObjectURL(b)), (e) => (F.urlError = e.message))
+          .then(() => now() && paintFiles());
+      }
+    }
+  } catch (e) {
+    F.error = e.message;
+  }
+  F.busy = false;
+  if (!now()) return;
+  paintFiles();
+  $('.ws-scroll')?.scrollTo(0, 0);
+}
+
+function showFiles(path, isFile) {
+  W.view = 'files';
+  W.drawer = false;
+  store.set('ws.view', 'files');
+  void openFiles(path, isFile);
+  render();
+}
+
+async function openPage(what, title) {
+  const m = { type: 'page', title };
+  openModal(m);
+  try {
+    m.url = (await api('/api/pages/open', { method: 'POST', body: what })).url;
+  } catch (e) {
+    m.error = e.message;
+  }
+  if (W.modal === m) renderModal();
 }
 
 function folderOptions() {
@@ -1975,7 +2100,7 @@ function programsHtml() {
     const label = u.available ? T`Update to ${esc(u.latest)}` : tr('Check for update');
     const action = running
       ? T`<button class="ws-btn sm busy" disabled>Updating…</button>`
-      : p.canUpdate && W.admin
+      : p.canUpdate && (W.admin || mayHere('updates'))
         ? `<button class="ws-btn sm ${u.available ? 'primary' : ''}" data-w="update-program" data-id="${esc(p.id)}" aria-label="${label}: ${esc(p.name)}">${label}</button>`
         : u.available
           ? T`<span class="ws-muted ws-small">Update it on that computer</span>`
@@ -1984,7 +2109,7 @@ function programsHtml() {
       <td><strong>${esc(p.name)}</strong>${recent ? `<div class="ws-small ${u.state === 'failed' ? 'ws-bad' : 'ws-muted'}" role="status">${esc(fromPC(u.message))}</div>` : ''}</td>
       <td>${esc(p.version ?? tr('unknown'))}</td>
       <td>${u.latest ? esc(u.latest) : T`<span class="ws-muted" title="Only its own updater can tell">unknown</span>`}</td>
-      <td>${W.admin || u.available || running ? action : T`<span class="ws-muted ws-small">—</span>`}</td>
+      <td>${W.admin || mayHere('updates') || u.available || running ? action : T`<span class="ws-muted ws-small">—</span>`}</td>
     </tr>`;
   });
   return T`<section class="ws-section" id="ws-programs"><div class="ws-section-h"><h2>Programs on ${esc(place())}</h2></div>
@@ -2219,7 +2344,7 @@ function usageHtml() {
 const localHelpers = { ago, shortPath, logo, name: profileName };
 
 async function loadLocal() {
-  const L = (W.local = newLocal());
+  const L = (W.toImport = newLocal());
   try {
     L.sources = await api('/api/ws/import/local');
     for (const s of L.sources) if (s.problem) s.problem = fromPC(s.problem);
@@ -2227,24 +2352,24 @@ async function loadLocal() {
     L.sources = [];
     fail(e);
   }
-  if (W.local === L && W.view === 'import') renderMain();
+  if (W.toImport === L && W.view === 'import') renderMain();
 }
 
 /** Only the list: the search box keeps its place. */
 function renderLocal() {
   const list = $('#ws-local-list');
-  if (list) list.innerHTML = localListHtml(W.local, localHelpers);
+  if (list) list.innerHTML = localListHtml(W.toImport, localHelpers);
   renderLocalBar();
 }
 
 function renderLocalBar() {
   const bar = $('#ws-local-bar');
-  if (bar) bar.innerHTML = localBarHtml(W.local);
+  if (bar) bar.innerHTML = localBarHtml(W.toImport);
 }
 
 /** One after the other: a long conversation takes a moment to read, and one that fails doesn't stop the rest. */
 async function importLocal() {
-  const L = W.local;
+  const L = W.toImport;
   const list = chosenLocal(L);
   if (!list.length || L.busy) return;
   const r = { imported: 0, empty: 0, failed: [], last: '' };
@@ -2281,8 +2406,12 @@ async function importLocal() {
 
 function importHtml() {
   const r = W.importResult;
-  return T`${localHtml(W.local, localHelpers)}
-    <section class="ws-section"><div class="ws-section-h"><h2>From ChatGPT or Claude</h2></div>
+  return T`${localHtml(W.toImport, localHelpers)}
+    ${W.admin ? exportHtml(r) : ''}`;
+}
+
+function exportHtml(r) {
+  return T`<section class="ws-section"><div class="ws-section-h"><h2>From ChatGPT or Claude</h2></div>
     <p>Bring in conversations from the data export that ChatGPT or Claude lets you download. They become <strong>local copies</strong> here: searchable, readable, and you can continue them with any profile. They are not synced with the web app, and nothing here signs in to it.</p>
     <ul class="ws-small">
       <li>ChatGPT: Settings → Data controls → Export data. You get an email with a .zip.</li>
@@ -2320,7 +2449,7 @@ function settingsHtml() {
     <section class="ws-section"><div class="ws-section-h"><h2>Backup and restore</h2></div><div id="ws-backups">${backupsHtml(W.backups)}</div></section>` : ''}
     <section class="ws-section"><div class="ws-section-h"><h2>Keyboard</h2></div>${shortcutsHtml()}</section>
     <section class="ws-section"><div class="ws-section-h"><h2>About</h2></div>
-      ${W.admin ? `<div id="ws-update">${updateHtml(W.update)}</div>` : ''}
+      ${mayHere('updates') ? `<div id="ws-update">${updateHtml(W.update)}</div>` : ''}
       <p class="ws-small">${W.hostId ? T`You are looking at ${esc(hostName())}. ` : ''}Everything runs on the computer it was started on: conversations are stored in a local database next to Agent Monitor’s settings. API keys are encrypted for your Windows account and never sent to this page.${W.boot.dryRun ? T` <strong>This copy runs in dry-run mode.</strong>` : ''}</p>
     </section>`;
 }
@@ -2401,6 +2530,7 @@ function renderModal() {
       <button role="menuitem" data-w="act-pin">${c.pinned ? tr('Unpin') : tr('Pin')}</button>
       <button role="menuitem" data-w="act-archive">${c.archived ? tr('Move out of archive') : tr('Archive')}</button>
       <button role="menuitem" data-w="act-export">Export as Markdown</button>
+      ${c.workingDir && mayHere('files') ? T`<button role="menuitem" data-w="files-here" data-path="${esc(c.workingDir)}">Files in its folder</button>` : ''}
       <button role="menuitem" data-w="switch">Switch profile or model…</button>
       ${canFresh() ? T`<button role="menuitem" data-w="fresh">Go on in a new session…</button>` : ''}
       ${multi() ? T`<button role="menuitem" data-w="move">Move to another computer…</button>` : ''}
@@ -2420,6 +2550,7 @@ function renderModal() {
       <div class="ws-modal-actions"><button type="button" class="ws-btn" data-w="modal-close">Cancel</button><button type="submit" class="ws-btn primary">${esc(m.ok ?? tr('Save'))}</button></div></form>`;
   }
   else if (m.type === 'file') body = textFileModal(m);
+  else if (m.type === 'page') body = pageModal(m);
   else if (m.type === 'undo') body = undoModal(m);
   else if (m.type === 'versions') body = versionsModal(m);
   else if (m.type === 'backup') body = restoreModal(m);
@@ -2609,7 +2740,8 @@ function agentModalHtml(m) {
     <p>In agent mode, ${esc(profileById(W.conv.conversation.activeProfileId)?.displayName ?? tr('the agent'))} can read files, change files and run commands in one folder. It asks you before running commands or changing files; you can allow once, allow for the session, or deny. The conversation so far stays.</p>
     <div class="ws-field"><label class="ws-label" for="ws-ag-folder">Folder</label>
       <select id="ws-ag-folder" class="ws-select"><option value="">Choose a folder…</option>${folders.map((d) => `<option value="${esc(d.path)}" ${d.path === m.folder ? 'selected' : ''}>${esc(d.name)} — ${esc(d.path)}</option>`).join('')}</select>
-      ${W.admin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">` : W.localAdmin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on that computer"><p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
+      ${W.admin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on this PC">` : W.localAdmin ? T`<input id="ws-ag-path" class="ws-input" placeholder="Or type a folder path on that computer"><p class="ws-muted ws-small">A folder it doesn’t know yet works once it is allowed there: Computers → May add folders.</p>` : mayHere('folders') ? '' : T`<p class="ws-muted ws-small">From here you can pick folders ${esc(place())} already knows.</p>`}
+      ${newFolderHtml()}
     </div>
     <div class="ws-modal-actions"><button class="ws-btn" data-w="modal-close">Cancel</button><button class="ws-btn primary" data-w="agent-go">Allow agent mode</button></div>`;
 }
@@ -3059,7 +3191,8 @@ document.addEventListener('click', async (e) => {
       store.set('ws.view', d.view);
       W.drawer = false;
       if (d.view === 'usage') W.usage = null;
-      if (d.view === 'import' && !W.local?.busy) W.local = null;
+      if (d.view === 'files') W.files = null;
+      if (d.view === 'import' && !W.toImport?.busy) W.toImport = null;
       if (d.view === 'hosts') W.info = W.audit = W.pairing = null;
       if (d.view === 'active') W.external = null;
       render();
@@ -3309,7 +3442,7 @@ document.addEventListener('click', async (e) => {
       await importLocal();
       break;
     case 'local-more':
-      W.local.all.add(d.id);
+      W.toImport.all.add(d.id);
       renderLocal();
       break;
     case 'pin-remove':
@@ -3398,6 +3531,39 @@ document.addEventListener('click', async (e) => {
       break;
     case 'agent-go':
       await agentGo(el);
+      break;
+    case 'newf':
+    case 'newf-not':
+      if (W.modal?.type === 'agent') W.modal.folder = $('#ws-ag-folder').value;
+      W.newFolder = d.w === 'newf' ? { name: '' } : null;
+      redrawFolders();
+      break;
+    case 'newf-go':
+      await makeFolder(el);
+      break;
+    case 'files-open':
+    case 'files-read':
+      void openFiles(d.path, d.w === 'files-read');
+      break;
+    case 'files-again':
+      void openFiles(W.files?.path ?? '', !!W.files?.isFile);
+      break;
+    case 'files-source':
+      W.files.source = !W.files.source;
+      paintFiles();
+      break;
+    case 'files-save':
+      await act(() => download(`/api/files/raw?path=${encodeURIComponent(d.path)}`, d.name), el);
+      break;
+    case 'files-here':
+      closeModal();
+      showFiles(d.path);
+      break;
+    case 'page-open':
+      await openPage(d.port ? { port: Number(d.port) } : { path: d.path }, d.port ? tr('Web page') : (W.files?.file?.name ?? tr('Web page')));
+      break;
+    case 'page-opened':
+      setTimeout(closeModal, 300); // the link itself opens the page
       break;
     case 'add-folder': {
       const v = $('#ws-new-path').value.trim();
@@ -3535,13 +3701,13 @@ document.addEventListener('change', async (e) => {
       break;
     }
     case 'local-pick':
-      W.local.picked[el.checked ? 'add' : 'delete'](el.dataset.key);
+      W.toImport.picked[el.checked ? 'add' : 'delete'](el.dataset.key);
       renderLocal();
       $(`[data-key="${CSS.escape(el.dataset.key)}"]`)?.focus();
       break;
     case 'local-all': {
-      const s = W.local.sources.find((x) => x.profileId === el.dataset.id);
-      for (const c of pickable(W.local, s)) W.local.picked[el.checked ? 'add' : 'delete'](localKey(s, c));
+      const s = W.toImport.sources.find((x) => x.profileId === el.dataset.id);
+      for (const c of pickable(W.toImport, s)) W.toImport.picked[el.checked ? 'add' : 'delete'](localKey(s, c));
       renderLocal();
       $(`[data-w-change=local-all][data-id="${CSS.escape(el.dataset.id)}"]`)?.focus();
       break;
@@ -3692,6 +3858,8 @@ document.addEventListener('input', (e) => {
     if (b && W.askDrafts.has(b.id)) applyInput(b, W.askDrafts.get(b.id), el);
   } else if (el.dataset?.webAnswer) {
     W.webDrafts.set(el.dataset.webAnswer, el.value);
+  } else if (el.id === 'ws-newf-name') {
+    if (W.newFolder) W.newFolder.name = el.value;
   } else if (el.id === 'ws-new-path') {
     W.newForm.typed = el.value; // the page may be drawn again before it is used
   } else if (el.id === 'ws-search') {
@@ -3705,7 +3873,7 @@ document.addEventListener('input', (e) => {
       s?.setSelectionRange(s.value.length, s.value.length);
     }, 250);
   } else if (el.id === 'ws-local-search') {
-    W.local.query = el.value;
+    W.toImport.query = el.value;
     renderLocal();
   } else if (el.id === 'ws-sw-text') {
     W.modal.text = el.value;
@@ -3913,6 +4081,11 @@ function takeHash() {
     const host = params.get('h');
     void viewHost(host && host !== W.local?.id ? host : '', { conv: params.get('c'), view: 'chat' });
     opened = true;
+  } else if (params.has('files')) {
+    if (W.may.files) {
+      showWorkspace();
+      showFiles(params.get('files'));
+    }
   } else if (h === 'usage' || h === 'accounts' || h === 'import' || h === 'settings' || h === 'hosts') {
     showWorkspace();
     W.view = h;
@@ -3950,7 +4123,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e) => {
     if (e.data?.type !== 'open' || !e.data.url) return;
     const u = new URL(e.data.url, location.origin);
-    if (u.hash && /^#(c=|h=|usage|accounts|hosts|new)/.test(u.hash)) {
+    if (u.hash && /^#(c=|h=|files=|usage|accounts|import|settings|hosts|new)/.test(u.hash)) {
       history.replaceState(null, '', u.pathname + u.hash);
       takeHash();
     }
@@ -3964,7 +4137,7 @@ addEventListener('resize', () => {
 });
 
 // Start: the workspace unless the user last chose the monitor (or the page was opened for it).
-const wantsMonitor = /^#(pc|agents|pair=|s=|monitor)/.test(location.hash) || (store.get('ws.surface') === 'monitor' && !/^#(c=|h=|usage|accounts|hosts|new)/.test(location.hash));
+const wantsMonitor = /^#(pc|agents|pair=|s=|monitor)/.test(location.hash) || (store.get('ws.surface') === 'monitor' && !/^#(c=|h=|files=|usage|accounts|import|settings|hosts|new)/.test(location.hash));
 applyTheme();
 if (wantsMonitor) showMonitor();
 else document.body.classList.remove('v-monitor');

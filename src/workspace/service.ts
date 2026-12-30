@@ -14,7 +14,7 @@ import type { HostTimings } from '../hosts/client.ts';
 import { cleanName, HostIdentity } from '../hosts/identity.ts';
 import { HostManager } from '../hosts/manager.ts';
 import { hostRoutes, mayUseHosts } from '../hosts/routes.ts';
-import { HttpError, type Ctx, type Route } from '../http-util.ts';
+import { HttpError, need, type Ctx, type Route } from '../http-util.ts';
 import type { Logger } from '../log.ts';
 import { normPath } from '../util.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
@@ -47,6 +47,7 @@ import { SecretStore } from './secrets.ts';
 import { seedProfiles } from './profiles.ts';
 import type { Conversation, HandoffStrategy, Message, Mode, Profile, ProviderId } from './types.ts';
 import { PROVIDER_IDS } from './types.ts';
+import type { AgentId } from '../types.ts';
 
 export interface WorkspaceDeps {
   cfg: Config;
@@ -65,6 +66,9 @@ export interface WorkspaceDeps {
 
 /** Only for devices that may use the other hosts. */
 const HOST_EVENTS = new Set(['remote', 'remote.reset', 'hosts.updated']);
+
+/** The workspace's name for an agent the monitor shows. */
+const AGENT_PROVIDER: Record<AgentId, ProviderId> = { claude: 'claude-code', codex: 'codex', antigravity: 'antigravity', opencode: 'opencode' };
 
 const ATTACH_LIMIT = 10 * 1024 * 1024;
 const IMPORT_LIMIT = 300 * 1024 * 1024;
@@ -270,8 +274,13 @@ export class Workspace {
     this.engine.bus.publish('models.updated', { providerId });
   }
 
+  /** Every folder agents may work in and this PC knows: projects too. */
+  knownFolders(): string[] {
+    return [...new Set([...this.repo.listProjects().map((p) => p.path), ...this.safeFolders().map((f) => f.path)])];
+  }
+
   /** Folders agents used recently, minus any agent mode would refuse (the home folder itself, system folders…). */
-  private safeFolders(): { path: string; name: string }[] {
+  safeFolders(): { path: string; name: string }[] {
     return this.d.agents.folders().filter((f) => {
       try {
         this.engine.checkFolder(f.path, { admin: true, name: 'PC' });
@@ -843,8 +852,26 @@ export class Workspace {
         return res;
       }, { raw: IMPORT_LIMIT }),
       // ---------------------------------------------------------- import (what the agents keep on this PC)
-      r('GET', /^\/api\/ws\/import\/local$/, 'admin', () => this.local.list(this.profiles())),
-      r('POST', /^\/api\/ws\/import\/local$/, 'admin', async (c) => {
+      r('GET', /^\/api\/ws\/import\/local$/, 'any', (c) => {
+        need(c, 'files');
+        return this.local.list(this.profiles());
+      }),
+      // Going on here with a session the monitor shows, such as one in the Claude app: a copy of it as it stands.
+      r('POST', /^\/api\/ws\/continue$/, 'any', async (c) => {
+        need(c, 'files');
+        const providerId = AGENT_PROVIDER[c.body?.agent as AgentId];
+        // Sessions are kept per login; the monitor shows those of the program's own.
+        const profile = this.profiles().filter((p) => p.providerId === providerId && p.enabled && !p.configDir).sort((a, b) => Number(b.isDefault) - Number(a.isDefault))[0];
+        if (!profile) throw new HttpError(409, 'That agent has no profile in the workspace. Add one on the PC: Agents & accounts.', 'no_profile');
+        if (providerId === 'claude-code' && !profile.settings.allowHeadless) throw new HttpError(409, 'Claude Code may not answer in the workspace yet. Allow it on the PC: Workspace → Agents & accounts → Claude Code → Edit.', 'headless_off');
+        const res = await this.local.import(profile, String(c.body.id ?? ''), true);
+        if (res.result === 'empty') throw new HttpError(409, 'Nothing was asked in that conversation yet.', 'empty');
+        if (res.result === 'imported') this.engine.bus.publish('conversations.imported', { result: res });
+        if (c.device) this.note({ id: c.device.id, name: c.device.name, kind: 'phone' }, 'conversation.continue', 'ok');
+        return res;
+      }),
+      r('POST', /^\/api\/ws\/import\/local$/, 'any', async (c) => {
+        need(c, 'files');
         const profile = this.profiles().find((p) => p.id === c.body?.profileId);
         if (!profile) throw new HttpError(400, 'That profile no longer exists.');
         const res = await this.local.import(profile, String(c.body.id ?? ''));

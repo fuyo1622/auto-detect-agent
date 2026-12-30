@@ -1,7 +1,8 @@
 // Copies conversations that Codex, Claude Code and Antigravity keep on this PC into the workspace. The agent's own
 // conversation is only read. If its folder is still there, the copy goes on where it stopped: the first new message
 // makes the agent copy its session (RunInput.fork), so the original never gets anything added to it.
-// Only for this PC's own page: a paired phone sees conversations once they have been imported, not before.
+// Only for this PC's own page and phones that may see what is on the PC. Others see conversations once they have been
+// imported, not before.
 import path from 'node:path';
 import { isNativeId, type LocalConversation } from './adapters/local.ts';
 import type { AgentAdapter } from './adapters/types.ts';
@@ -96,24 +97,30 @@ export class LocalImport {
     return !rel.startsWith('..') && !path.isAbsolute(rel);
   }
 
-  async import(p: Profile, id: string): Promise<LocalImportResult> {
+  /**
+   * To go on with a conversation here, as it stands now: the copy made earlier if nothing was added to the original since
+   * then, a new copy otherwise. An earlier copy that nobody wrote in goes to the archive.
+   */
+  async import(p: Profile, id: string, asItStands = false): Promise<LocalImportResult> {
     const { repo } = this.d;
     const adapter = this.d.adapter(p.providerId);
     if (!adapter?.readLocal || !isNativeId(id)) throw new ImportError('That conversation can’t be imported.');
     const source = localSource(p.providerId, id);
     const before = findImported(repo, source);
-    if (before) return { result: 'duplicate', conversationId: before };
+    if (before && !asItStands) return { result: 'duplicate', conversationId: before };
     let known: LocalConversation | undefined;
     let c: ImportedConversation;
     try {
       // The folder the agent itself has on record, not one the page sends.
-      known = (this.listed.get(p.id) ?? (await adapter.listLocal!(p)).conversations).find((x) => x.id === id);
+      const list = async () => (await adapter.listLocal!(p)).conversations.find((x) => x.id === id);
+      known = (asItStands ? undefined : this.listed.get(p.id)?.find((x) => x.id === id)) ?? (await list());
       if (!known) throw new Error('That conversation is no longer there.');
       c = await adapter.readLocal(p, id);
     } catch (e) {
       throw new ImportError(redactText((e as Error).message));
     }
     if (!c.messages.some((m) => m.role === 'user')) return { result: 'empty' };
+    if (before && this.has(before, c)) return { result: 'duplicate', conversationId: before, folder: repo.getConversation(before)?.workingDir };
     let folder: string | undefined;
     try {
       folder = known.folder && adapter.capabilities(p).agent ? this.d.checkFolder(known.folder) : undefined;
@@ -122,7 +129,8 @@ export class LocalImport {
     }
     return repo.tx(() => {
       const meanwhile = findImported(repo, source);
-      if (meanwhile) return { result: 'duplicate' as const, conversationId: meanwhile };
+      if (meanwhile && meanwhile !== before) return { result: 'duplicate' as const, conversationId: meanwhile };
+      if (before && repo.listMessages(before).at(-1)?.role === 'event') repo.updateConversation(before, { archived: true });
       const conv = saveCopy(repo, source, { ...c, title: known.title }, folder ? { mode: 'agent', workingDir: folder, activeProfileId: p.id } : undefined);
       if (folder) {
         const lastSeq = repo.listMessages(conv.id).at(-1)?.seq ?? 0;
@@ -133,8 +141,18 @@ export class LocalImport {
         ? `This is a copy of a conversation on this PC, without its commands and file changes. Your next message continues it in ${folder}, in a new session: the original stays as it is.`
         : 'This is a copy of a conversation on this PC, without its commands and file changes. Its folder is gone or can’t be used, so only this text can be continued: choose a profile first.';
       repo.addMessage({ conversationId: conv.id, role: 'event', status: 'complete', content: [{ type: 'notice', text }] });
-      setUpdatedAt(repo, conv.id, known.updatedAt ?? c.updatedAt);
+      if (!asItStands) setUpdatedAt(repo, conv.id, known.updatedAt ?? c.updatedAt);
       return { result: 'imported' as const, conversationId: conv.id, folder };
+    });
+  }
+
+  /** Whether a copy goes as far as the original does now. */
+  private has(conversationId: string, c: ImportedConversation): boolean {
+    const last = c.messages.at(-1)!;
+    const text = last.text.slice(0, 500_000);
+    return this.d.repo.listMessages(conversationId).some((m) => {
+      const b = m.content[0];
+      return m.role === last.role && (last.createdAt === undefined || m.createdAt === last.createdAt) && b?.type === 'text' && b.text === text;
     });
   }
 }
