@@ -5,9 +5,10 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { ClaudeModelsProber } from '../src/agents/claude-models.ts';
+import type { ClaudeServer, ClaudeServerStatus } from '../src/agents/claude-server.ts';
 import type { ClaudeUsageAnswer } from '../src/agents/claude-usage.ts';
 import type { CodexProbe } from '../src/agents/codex-rpc.ts';
-import { Agents, type RemoteChange, type TailscaleLike, type VersionChange } from '../src/agents/registry.ts';
+import { Agents, type RemoteChange, type TailscaleLike, type VersionChange, isScratch } from '../src/agents/registry.ts';
 import { fetchLatest, lastLines, runUpdater } from '../src/agents/updates.ts';
 import { loadConfig } from '../src/config.ts';
 import type { CliResult } from '../src/launch.ts';
@@ -21,7 +22,7 @@ import { baseView, memoryLog, tempDir } from './helpers.ts';
 
 type Answer = Partial<CliResult> | ((args: string[]) => Partial<CliResult>);
 
-function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error>; usage?: () => ClaudeUsageAnswer; codexAppOpen?: () => boolean } = {}) {
+function setup(t: Parameters<typeof tempDir>[0], opts: { claudeServer?: ClaudeServer; answers?: Record<string, Answer>; probes?: (args: string[]) => CodexProbe; missing?: AgentId[]; disabled?: AgentId[]; latest?: Record<string, string | Error>; usage?: () => ClaudeUsageAnswer; codexAppOpen?: () => boolean } = {}) {
   const dir = tempDir(t);
   const cfg = loadConfig(path.join(dir, 'no-config.json'));
   cfg.paths.claudeJson = path.join(dir, '.claude.json');
@@ -101,7 +102,7 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { answers?: Record<string
     if (v instanceof Error) throw v;
     return v;
   };
-  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, run, probeCodex, probeClaude, probeClaudeModels, fetchLatest, isScratch: () => false, codexAppOpen: opts.codexAppOpen });
+  const agents = new Agents({ cfg, store, log: memoryLog(), tailscale, sessions: () => sessions, claudeServer: opts.claudeServer, run, probeCodex, probeClaude, probeClaudeModels, fetchLatest, isScratch: () => false, codexAppOpen: opts.codexAppOpen });
   return { agents, cfg, dir, ran, probed, served, tsStatus, answers, store, asked, asks };
 }
 
@@ -309,6 +310,54 @@ test('turning remote control on and off runs the agent’s own command; failures
   assert.ok(ran.includes('codex.exe remote-control start'));
   assert.match(await agents.setRemote('codex', false), /off/);
   await assert.rejects(agents.setRemote('claude', true), /per session/);
+});
+
+test('scratch folders of the Claude app and temp folders are not offered', () => {
+  const home = 'C:\\Users\\me\\AppData';
+  for (const p of [`${home}\\Roaming\\Claude\\scratch-workspaces\\a\\b`, `${home}\\Local\\Claude-Data\\claude_x\\scratch-workspaces\\a\\b`, `${home}\\Local\\Temp\\x`]) assert.equal(isScratch(p), true, p);
+  for (const p of ['D:\\scratch-workspaces\\a', 'C:\\Users\\me\\Desktop\\app', `${home}\\Local\\Programs\\tool`]) assert.equal(isScratch(p), false, p);
+});
+
+test('Claude Code’s card: its always-on remote control for a folder, next to the sessions that have their own', async (t) => {
+  const now: ClaudeServerStatus = { running: [] };
+  const done: string[] = [];
+  const claudeServer = { status: () => now, asksFirst: () => 'trust', start: async (f: string) => void done.push(`on ${f}`), stop: async () => void done.push('off') } as unknown as ClaudeServer;
+  const { agents, answers } = setup(t, { claudeServer });
+  await agents.refresh();
+  const card = (sessions = [baseView({ rc: { expected: true, state: 'on' } }), baseView({ key: 'b', rc: { expected: false, state: 'off' } })]) => agents.withSessions(sessions).find((a) => a.id === 'claude')!;
+
+  assert.deepEqual(agents.get('claude')!.actions, ['refresh', 'remote-on']);
+  assert.deepEqual([card().remote.state, card().remote.always], ['on', undefined]);
+  assert.match(card().remote.detail!, /^1 of 2 sessions reachable from the Claude app\. Turn it on for a folder/);
+  assert.deepEqual([card([]).remote.state, card([]).actions], ['off', ['refresh', 'remote-on']]);
+
+  now.running = [{ pid: 1, folder: 'D:\\one', ready: false }];
+  assert.deepEqual([card([]).remote.state, card([]).remote.detail, card([]).actions], ['starting', 'Connecting to Claude.', ['refresh', 'remote-off']]);
+  now.running = [{ pid: 1, folder: 'D:\\one', ready: true, url: 'https://claude.ai/code?environment=env_1' }, { pid: 2, folder: 'D:\\two', ready: true }];
+  assert.deepEqual(card().remote, {
+    kind: 'session', state: 'on', app: 'Claude', url: 'https://claude.ai/code?environment=env_1',
+    always: [{ folder: 'D:\\one', name: 'one' }, { folder: 'D:\\two', name: 'two' }],
+    detail: 'Always on in one, two. Start new conversations there in the Claude app. Sessions reachable now: 1 of 2.',
+  });
+
+  now.running = [];
+  now.wanted = 'D:\\one';
+  assert.equal(card([]).remote.state, 'starting', 'about to be started');
+  now.error = 'Claude Code said: no network';
+  assert.deepEqual([card([]).remote.state, card([]).actions], ['error', ['refresh', 'remote-off']]);
+  assert.match(card([]).remote.detail!, /^It should be on in one, but it stopped\. Agent Monitor keeps trying\. Claude Code said: no network$/);
+
+  now.wanted = now.error = undefined;
+  assert.equal(card([baseView({ viaServer: true, rc: { expected: true, state: 'on' } })]).remote.state, 'off', 'just turned off: what ran through it ended too');
+  await assert.rejects(agents.setRemote('claude', true), /Choose a folder/);
+  assert.match(await agents.setRemote('claude', true, 'D:\\one'), /is on/);
+  assert.match(await agents.setRemote('claude', false), /is off/);
+  assert.deepEqual(done, ['on D:\\one', 'off']);
+  assert.equal(agents.asksFirst('D:\\one'), 'trust');
+
+  answers['claude.exe auth status'] = { stdout: JSON.stringify({ loggedIn: false }) };
+  await agents.refresh(true);
+  assert.deepEqual(card([]).actions.filter((a) => a.startsWith('remote')), [], 'signed out: there is nothing to turn on');
 });
 
 test('opencode: phone access publishes its service on the tailnet; the link comes from opencode pair', async (t) => {

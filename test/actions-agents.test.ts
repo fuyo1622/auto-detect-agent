@@ -7,8 +7,8 @@ import type { Agents } from '../src/agents/registry.ts';
 import { loadConfig } from '../src/config.ts';
 import type { Monitor } from '../src/monitor.ts';
 import { Store } from '../src/store.ts';
-import type { AgentId, AgentStatus, FolderOption, ResumeSpec } from '../src/types.ts';
-import { memoryLog, tempDir } from './helpers.ts';
+import type { AgentId, AgentStatus, FolderOption, ResumeSpec, SessionView } from '../src/types.ts';
+import { baseView, memoryLog, tempDir } from './helpers.ts';
 
 // Starting sessions and the agent-level actions, with a fake registry and a launcher that records instead of
 // opening Windows Terminal.
@@ -30,7 +30,7 @@ function status(id: AgentId, over: Partial<AgentStatus> = {}): AgentStatus {
   };
 }
 
-function setup(t: Parameters<typeof tempDir>[0], opts: { dryRun?: boolean; statuses?: AgentStatus[]; installed?: AgentId[] } = {}) {
+function setup(t: Parameters<typeof tempDir>[0], opts: { sessions?: SessionView[]; first?: 'consent' | 'trust'; dryRun?: boolean; statuses?: AgentStatus[]; installed?: AgentId[] } = {}) {
   const dir = tempDir(t);
   const cfg = loadConfig(path.join(dir, 'no-config.json'));
   cfg.dryRun = !!opts.dryRun;
@@ -50,11 +50,14 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { dryRun?: boolean; statu
   const agents = {
     exe: (id: AgentId) => (installed.includes(id) ? `C:\\bin\\${id}.exe` : undefined),
     get: (id: AgentId) => statuses.find((s) => s.id === id),
+    withSessions: () => statuses,
+    asksFirst: () => opts.first,
     folders: () => folders,
     rememberFolder: (p: string) => void remembered.push(p),
     refresh: async () => void calls.push('refresh'),
-    setRemote: async (id: AgentId, on: boolean) => {
-      calls.push(`setRemote ${id} ${on}`);
+    setRemote: async (id: AgentId, on: boolean, folder?: string) => {
+      calls.push(`setRemote ${id} ${on}${folder ? ` ${path.basename(folder)}` : ''}`);
+      if (id === 'claude' && calls.includes('fail')) throw new Error('Claude Code said: You must be logged in.');
       if (id === 'antigravity' && on && calls.includes('fail')) throw new Error('agy said no');
       return 'ok';
     },
@@ -72,7 +75,7 @@ function setup(t: Parameters<typeof tempDir>[0], opts: { dryRun?: boolean; statu
   } as unknown as Agents;
   const opened: ResumeSpec[] = [];
   const launcher: Launcher = { inTerminal: async (spec) => void opened.push(spec), packagedApp: async () => {} };
-  const monitor = { refreshSoon() {}, sessions: [] } as unknown as Monitor;
+  const monitor = { refreshSoon() {}, sessions: opts.sessions ?? [] } as unknown as Monitor;
   const actions = new Actions(cfg, monitor, new Store(path.join(dir, 's.json'), cfg.defaults), memoryLog(), launcher, agents);
   return { actions, opened, calls, remembered, known, other };
 }
@@ -112,6 +115,53 @@ test('Codex on standby: turning it on says who has the connection, and a session
   const r = await actions.start({ agent: 'codex', cwd: known, remote: true }, { by: 'iPhone' });
   assert.match(r.message, /PC only: the ChatGPT app has/);
   assert.ok(opened[0].command.includes('--no-daemon'));
+});
+
+const claudeCard = (over: Partial<AgentStatus> = {}) => status('claude', { remote: { kind: 'session', state: 'off', url: 'https://claude.ai/code?environment=env_1', app: 'Claude' }, actions: ['refresh', 'remote-on'], ...over });
+
+test('Claude Code’s always-on remote control: turned on from the phone for a listed folder', async (t) => {
+  const { actions, calls, opened, known, other } = setup(t, { statuses: [claudeCard()] });
+  const phone = { by: 'iPhone' };
+  assert.match((await actions.agent('claude', 'remote-on', phone)).message, /Choose a folder/);
+  assert.match((await actions.agent('claude', 'remote-on', { ...phone, folder: 'known' })).message, /Choose a folder/);
+  assert.match((await actions.agent('claude', 'remote-on', { ...phone, folder: other })).message, /listed folders/);
+  assert.match((await actions.agent('claude', 'remote-on', { ...phone, admin: true, folder: path.join(other, 'nope') })).message, /does not exist/);
+  const dry = await actions.agent('claude', 'remote-on', { ...phone, folder: known, dryRun: true });
+  assert.match(dry.plan![0], /claude remote-control --spawn same-dir in .*known$/);
+  assert.deepEqual([calls, opened], [[], []], 'nothing was done so far');
+  const r = await actions.agent('claude', 'remote-on', { ...phone, folder: known.toUpperCase() });
+  assert.equal(r.message, 'Claude Code remote control is on in known. Start new conversations there in the Claude app.');
+  assert.deepEqual(r.link, { url: 'https://claude.ai/code?environment=env_1', label: 'Open Claude' });
+  assert.deepEqual(calls, ['setRemote claude true known']);
+  calls.push('fail');
+  const failed = await actions.agent('claude', 'remote-on', { ...phone, folder: known });
+  assert.deepEqual([failed.ok, failed.message, failed.link], [false, 'Claude Code said: You must be logged in.', undefined]);
+});
+
+test('what Claude Code asks first is answered on the PC, in a terminal', async (t) => {
+  const { actions, calls, opened, known } = setup(t, { statuses: [claudeCard()], first: 'consent' });
+  const phone = await actions.agent('claude', 'remote-on', { by: 'iPhone', folder: known });
+  assert.equal(phone.ok, false);
+  assert.match(phone.message, /asks on the PC/);
+  assert.deepEqual(opened, []);
+  const pc = await actions.agent('claude', 'remote-on', { by: 'PC', admin: true, folder: known });
+  assert.match(pc.message, /answer y in the terminal/);
+  assert.deepEqual(opened, [{ cwd: known, title: 'Claude Code · Remote Control', command: ['C:\\bin\\claude.exe', 'remote-control', '--spawn', 'same-dir'] }]);
+  assert.deepEqual(calls, [], 'it runs in that terminal');
+  const trust = setup(t, { statuses: [claudeCard()], first: 'trust' });
+  assert.match((await trust.actions.agent('claude', 'remote-on', { by: 'iPhone', folder: trust.known })).message, /doesn’t trust this folder/);
+});
+
+test('turning Claude Code’s always-on remote control off asks first, and says what still works through it', async (t) => {
+  const sessions = [baseView({ viaServer: true, busy: true }), baseView({ key: 'b', busy: true }), baseView({ key: 'c', viaServer: true })];
+  const { actions, calls } = setup(t, { statuses: [claudeCard({ actions: ['refresh', 'remote-off'] })], sessions });
+  const ask = await actions.agent('claude', 'remote-off', { by: 'iPhone' });
+  assert.deepEqual([ask.needsConfirm, ask.message], [true, 'Turn off Claude Code remote control? Still working: 1.']);
+  assert.deepEqual(calls, []);
+  const off = await actions.agent('claude', 'remote-off', { by: 'iPhone', force: true });
+  assert.deepEqual([off.ok, off.message, off.link], [true, 'Claude Code remote control is off.', undefined]);
+  assert.deepEqual(calls, ['setRemote claude false']);
+  assert.match((await actions.agent('claude', 'remote-on', { by: 'iPhone' })).message, /not available/);
 });
 
 test('start: Codex with its remote control off says so, and runs without the daemon', async (t) => {

@@ -13,6 +13,7 @@ import { AGENT_IDS, type AgentAction, type AgentId, type AgentRemote, type Agent
 import { baseName, normPath, readJsonFile } from '../util.ts';
 import { probeCodex, type CodexProbe } from './codex-rpc.ts';
 import { type ClaudeModelsProber, ClaudeModelsReader, probeClaudeModels } from './claude-models.ts';
+import type { ClaudeServer, ClaudeServerStatus } from './claude-server.ts';
 import { type ClaudeUsageProber, ClaudeUsageReader, probeClaudeUsage } from './claude-usage.ts';
 import { groupLevels } from './efforts.ts';
 import { AGENTS, findProgram, parseVersion, versionLess } from './defs.ts';
@@ -48,6 +49,8 @@ export interface AgentsDeps {
   tailscale?: TailscaleLike;
   /** Live sessions, to count Claude sessions with Remote Control on. */
   sessions?: () => SessionView[];
+  /** Claude Code's always-on remote control. */
+  claudeServer?: ClaudeServer;
   /** The ChatGPT app (with Codex in it) is open on this PC. */
   codexAppOpen?: () => boolean;
   run?: Runner;
@@ -182,15 +185,26 @@ export class Agents extends EventEmitter {
     this.expectChange.set(id, Date.now() + EXPECT_CHANGE_MS);
   }
 
-  /** Claude's count comes from the session list, which changes more often than agents are checked. */
+  /** Claude's state comes from the list of sessions and programs, which changes more often than agents are checked. */
   withSessions(sessions: SessionView[]): AgentStatus[] {
-    return this.list.map((a) => (a.id === 'claude' && a.installed ? { ...a, remote: claudeRemote(sessions) } : a));
+    return this.list.map((a) => (a.id === 'claude' && a.installed ? this.withClaudeRemote(a, sessions) : a));
+  }
+
+  private withClaudeRemote(a: AgentStatus, sessions: SessionView[]): AgentStatus {
+    const server = this.d.claudeServer?.status();
+    const actions: AgentAction[] = a.actions.filter((x) => x !== 'remote-on' && x !== 'remote-off');
+    if (server?.running.length || server?.wanted) actions.push('remote-off');
+    else if (server && a.signedIn !== false) actions.push('remote-on');
+    return { ...a, remote: claudeRemote(sessions, server), actions };
   }
 
   // ------------------------------------------------------------- remote control
 
-  /** Turns the agent's always-on remote control on or off (Codex and Antigravity daemons, opencode's phone address). */
-  async setRemote(id: AgentId, on: boolean): Promise<string> {
+  /**
+   * Turns the agent's always-on remote control on or off (Codex and Antigravity daemons, opencode's phone address, Claude
+   * Code's own program for one folder).
+   */
+  async setRemote(id: AgentId, on: boolean, folder?: string): Promise<string> {
     const exe = this.exe(id);
     if (!exe) throw new Error(`${AGENTS[id].name} is not installed.`);
     this.expect(id);
@@ -222,7 +236,11 @@ export class Agents extends EventEmitter {
         message = 'opencode is no longer reachable from your phone.';
       }
     } else {
-      throw new Error('Claude Code turns Remote Control on per session: start a session with Remote Control on.');
+      const server = this.d.claudeServer;
+      if (!server) throw new Error('Claude Code turns Remote Control on per session: start a session with Remote Control on.');
+      if (on && !folder) throw new Error('Choose a folder.');
+      await (on ? server.start(folder!) : server.stop());
+      message = on ? `${AGENTS[id].name} remote control is on.` : `${AGENTS[id].name} remote control is off.`;
     }
     await this.refresh();
     return on && id === 'codex' && this.get(id)?.remote.state === 'standby' ? CODEX_STANDBY : message;
@@ -239,6 +257,11 @@ export class Agents extends EventEmitter {
     const link = parseOpencodePair(`${r.stdout}\n${r.stderr}`);
     if (!link) throw new Error(clean(`${r.stdout}\n${r.stderr}`) || 'opencode did not print a link.');
     return link;
+  }
+
+  /** What Claude Code asks on the PC before its always-on remote control can run in this folder. */
+  asksFirst(folder: string): 'consent' | 'trust' | undefined {
+    return this.d.claudeServer?.asksFirst(folder);
   }
 
   // ------------------------------------------------------------- updates
@@ -467,7 +490,7 @@ export class Agents extends EventEmitter {
   private async checkClaude(exe: string, s: AgentStatus): Promise<void> {
     const r = await this.run(exe, ['auth', 'status'], 20_000);
     Object.assign(s, parseClaudeAuth(r.stdout));
-    s.remote = claudeRemote(this.d.sessions?.() ?? []);
+    Object.assign(s, this.withClaudeRemote(s, this.d.sessions?.() ?? []));
     const login = `${s.version}\n${r.stdout}`;
     if (login !== this.claudeLogin) {
       this.claudeUsage.forget();
@@ -635,7 +658,7 @@ export function agyServiceRuns(home: string, now = Date.now()): boolean {
   }
 }
 
-function viaNode(file: string, args: string[]): [string, string[]] {
+export function viaNode(file: string, args: string[]): [string, string[]] {
   return /\.m?js$/i.test(file) ? [NODE_FOR_SCRIPTS, [file, ...args]] : [file, args];
 }
 
@@ -656,19 +679,37 @@ function blank(id: AgentId, now: number): AgentStatus {
   };
 }
 
-function claudeRemote(sessions: SessionView[]): AgentRemote {
-  const live = sessions.filter((s) => s.agent === 'claude' && s.alive);
+function claudeRemote(sessions: SessionView[], server?: ClaudeServerStatus): AgentRemote {
+  // Conversations end with the program they ran through; the list of sessions learns that a moment later.
+  const ended = server && !server.running.length;
+  const live = sessions.filter((s) => s.agent === 'claude' && s.alive && !(ended && s.viaServer));
   const on = live.filter((s) => s.rc.state === 'on').length;
+  const remote: AgentRemote = { kind: 'session', state: on ? 'on' : 'off', url: AGENTS.claude.remoteApp!.url, app: 'Claude' };
+  const reachable = on ? `${on} of ${live.length} session${live.length === 1 ? '' : 's'} reachable from the Claude app.` : '';
+  const place = (folder?: string) => ({ folder, name: baseName(folder) ?? folder });
+
+  if (server?.running.length) {
+    const ready = server.running.filter((s) => s.ready);
+    remote.always = server.running.map((s) => place(s.folder));
+    if (!ready.length) return { ...remote, state: on ? 'on' : 'starting', detail: 'Connecting to Claude.' };
+    const names = remote.always.map((f) => f.name).filter(Boolean).join(', ');
+    return {
+      ...remote,
+      state: 'on',
+      url: ready.find((s) => s.url)?.url ?? remote.url,
+      detail: [names ? `Always on in ${names}.` : 'Always on.', 'Start new conversations there in the Claude app.', on ? `Sessions reachable now: ${on} of ${live.length}.` : ''].filter(Boolean).join(' '),
+    };
+  }
+  if (server?.wanted) {
+    const f = place(server.wanted);
+    return { ...remote, always: [f], state: server.error ? 'error' : 'starting', detail: server.error ? `It should be on in ${f.name}, but it stopped. Agent Monitor keeps trying. ${server.error}` : 'Connecting to Claude.' };
+  }
+  const choice = server ? 'Turn it on for a folder to start conversations there from the Claude app.' : '';
   return {
-    kind: 'session',
-    state: on ? 'on' : 'off',
-    url: AGENTS.claude.remoteApp!.url,
-    app: 'Claude',
+    ...remote,
     detail: on
-      ? `${on} of ${live.length} session${live.length === 1 ? '' : 's'} reachable from the Claude app.`
-      : live.length
-        ? 'No session has Remote Control on. Start one with it on, or reconnect one.'
-        : 'Each session turns it on for itself. Start one with Remote Control on.',
+      ? [reachable, choice].filter(Boolean).join(' ')
+      : choice || (live.length ? 'No session has Remote Control on. Start one with it on, or reconnect one.' : 'Each session turns it on for itself. Start one with Remote Control on.'),
   };
 }
 
@@ -690,10 +731,10 @@ export function codexTrusted(toml: string): string[] {
 }
 
 /** Claude app's scratch folders and temp folders aren't places to start a session in. */
-function isScratch(p: string): boolean {
+export function isScratch(p: string): boolean {
   const n = normPath(p);
   const tmp = normPath(os.tmpdir());
-  return n.startsWith(tmp + '\\') || n === tmp || /\\appdata\\(roaming\\claude\\scratch-workspaces|local\\temp)\\/.test(n);
+  return n.startsWith(tmp + '\\') || n === tmp || /\\appdata\\((roaming|local)\\claude.*\\scratch-workspaces|local\\temp)\\/.test(n);
 }
 
 function isDir(p: string): boolean {

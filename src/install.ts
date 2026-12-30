@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getAsset, getAssetKeys } from 'node:sea';
 import { HOME, PACKAGED, type Config } from './config.ts';
+import { stopLeftServer } from './agents/claude-server.ts';
 import { BUILD, VERSION } from './version.ts';
 import { normPath, sleep } from './util.ts';
 import { recordUpdate, updatesDir } from './update.ts';
@@ -306,6 +307,7 @@ export async function uninstall(cfg: Config, opts: { purge: boolean }, say: (s: 
   if (!PACKAGED) throw new Error('Only AgentMonitor.exe can be uninstalled this way.');
   await stopRunning(cfg.adminPort);
   await closeWindow(cfg);
+  await stopLeftServer(cfg.paths.data).catch(() => {});
   await turnOffPhoneAddress(cfg.phonePort).catch(() => {});
   await powershell(REMOVE_SHORTCUTS_AND_ENTRY);
   // The web view's own processes let go of their files a moment after the window has closed.

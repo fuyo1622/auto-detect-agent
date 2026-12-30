@@ -3,7 +3,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Actions } from './actions.ts';
-import { Agents, type RemoteChange } from './agents/registry.ts';
+import { ClaudeServer } from './agents/claude-server.ts';
+import { Agents, type RemoteChange, type VersionChange, viaNode } from './agents/registry.ts';
 import { AutoReconnect } from './auto.ts';
 import { KeepAwake } from './awake.ts';
 import { CLI_COMMANDS, runCliCommand } from './cli.ts';
@@ -151,7 +152,8 @@ async function runAgent(cfg: Config): Promise<void> {
   const pairing = new Pairing(store);
   const tailscale = new Tailscale(cfg.phonePort, log, { dir: cfg.paths.tailscale });
   const awake = new KeepAwake(helper, store, log);
-  const agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions, codexAppOpen: () => monitor.codexApp });
+  const claudeServer: ClaudeServer = new ClaudeServer({ cfg, store, log, exe: () => agents.exe('claude'), scan: () => monitor.claudeServers(), sessions: () => monitor.sessions, markStopped: (key) => monitor.markStopped(key), via: viaNode });
+  const agents: Agents = new Agents({ cfg, store, log, tailscale, sessions: () => monitor.sessions, claudeServer, codexAppOpen: () => monitor.codexApp });
   monitor.agentRemoteOn = (id) => agents.get(id)?.remote.state === 'on';
   const actions = new Actions(cfg, monitor, store, log, undefined, agents);
   const auto = new AutoReconnect(store, actions, notifier, log);
@@ -220,15 +222,21 @@ async function runAgent(cfg: Config): Promise<void> {
     servers.broadcast();
     notifier.onUpdate(sessions, auto.onUpdate(sessions));
     void awake.update(sessions);
+    void claudeServer.keep();
   });
+  claudeServer.onLost = (detail) => void notifier.onAgentRemote({ id: 'claude', name: 'Claude Code', from: 'on', to: 'error', detail, expected: false, always: true });
   monitor.on('wake', (sleptMs: number) => {
     log.info(`PC woke up after ${Math.round(sleptMs / 60000)} min`);
     void tailscale.refresh(true);
+    claudeServer.retryNow();
     // Give sessions a moment to reconnect on their own before summarizing.
     setTimeout(() => notifier.onWake(sleptMs, monitor.sessions), 20000);
   });
   monitor.once('update', (sessions) => notifier.onStart(sessions));
   agents.on('update', () => servers.broadcast());
+  agents.on('version-changed', (c: VersionChange) => {
+    if (c.id === 'claude') claudeServer.renew();
+  });
   agents.on('remote-changed', (c: RemoteChange) => {
     log.info(`${c.name} remote control: ${c.from} -> ${c.to}${c.expected ? ' (from here)' : ''}`);
     notifier.onAgentRemote(c);

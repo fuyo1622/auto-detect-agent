@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { SERVER_ARGS } from './agents/claude-server.ts';
 import { AGENTS, launchCommand } from './agents/defs.ts';
 import { EFFORT_RE, joinLevel, levelsOf } from './agents/efforts.ts';
 import type { Agents } from './agents/registry.ts';
@@ -20,6 +21,8 @@ export interface ActionRequest {
   by: string;
   /** Asked from this PC's dashboard (which may start agents in any folder), not from a phone. */
   admin?: boolean;
+  /** Where to turn Claude Code's always-on remote control on. */
+  folder?: string;
 }
 
 export interface ActionResult {
@@ -76,18 +79,8 @@ export class Actions extends EventEmitter {
     if (!exe) return { ok: false, message: `${def.name} is not installed on this PC.` };
     const status = agents.get(input.agent);
 
-    const cwd = typeof input.cwd === 'string' ? input.cwd.trim().replace(/^"|"$/g, '') : '';
-    if (!cwd || !path.isAbsolute(cwd)) return { ok: false, message: 'Choose a folder.' };
-    let isDir = false;
-    try {
-      isDir = fs.statSync(cwd).isDirectory();
-    } catch {
-      /* reported below */
-    }
-    if (!isDir) return { ok: false, message: `The folder ${cwd} does not exist on the PC.` };
-    // A phone can only pick folders an agent already knows (or that were started from here before).
-    const known = agents.folders().find((f) => normPath(f.path) === normPath(cwd));
-    if (!req.admin && !known) return { ok: false, message: 'From the phone, pick one of the listed folders. Other folders can be added from the PC.' };
+    const picked = this.pickFolder(agents, input.cwd, req);
+    if (picked.refused) return picked.refused;
 
     const model = input.model?.trim() || undefined;
     if (model && (!def.launchModels || !MODEL_RE.test(model))) return { ok: false, message: 'That model name is not valid.' };
@@ -103,7 +96,7 @@ export class Actions extends EventEmitter {
     // Antigravity knows a model and its level by one id.
     const modelId = model && input.agent === 'antigravity' ? joinLevel(status?.models ?? [], model, effort) : model;
 
-    const folder = known?.path ?? cwd;
+    const folder = picked.folder;
     const name = baseName(folder) ?? folder;
     const remote = status?.remote;
     // Codex sessions are reachable only by joining its remote-control daemon, so only when that is on.
@@ -134,12 +127,30 @@ export class Actions extends EventEmitter {
     return link && result.ok ? { ...result, link } : result;
   }
 
+  /** The folder that was asked for, when it exists and may be used from there. */
+  private pickFolder(agents: Agents, input: unknown, req: ActionRequest): { folder: string; refused?: undefined } | { refused: ActionResult } {
+    const refused = (message: string) => ({ refused: { ok: false, message } });
+    const cwd = typeof input === 'string' ? input.trim().replace(/^"|"$/g, '') : '';
+    if (!cwd || !path.isAbsolute(cwd)) return refused('Choose a folder.');
+    let isDir = false;
+    try {
+      isDir = fs.statSync(cwd).isDirectory();
+    } catch {
+      /* reported below */
+    }
+    if (!isDir) return refused(`The folder ${cwd} does not exist on the PC.`);
+    // A phone can only pick folders an agent already knows (or that were started from here before).
+    const known = agents.folders().find((f) => normPath(f.path) === normPath(cwd));
+    if (!req.admin && !known) return refused('From the phone, pick one of the listed folders. Other folders can be added from the PC.');
+    return { folder: known?.path ?? cwd };
+  }
+
   /** Agent-level actions: always-on remote control, opencode's phone link, checking again. */
   async agent(id: AgentId, action: AgentAction, req: ActionRequest): Promise<ActionResult> {
     const agents = this.agents;
     if (!agents || !AGENT_IDS.includes(id)) return { ok: false, message: 'Unknown agent.' };
     const def = AGENTS[id];
-    const status = agents.get(id);
+    const status = agents.withSessions(this.monitor.sessions).find((a) => a.id === id);
     if (!status?.installed) return { ok: false, message: `${def.name} is not installed on this PC.` };
     if (!status.actions.includes(action)) return { ok: false, message: `"${action}" is not available for ${def.name} right now.` };
 
@@ -158,6 +169,7 @@ export class Actions extends EventEmitter {
     }
     if (action === 'update') return this.updateAgent(id, status, agents, req);
     const on = action === 'remote-on';
+    if (id === 'claude') return this.claudeAlways(on, status, agents, req);
     if (!on && status.remote.state === 'on' && !req.force) {
       return confirm(`Turn off ${def.name} remote control? ${status.remote.app ? `You won't reach ${def.name} from ${status.remote.app} until it is on again.` : ''}`.trim());
     }
@@ -177,6 +189,44 @@ export class Actions extends EventEmitter {
     const result = await this.execute(`agent:${id}`, `${action} · ${def.name}`, steps, req.dryRun || this.cfg.dryRun ? done : () => standby || done, req);
     if (result.ok && on && def.remoteApp) return { ...result, link: { url: def.remoteApp.url, label: `Open ${def.remoteApp.name}` } };
     return result;
+  }
+
+  /** Claude Code's always-on remote control: its own program, kept running in one folder. */
+  private async claudeAlways(on: boolean, status: AgentStatus, agents: Agents, req: ActionRequest): Promise<ActionResult> {
+    const { name } = status;
+    if (!on) {
+      const busy = this.monitor.sessions.filter((s) => s.viaServer && s.busy).length;
+      if (!req.force) {
+        return confirm(`Turn off ${name} remote control?${busy ? ` Still working: ${busy}.` : ''}`);
+      }
+      const steps: Step[] = [{ describe: 'Close claude remote-control and the conversations it runs', run: async () => void (await agents.setRemote('claude', false)) }];
+      return this.execute('agent:claude', `remote-off · ${name}`, steps, `${name} remote control is off.`, req);
+    }
+
+    const picked = this.pickFolder(agents, req.folder, req);
+    if (picked.refused) return picked.refused;
+    const { folder } = picked;
+    const first = agents.asksFirst(folder);
+    if (first && !req.admin) {
+      return {
+        ok: false,
+        message:
+          first === 'consent'
+            ? 'The first time, Claude Code asks on the PC whether to turn on Remote Control. Turn it on from the PC once, then it also works from the phone.'
+            : 'Claude Code doesn’t trust this folder yet. Open Claude Code in it once on the PC.',
+      };
+    }
+    if (first) {
+      // Its question can only be answered in a terminal. That one stays the running copy until it is closed.
+      const spec: ResumeSpec = { cwd: folder, title: `${name} · Remote Control`, command: [agents.exe('claude')!, ...SERVER_ARGS] };
+      const steps: Step[] = [{ describe: `Open Windows Terminal. ${describeLaunch(spec)}`, run: () => this.launch.inTerminal(spec, this.log) }];
+      return this.execute('agent:claude', `remote-on · ${name}`, steps, 'Claude Code asks something first: answer y in the terminal window that just opened. Remote control stays on while that window is open.', req);
+    }
+    const steps: Step[] = [{ describe: `Run claude ${SERVER_ARGS.join(' ')} in ${folder}`, run: async () => void (await agents.setRemote('claude', true, folder)) }];
+    const result = await this.execute('agent:claude', `remote-on · ${name}`, steps, `${name} remote control is on in ${baseName(folder) ?? folder}. Start new conversations there in the Claude app.`, req);
+    if (!result.ok || req.dryRun || this.cfg.dryRun) return result;
+    const url = agents.withSessions(this.monitor.sessions).find((a) => a.id === 'claude')?.remote.url;
+    return url ? { ...result, link: { url, label: 'Open Claude' } } : result;
   }
 
   /** Updates the agent's program with the vendor's own updater. It goes on in the background: the agent's status says how it went. */

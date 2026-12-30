@@ -63,6 +63,8 @@ export interface SessionFacts {
   rcUrl?: string;
   resume?: ResumeSpec;
   appRunning?: boolean;
+  /** Started from the Claude app, through `claude remote-control`: that program runs it, not a terminal. */
+  viaServer?: boolean;
 }
 
 export interface SessionView {
@@ -74,6 +76,8 @@ export interface SessionView {
   cwd?: string;
   pid?: number;
   sessionId?: string;
+  /** Started from the Claude app, through Claude Code's always-on remote control. */
+  viaServer?: boolean;
   alive: boolean;
   busy: boolean;
   /** Known to be idle (Claude's own status says so), so it is safe to restart. */
@@ -136,7 +140,8 @@ export interface QuotaWindow {
 
 /**
  * How the agent's own remote control works:
- * - session: each session turns it on for itself (Claude Code, Antigravity `--remote-control`)
+ * - session: each session turns it on for itself (Claude Code, Antigravity `--remote-control`). Claude Code can also
+ *   be on for a folder: `always`
  * - daemon: one background service carries every session (Codex, Antigravity `remote-control start`)
  * - phone-link: the agent serves its own web app; the phone opens a one-time link to it (opencode)
  */
@@ -167,6 +172,8 @@ export interface AgentRemote {
   url?: string;
   /** Name of that app or site, e.g. "ChatGPT", "Claude". */
   app?: string;
+  /** Claude Code: the folders its always-on remote control runs in, or should run in. */
+  always?: { folder?: string; name?: string }[];
 }
 
 export interface ModelOption {

@@ -52,6 +52,7 @@ const S = {
   tailscale: false, // PC only: Tailscale is installed
   folders: null, // folders a new session can start in (loaded when the New session sheet opens)
   launch: null, // the New session sheet's choices: { agent, cwd, custom, model, remote }
+  always: null, // where to turn Claude Code's always-on remote control on: { cwd, custom }
   busy: new Set(),
   sig: '',
 };
@@ -114,6 +115,7 @@ function clock(t) {
 
 function whereLabel(v) {
   if (v.host !== 'cli') return tr('Claude app');
+  if (v.viaServer) return T`${AGENT.claude} · Remote Control`;
   return T`${AGENT[v.agent] || AGENT.claude} · Terminal`;
 }
 
@@ -374,7 +376,7 @@ function liveRender() {
   renderHeader();
   renderTabs();
   if (S.tab === 'sessions' || S.tab === 'agents') renderMain();
-  if (S.sheet && !['confirm', 'launch', 'result'].includes(S.sheet.type)) renderSheet();
+  if (S.sheet && !['confirm', 'launch', 'always', 'result'].includes(S.sheet.type)) renderSheet();
   // Opened while the agents were still being checked: fill it in now that they are.
   if (S.sheet?.type === 'launch' && !S.launch?.agent && (S.state?.agents || []).some((a) => a.installed)) {
     const first = S.state.agents.find((a) => a.installed);
@@ -626,6 +628,7 @@ function renderSheet() {
 
 function sheetBody(sheet) {
   if (sheet.type === 'launch') return launchHtml();
+  if (sheet.type === 'always') return alwaysHtml();
   if (sheet.type === 'result') {
     return T`<div class="confirm">
       <h2>${esc(sheet.title)}</h2><p>${esc(sheet.text)}</p>
@@ -739,7 +742,7 @@ function agentCardHtml(a) {
   const remoteLabel = r.kind === 'phone-link' ? tr('Phone access') : r.kind === 'session' ? tr('Remote Control') : tr('Always-on remote control');
   const busy = (act) => S.busy.has(`agent:${a.id}:${act}`);
   const btns = [T`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
-  if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? tr('Working…') : tr('Turn on')}</button>`);
+  if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? tr('Working…') : a.id === 'claude' && r.state === 'on' ? tr('Turn on for a folder') : tr('Turn on')}</button>`);
   if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? tr('Working…') : tr('Turn off')}</button>`);
   if (a.actions.includes('phone-link')) btns.push(T`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
   const u = a.update || { state: 'idle' };
@@ -767,16 +770,22 @@ function agentCardHtml(a) {
   </article>`;
 }
 
-async function agentAction(id, action, { confirmed = false, force = false } = {}) {
+async function agentAction(id, action, { confirmed = false, force = false, cwd } = {}) {
   const a = S.state?.agents?.find((x) => x.id === id);
   if (!a) return;
+  if (id === 'claude' && action === 'remote-on' && !confirmed) return openAlways();
   if ((action === 'remote-on' || action === 'remote-off') && !confirmed) {
     const on = action === 'remote-on';
     const where = a.remote.kind === 'phone-link' ? tr('your phone, through your tailnet') : a.remote.app ? T`the ${a.remote.app} app or site signed in to your account` : tr('your phone');
+    const through = (S.state?.sessions || []).filter((s) => s.viaServer && s.busy).length;
+    const stops = [
+      tr('You can no longer start conversations on this PC from the Claude app. The ones that run through it stop, and are kept.'),
+      through ? T`Still working: ${through}.` : '',
+    ];
     return openSheet({
       type: 'confirm',
       title: on ? T`Turn on ${a.name} remote control?` : T`Turn off ${a.name} remote control?`,
-      text: on ? T`${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : a.remote.state === 'standby' ? tr('Codex stays reachable while the ChatGPT app is open on this PC, but not when that app is closed.') : T`You won’t reach ${a.name} from ${where} until it is on again.`,
+      text: id === 'claude' ? stops.filter(Boolean).join(' ') : on ? T`${a.name} on this PC becomes reachable from ${where}. You can turn it off here at any time.` : a.remote.state === 'standby' ? tr('Codex stays reachable while the ChatGPT app is open on this PC, but not when that app is closed.') : T`You won’t reach ${a.name} from ${where} until it is on again.`,
       yes: on ? tr('Turn on') : tr('Turn off'),
       danger: !on,
       run: { kind: 'agent', id, action },
@@ -787,7 +796,7 @@ async function agentAction(id, action, { confirmed = false, force = false } = {}
   S.busy.add(key);
   renderMain();
   try {
-    const r = await api(`/api/agents/${id}/${action}`, { method: 'POST', body: { force: force || confirmed } });
+    const r = await api(`/api/agents/${id}/${action}`, { method: 'POST', body: { force: force || confirmed, cwd } });
     if (r.needsConfirm) {
       const update = action === 'update';
       return openSheet({ type: 'confirm', title: update ? T`Update ${a.name}?` : tr('Are you sure?'), text: fromPC(r.message), yes: update ? tr('Update') : tr('Continue'), danger: !update, run: { kind: 'agent', id, action, force: true } });
@@ -819,6 +828,51 @@ async function openLaunch(agentId) {
   if (S.sheet?.type === 'launch') renderSheet();
 }
 
+/** Claude Code's always-on remote control runs in one folder, so that is asked first. */
+async function openAlways() {
+  S.always = { cwd: S.always?.cwd || '', custom: '' };
+  openSheet({ type: 'always' });
+  try {
+    S.folders = await api('/api/folders');
+  } catch (e) {
+    S.folders = S.folders || [];
+    toast(e.message, 'error');
+  }
+  if (!alwaysFolders().some((f) => f.path === S.always.cwd)) S.always.cwd = alwaysFolders()[0]?.path || '';
+  if (S.sheet?.type === 'always') renderSheet();
+}
+
+/** Only where Claude Code won't stop to ask whether it may trust the folder. */
+function alwaysFolders() {
+  return (S.folders || []).filter((f) => f.trustedBy.includes('claude'));
+}
+
+function alwaysHtml() {
+  const L = S.always;
+  const name = AGENT.claude;
+  const folders = S.folders === null ? null : alwaysFolders();
+  const field =
+    folders === null
+      ? T`<div class="row"><div class="grow muted">Loading folders…</div></div>`
+      : folders.length
+        ? T`<select id="o-folder" class="field" data-act="o-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${folderOptions(folders, L.cwd)}</select>`
+        : T`<p class="help">Claude Code doesn’t know a folder on this PC yet. Open it in one first.</p>`;
+  const custom = S.who?.admin
+    ? T`<input id="o-path" class="field" data-act="o-path" aria-label="Folder" placeholder="Or type a folder on this PC, e.g. D:\\project" value="${esc(L.custom)}" autocomplete="off" spellcheck="false">`
+    : '';
+  const asleep = S.state?.agent.settings?.keepAwake === 'off' ? T`<p class="help">Your phone can’t reach the PC while it sleeps. Settings has “Keep the PC awake”.</p>` : '';
+  return T`<div class="sheet-head"><div class="status">On ${esc(S.state?.agent.host || tr('the PC'))}</div><button class="icon-btn" data-act="close" aria-label="Close">${ICON.close}</button></div>
+    <h2>Turn on ${esc(name)} remote control</h2>
+    <p class="help">${esc(name)} keeps running in this folder on the PC. Start and continue conversations there in the Claude app or on claude.ai, signed in to your account.</p>
+    <div class="label">Folder</div>${field}${custom}
+    <button class="btn primary block go" data-act="always-go" ${L.custom.trim() || L.cwd ? '' : 'disabled'}>Turn on</button>
+    <p class="help">It stays on until you turn it off here. After a restart of the PC, it comes back when Agent Monitor runs again.</p>${asleep}`;
+}
+
+function folderOptions(folders, chosenPath) {
+  return folders.map((f) => `<option value="${esc(f.path)}" ${f.path === chosenPath ? 'selected' : ''}>${esc(f.name)} — ${esc(f.path)}</option>`).join('');
+}
+
 /** The most recent folder this agent trusts, else the most recent one. */
 function defaultFolder(agentId) {
   const list = S.folders || [];
@@ -840,9 +894,7 @@ function launchHtml() {
   let folderField;
   if (S.folders === null) folderField = T`<div class="row"><div class="grow muted">Loading folders…</div></div>`;
   else {
-    const opts = S.folders
-      .map((f) => `<option value="${esc(f.path)}" ${f.path === L.cwd ? 'selected' : ''}>${esc(f.name)} — ${esc(f.path)}</option>`)
-      .join('');
+    const opts = folderOptions(S.folders, L.cwd);
     folderField = S.folders.length
       ? T`<select id="l-folder" class="field" data-act="l-folder" aria-label="Folder" ${L.custom ? 'disabled' : ''}>${opts}</select>`
       : T`<p class="help">No folders yet. ${S.who?.admin ? tr('Type one below.') : tr('Start a session from the PC first, or open the folder once with any agent.')}</p>`;
@@ -1276,6 +1328,9 @@ document.addEventListener('click', (e) => {
     case 'ag':
       agentAction(d.agent, d.action);
       break;
+    case 'always-go':
+      agentAction('claude', 'remote-on', { confirmed: true, cwd: S.always.custom.trim() || S.always.cwd });
+      break;
     case 'close-later':
       // The link opens in a new tab; close the sheet behind it.
       setTimeout(closeSheet, 300);
@@ -1392,6 +1447,8 @@ document.addEventListener('change', (e) => {
   } else if (d.act === 'l-folder' && S.launch) {
     S.launch.cwd = el.value;
     renderSheet();
+  } else if (d.act === 'o-folder' && S.always) {
+    S.always.cwd = el.value;
   } else if (d.act === 'l-model' && S.launch) {
     S.launch.effort = keepLevel(S.state?.agents?.find((x) => x.id === S.launch.agent)?.models ?? [], el.value, S.launch.effort);
     S.launch.model = el.value;
@@ -1411,6 +1468,14 @@ document.addEventListener('submit', (e) => {
 });
 
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'o-path' && S.always) {
+    S.always.custom = e.target.value;
+    const go = document.querySelector('[data-act="always-go"]');
+    if (go) go.disabled = !(S.always.custom.trim() || S.always.cwd);
+    const sel = document.getElementById('o-folder');
+    if (sel) sel.disabled = !!S.always.custom.trim();
+    return;
+  }
   if (e.target.id === 'l-path' && S.launch) {
     // Typing must not lose focus: update only what depends on the typed path.
     S.launch.custom = e.target.value;

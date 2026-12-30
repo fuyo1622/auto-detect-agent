@@ -193,7 +193,7 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
 
 | Agent | Plan shown | Usage | Remote control | Continue on the phone in |
 |---|---|---|---|---|
-| Claude Code | Claude Pro, Max… | 5-hour and weekly limits | per session (`--remote-control`) | Claude app (claude.ai/code) |
+| Claude Code | Claude Pro, Max… | 5-hour and weekly limits | always-on for one folder (`claude remote-control`), and per session | Claude app (claude.ai/code) |
 | Codex | ChatGPT Plus, Pro… | 5-hour and weekly limits | always-on, for the whole PC (`codex remote-control`) | ChatGPT app → Codex |
 | Antigravity | Google account | per model group, 5 hours and week | always-on (`agy remote-control`), and per session | Antigravity app or site |
 | opencode | its sign-ins | not reported | phone access over your tailnet (see below) | Safari, with a one-time link |
@@ -205,6 +205,17 @@ The **Agents** tab has a card for each agent: version, plan, remote control, and
 - **Turn on / Turn off** (Codex and Antigravity): their always-on remote control makes the agent reachable from its
   app on your account even with no session open. It asks first, since it opens this PC to that app. If it stops by
   itself, the phone gets a notification.
+- **Turn on / Turn off** (Claude Code): pick a folder, and `claude remote-control` runs there in the background, so you
+  can start new conversations in that folder from the Claude app or claude.ai, on your Claude plan.
+  - One folder at a time. Conversations that are already open elsewhere, such as in the Claude app on the PC, are not
+    part of it.
+  - It stays on until you turn it off here. Agent Monitor starts it again when it ends by itself (Claude Code gives up
+    after about 10 minutes without a network), after a restart of the PC, and after an update of Claude Code once no
+    conversation works through it. When that fails several times in a row, the phone gets a notification.
+  - The phone can only pick the folders it is offered; the PC can use any folder.
+  - The first time, Claude Code asks on the PC whether to turn on Remote Control, and once per folder whether to trust
+    it. Turned on at the PC, a terminal opens for that answer. From then on the phone can do it alone.
+  - Conversations never run on an API key: the variables with keys are not passed on.
 - **Standby** (Codex): ChatGPT takes one connection per PC, and the ChatGPT app has it while it is open here with its
   own remote access on. Codex is reachable on the phone through that app; the connection turned on here takes over
   when the app closes.
@@ -301,6 +312,8 @@ npm run e2e:hosts      browser test with two copies that work with each other (a
 npm run e2e:providers  browser test of opencode, Ollama and the Gemini API with stand-ins, long conversations, the note about a new
                        version and the phone page in the Android app (about a minute; e2e:providers:exe tests
                        dist\AgentMonitor.exe).
+npm run e2e:remote     browser test of Claude Code's always-on remote control from the phone, with a stand-in (about a minute;
+                       e2e:remote:exe tests dist\AgentMonitor.exe)
 npm run e2e:update     lets a copy of dist\AgentMonitor.exe update itself, in folders of its own (about two minutes)
 npm run e2e:window     test of the app's window, which shows on the screen for a moment (about a minute;
                        e2e:window:exe tests dist\AgentMonitor.exe).

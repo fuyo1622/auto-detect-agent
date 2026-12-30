@@ -283,6 +283,9 @@ test('an agent’s always-on remote control that drops by itself is pushed; chan
   await settle();
   assert.equal(sent.length, 2);
   assert.equal(sent[1].payload.body, 'It was on and now has an error.');
+  assert.equal(notifier.onAgentRemote({ ...base, id: 'claude', name: 'Claude Code', to: 'error', detail: 'Claude Code said: no network', always: true }), true, 'its always-on remote control');
+  await settle();
+  assert.deepEqual([sent[2].payload.title, sent[2].payload.body], ['Claude Code remote control stopped', 'It was on and now has an error. Claude Code said: no network']);
 });
 
 test('what happens on other computers goes only to phones that may use them, and that left it on', async () => {

@@ -39,8 +39,14 @@ const RELIST_MS = 5000;
 
 const CLI_SUBCOMMANDS = new Set([
   'agents', 'attach', 'auth', 'auto-mode', 'doctor', 'gateway', 'import', 'install', 'logs', 'mcp', 'plugin',
-  'plugins', 'project', 'respawn', 'rm', 'setup-token', 'stop', 'kill', 'ultrareview', 'update', 'upgrade',
+  'plugins', 'project', 'rc', 'remote-control', 'respawn', 'rm', 'setup-token', 'stop', 'kill', 'ultrareview', 'update', 'upgrade',
 ]);
+
+/** `claude remote-control`, the program behind the always-on remote control. Its children are the conversations. */
+export function isRemoteServer(proc: ProcInfo): boolean {
+  const word = splitCommandLine(proc.cmd ?? '')[1]?.toLowerCase();
+  return word === 'remote-control' || word === 'rc';
+}
 
 export function bridgeUrl(bridgeSessionId: string): string {
   return `https://claude.ai/code/${bridgeSessionId.replace(/^cse_/, 'session_')}`;
@@ -52,6 +58,8 @@ export function projectSlug(cwd: string): string {
 }
 
 export class ClaudeSource {
+  /** The `claude remote-control` processes of the last scan. */
+  servers: ProcInfo[] = [];
   private readonly cfg: Config;
   private readonly transcriptPaths = new Map<string, string>();
   private projectDirs: string[] = [];
@@ -95,6 +103,9 @@ export class ClaudeSource {
 
     const sessionProcs = snap.procs.filter((p) => p.name.toLowerCase() === 'claude.exe' && !!p.exe && !/\\WindowsApps\\/i.test(p.exe));
 
+    this.servers = sessionProcs.filter(isRemoteServer);
+    const serverPids = new Set(this.servers.map((p) => p.pid));
+
     const facts: SessionFacts[] = [];
     const linked = new Set<RegistryEntry>();
     const claimed = new Set<string>();
@@ -103,23 +114,25 @@ export class ClaudeSource {
     // Pass 1: processes we can identify from the registry or their command line.
     for (const proc of sessionProcs) {
       const args = splitCommandLine(proc.cmd ?? '').slice(1);
-      const desktop = proc.ppid === appPid || args.includes('--input-format');
+      // They look like the Claude app's sessions (a program talks to them), but restarting that app wouldn't help them.
+      const viaServer = proc.ppid !== undefined && serverPids.has(proc.ppid);
+      const desktop = !viaServer && (proc.ppid === appPid || args.includes('--input-format'));
       const reg = (regByPid.get(proc.pid) ?? []).find((r) => sameProcess(r, proc));
       if (reg) linked.add(reg);
       // One-off commands register too. Their process is alive, so the record is not a crash either.
-      if (args.includes('--no-session-persistence') || (!desktop && !isInteractiveCli(args))) {
+      if (args.includes('--no-session-persistence') || (!desktop && !viaServer && !isInteractiveCli(args))) {
         if (reg) this.oneOffs.add(recordId(reg));
         continue;
       }
       if (reg?.spare) continue;
       // The Claude app also runs helper processes; only the ones it registered are sessions.
-      if (desktop && !reg) continue;
+      if ((desktop || viaServer) && !reg) continue;
       // With --fork-session the conversation gets a new id, so --resume points at the parent.
       const fromArgs = args.includes('--fork-session') ? undefined : flagValue(args, ['--resume', '-r', '--session-id']);
       const sessionId = reg?.sessionId ?? (fromArgs && UUID_RE.test(fromArgs) ? fromArgs : undefined);
       if (sessionId) {
         claimed.add(sessionId);
-        facts.push(this.liveFacts(proc, args, desktop, reg, sessionId));
+        facts.push(this.liveFacts(proc, args, desktop, reg, sessionId, viaServer));
       } else {
         pendingCwdLookups.push({ proc, args, desktop });
       }
@@ -139,7 +152,9 @@ export class ClaudeSource {
     for (const f of facts) {
       if (!f.sessionId || f.procStartMs === undefined) continue;
       for (const reg of registry) {
-        if (reg.sessionId !== f.sessionId || linked.has(reg) || this.superseded[recordId(reg)]) continue;
+        // A remote conversation that comes back after a restart has the same address, and can have another id here.
+        const same = reg.sessionId === f.sessionId || (f.viaServer && !!reg.bridgeSessionId && bridgeUrl(reg.bridgeSessionId) === f.rcUrl);
+        if (!same || linked.has(reg) || this.superseded[recordId(reg)]) continue;
         if ((fileTimeToMs(reg.procStart) ?? reg.startedAt ?? Infinity) < f.procStartMs) {
           this.superseded[recordId(reg)] = now;
           changed = true;
@@ -184,7 +199,7 @@ export class ClaudeSource {
     return facts;
   }
 
-  private liveFacts(proc: ProcInfo, args: string[], desktop: boolean, reg: RegistryEntry | undefined, sessionId: string | undefined): SessionFacts {
+  private liveFacts(proc: ProcInfo, args: string[], desktop: boolean, reg: RegistryEntry | undefined, sessionId: string | undefined, viaServer = false): SessionFacts {
     const transcriptPath = sessionId ? this.findTranscript(sessionId) : undefined;
     const meta = this.metaFor(sessionId, reg?.hostSessionId);
     const cwd = reg?.cwd ?? proc.cwd;
@@ -222,9 +237,11 @@ export class ClaudeSource {
       staleRecord: false,
       lastKnownBusy: phase === 'busy',
       rcExpected,
-      rcState: reg ? (rcOn ? 'on' : 'off') : 'unknown',
+      // Through the always-on remote control the connection is that program's, which also brings it back.
+      rcState: viaServer || rcOn ? 'on' : reg ? 'off' : 'unknown',
       rcUrl,
-      resume: cwd ? { cwd, title, command } : undefined,
+      resume: cwd && (!viaServer || transcriptPath) ? { cwd, title, command } : undefined,
+      ...(viaServer ? { viaServer } : {}),
     };
   }
 
@@ -234,6 +251,7 @@ export class ClaudeSource {
     const meta = this.metaFor(sessionId, reg.hostSessionId);
     const cwd = reg.cwd;
     const title = meta?.title ?? reg.name ?? baseName(cwd) ?? 'Claude session';
+    const viaServer = reg.entrypoint === 'sdk-cli' && !!reg.bridgeSessionId;
     return {
       key: `claude:${sessionId}`,
       host: reg.entrypoint === 'claude-desktop' ? 'desktop' : 'cli',
@@ -252,7 +270,9 @@ export class ClaudeSource {
       rcExpected: !!reg.bridgeSessionId,
       rcState: 'n/a',
       rcUrl: reg.bridgeSessionId ? bridgeUrl(reg.bridgeSessionId) : undefined,
-      resume: cwd ? { cwd, title, command: [this.cfg.claudeCommand, '--remote-control', '--resume', sessionId] } : undefined,
+      ...(viaServer ? { viaServer } : {}),
+      // One that nothing was said in has nothing to go back to.
+      resume: cwd && (!viaServer || transcriptPath) ? { cwd, title, command: [this.cfg.claudeCommand, '--remote-control', '--resume', sessionId] } : undefined,
     };
   }
 

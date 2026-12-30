@@ -325,6 +325,31 @@ test('"Stopped" marks and superseded records survive an agent restart', async ()
   assert.notEqual(restarted.sessions.find((v) => v.key === `claude:${S8}`)?.health, 'dead', 'the old crash record stays history');
 });
 
+test('a conversation of the always-on remote control that comes back is listed once, whatever id it has here', async () => {
+  const [before, after] = ['12121212-1111-4111-8111-111111111111', '34343434-1111-4111-8111-111111111111'];
+  const child = (pid: number, ppid: number, start: number) => proc(pid, start, '--print --sdk-url https://x --session-id cse_01RC --input-format stream-json', { ppid });
+  const record = { status: 'idle', entrypoint: 'sdk-cli', bridgeSessionId: 'session_01RC' };
+  const listed = () => monitor.sessions.filter((s) => s.viaServer).map((s) => [s.sessionId, s.health]);
+  procs = [proc(1201, Date.now() - 9000, 'remote-control --spawn same-dir'), child(1202, 1201, Date.now() - 8000)];
+  writeRegistry(1202, Date.now() - 8000, { ...record, sessionId: before });
+  await scan();
+  assert.deepEqual(listed(), [[before, 'waiting']]);
+  assert.deepEqual(monitor.claudeServers().map((s) => s.pid), [1201]);
+  procs = [];
+  await scan();
+  assert.deepEqual(listed(), [[before, 'ended']], 'closed, not a crash');
+  procs = [proc(1301, Date.now() - 2000, 'remote-control --spawn same-dir'), child(1302, 1301, Date.now() - 1000)];
+  writeRegistry(1302, Date.now() - 1000, { ...record, sessionId: after });
+  await scan();
+  assert.deepEqual(listed(), [[after, 'waiting']]);
+  removeRegistry(1202);
+  await scan();
+  assert.deepEqual(listed(), [[after, 'waiting']]);
+  procs = [];
+  removeRegistry(1302);
+  await scan();
+});
+
 test('which buttons each kind of session gets', () => {
   const base = { key: 'k', title: 't', phase: 'idle' as const, registered: true, staleRecord: false, lastKnownBusy: false, rcExpected: false, rcState: 'n/a' as const, resume: { cwd: work, title: 't', command: ['x'] } };
   const f = (host: 'cli' | 'desktop', alive: boolean, appRunning?: boolean, appId: string | undefined = 'Claude_x!Claude') => actionsFor({ ...base, host, alive, appRunning }, appId);
@@ -334,4 +359,7 @@ test('which buttons each kind of session gets', () => {
   assert.deepEqual(f('desktop', false, true), ['dismiss'], 'the running app reopens it itself');
   assert.deepEqual(f('desktop', false, false), ['start-app', 'dismiss']);
   assert.deepEqual(f('desktop', true, true, ''), [], 'no Claude app installed: nothing to restart');
+  const through = (alive: boolean) => actionsFor({ ...base, host: 'cli', alive, viaServer: true }, 'Claude_x!Claude');
+  assert.deepEqual(through(true), [], 'started from the Claude app: its program looks after it');
+  assert.deepEqual(through(false), ['resume', 'dismiss']);
 });

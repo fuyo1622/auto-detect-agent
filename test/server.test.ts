@@ -345,6 +345,8 @@ test('agents: the state lists them; a phone starts sessions as itself, the PC as
   assert.equal(act.status, 200);
   assert.deepEqual(calls[2].args, ['codex', 'remote-off']);
   assert.equal(calls[2].req.force, true);
+  await request(PHONE, 'POST', '/api/agents/claude/remote-on', { headers: auth, body: { cwd: 'D:\\work' } });
+  assert.deepEqual([calls[3].args, calls[3].req.folder, calls[3].req.admin], [['claude', 'remote-on'], 'D:\\work', false]);
 
   const refresh = await request(PHONE, 'POST', '/api/agents/refresh', { headers: auth, body: {} });
   assert.equal(refresh.status, 200);
@@ -355,13 +357,15 @@ test('agents: the state lists them; a phone starts sessions as itself, the PC as
     ['/api/launch', { agent: 'claude' }],
     ['/api/launch', { agent: 'claude', cwd: 'D:\\work', model: 5 }],
     ['/api/launch', { agent: 'claude', cwd: 'x'.repeat(401) }],
+    ['/api/agents/claude/remote-on', { cwd: ['D:\\work'] }],
+    ['/api/agents/claude/remote-on', { cwd: 'x'.repeat(401) }],
     ['/api/agents/codex/uninstall', {}],
     ['/api/agents/cmd/remote-on', {}],
   ] as const) {
     const r = await request(PHONE, 'POST', p, { headers: auth, body });
     assert.equal(r.status, 400, `${p} ${JSON.stringify(body).slice(0, 60)}`);
   }
-  assert.equal(calls.length, 3, 'nothing else reached the actions');
+  assert.equal(calls.length, 4, 'nothing else reached the actions');
   const unpaired = await request(PHONE, 'POST', '/api/launch', { body: { agent: 'claude', cwd: 'D:\\work' } });
   assert.equal(unpaired.status, 401);
 });

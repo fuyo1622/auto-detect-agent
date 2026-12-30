@@ -6,7 +6,8 @@ level apart from the model (0.10.1), plan limits next to every conversation (0.1
 Code's models (0.10.3), starting Tailscale from the app (0.10.4), the Gemini web app by hand (0.10.5, hidden by default), importing the conversations that the agents keep on this PC (0.10.6), answering
 Codex's questions (0.10.7), and PDF and text attachments, editing and answering again, putting files back, and backups
 (0.10.8), and opencode, Ollama and the Gemini API in the workspace, a suggestion when a conversation gets long, push
-messages, files and new folders across computers, self-update and an Android app (0.10.9).
+messages, files and new folders across computers, self-update and an Android app (0.10.9), and Claude Code's always-on
+remote control from the phone (0.10.11).
 Nothing here is promised or dated. The state of each finished item is in [mvp-checklist.md](mvp-checklist.md) and
 [v0.7.0-checklist.md](v0.7.0-checklist.md).
 

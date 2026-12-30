@@ -35,6 +35,8 @@ export interface StoreData {
   stopped: Record<string, number>;
   /** Claude session records ("pid:procStart") left by a process whose conversation went on in a newer one. */
   superseded: Record<string, number>;
+  /** Claude Code's always-on remote control should be on in this folder. `pid`: the one that was started last. */
+  claudeRemote?: { folder: string; pid?: number; at: number };
   /** Folders sessions were started in from here (normalized path -> path and when), newest kept. */
   launched: Record<string, { path: string; at: number }>;
 }
@@ -61,6 +63,7 @@ export class Store {
       dismissed: loaded?.dismissed ?? {},
       stopped: loaded?.stopped ?? {},
       superseded: loaded?.superseded ?? {},
+      claudeRemote: typeof loaded?.claudeRemote?.folder === 'string' ? loaded.claudeRemote : undefined,
       launched: loaded?.launched ?? {},
     };
   }

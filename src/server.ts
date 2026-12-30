@@ -300,7 +300,9 @@ export class Servers {
       r('POST', /^\/api\/agents\/([a-z]+)\/([a-z-]+)$/, 'any', async (c) => {
         const [id, action] = c.params;
         if (!AGENT_IDS.includes(id as AgentId) || !AGENT_ACTIONS.has(action as AgentAction)) throw new HttpError(400, 'Unknown agent or action');
-        const result = await d.actions.agent(id as AgentId, action as AgentAction, { force: !!c.body?.force, dryRun: !!c.body?.dryRun, by: c.who, admin: c.admin });
+        const folder = c.body?.cwd;
+        if (folder !== undefined && (typeof folder !== 'string' || folder.length > 400)) throw new HttpError(400, 'Choose a folder');
+        const result = await d.actions.agent(id as AgentId, action as AgentAction, { force: !!c.body?.force, dryRun: !!c.body?.dryRun, by: c.who, admin: c.admin, folder });
         this.broadcast();
         return result;
       }),

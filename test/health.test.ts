@@ -63,6 +63,9 @@ test('gone processes: crashed terminal sessions are dead, closed app sessions ar
   assert.equal(deriveHealth(facts({ ...gone, staleRecord: true, host: 'desktop' }), NOW).health, 'ended');
   assert.equal(deriveHealth(facts({ ...gone, staleRecord: true, host: 'desktop', lastKnownBusy: true }), NOW).health, 'dead');
   assert.equal(deriveHealth(facts({ ...gone }), NOW).health, 'ended');
+  // Started from the Claude app through `claude remote-control`: an idle one comes back with that program.
+  assert.equal(deriveHealth(facts({ ...gone, staleRecord: true, viaServer: true }), NOW).health, 'ended');
+  assert.equal(deriveHealth(facts({ ...gone, staleRecord: true, viaServer: true, lastKnownBusy: true }), NOW).health, 'dead');
 });
 
 test('only dead sessions that were working or reachable remotely are worth a push', () => {

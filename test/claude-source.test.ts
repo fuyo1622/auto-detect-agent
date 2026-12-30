@@ -141,6 +141,31 @@ test('one-off commands and unregistered app helpers are ignored', () => {
   assert.equal(byPid.has(900), false);
 });
 
+test('conversations started from the Claude app through `claude remote-control`: no terminal, and not the app’s own', () => {
+  const id = { remote: '99999999-9999-4999-8999-999999999999', back: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', busy: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' };
+  const child = (pid: number, ppid: number, start: number) => proc(pid, ppid, start, `${CLI_EXE} --print --sdk-url https://api.anthropic.com/v1/code/sessions/cse_01DDD --session-id cse_01DDD --input-format stream-json --output-format stream-json`);
+  const own = new ClaudeSource(cfg);
+  registry(1010, NOW - 50_000, { sessionId: id.remote, status: 'idle', entrypoint: 'sdk-cli', bridgeSessionId: 'session_01DDD' });
+  const at = (f: typeof facts, sessionId: string) => f.find((x) => x.sessionId === sessionId);
+  const running = own.collect(buildSnapshot(NOW, [proc(1000, 1, NOW - 60_000, `"${CLI_EXE}" remote-control --spawn same-dir`), proc(1001, 1, NOW - 60_000, `"${CLI_EXE}" rc`), child(1010, 1000, NOW - 50_000), child(1011, 1000, NOW - 1000)]), NOW, 900);
+  assert.deepEqual(own.servers.map((p) => p.pid), [1000, 1001]);
+  assert.ok(!running.some((f) => [1000, 1001, 1011].includes(f.pid!) && f.alive), 'the program itself is no session, nor is one that is still starting');
+  const f = at(running, id.remote)!;
+  assert.deepEqual([f.host, f.viaServer, f.rcState, f.rcUrl], ['cli', true, 'on', 'https://claude.ai/code/session_01DDD']);
+  assert.equal(f.resume, undefined, 'nothing was said in it');
+
+  // The program ended (a restart of the PC), and came back: the same conversation, with another id here.
+  const gone = own.collect(buildSnapshot(NOW, []), NOW, 900);
+  assert.deepEqual([at(gone, id.remote)!.alive, at(gone, id.remote)!.viaServer], [false, true]);
+  registry(1110, NOW - 5000, { sessionId: id.back, status: 'busy', entrypoint: 'sdk-cli', bridgeSessionId: 'session_01DDD' });
+  registry(1111, NOW - 5000, { sessionId: id.busy, status: 'busy', entrypoint: 'sdk-cli', bridgeSessionId: 'session_01EEE' });
+  transcript(id.back, [{ type: 'user', timestamp: t(1000), message: { content: 'hello' } }]);
+  const back = own.collect(buildSnapshot(NOW, [proc(1100, 1, NOW - 6000, `"${CLI_EXE}" remote-control`), child(1110, 1100, NOW - 5000), child(1111, 1100, NOW - 5000)]), NOW, 900);
+  assert.equal(at(back, id.remote), undefined, 'its old record is history');
+  assert.deepEqual(at(back, id.back)!.resume?.command, ['claude', '--remote-control', '--resume', id.back]);
+  for (const pid of [1010, 1110, 1111]) fs.rmSync(path.join(sessionsDir, `${pid}.json`));
+});
+
 test('a one-off command is no crashed session, while it runs or after it was stopped', () => {
   const oneOffs = (list: typeof facts) => list.filter((f) => f.sessionId === ID.oneOff || f.sessionId === ID.question);
   assert.deepEqual(oneOffs(facts), [], 'their processes are alive');

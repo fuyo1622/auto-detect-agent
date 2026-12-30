@@ -91,6 +91,11 @@ export class Monitor extends EventEmitter {
     return this.app;
   }
 
+  /** The programs behind Claude Code's always-on remote control, as of the last scan. */
+  claudeServers(): ProcInfo[] {
+    return this.claude.servers;
+  }
+
   /** Remember that the session's process is being closed on purpose (kept until it runs again). */
   markStopped(key: string): void {
     this.store.data.stopped[key] = Date.now();
@@ -187,6 +192,7 @@ export class Monitor extends EventEmitter {
         cwd: f.cwd,
         pid: f.pid,
         sessionId: f.sessionId,
+        ...(f.viaServer ? { viaServer: true } : {}),
         alive: f.alive,
         busy: f.alive && f.phase === 'busy',
         idle: f.alive && f.phase === 'idle',
@@ -205,8 +211,11 @@ export class Monitor extends EventEmitter {
 
     // Sessions that disappeared since the last scan closed normally (their records are gone too).
     const keepUntil = now + this.cfg.endedRetentionMinutes * 60000;
+    const goesOn = new Set(facts.filter((f) => f.alive && f.viaServer && f.rcUrl).map((f) => f.rcUrl));
     for (const [key, t] of this.tracked) {
       if (next.has(key)) continue;
+      // Claude's always-on remote control came back: the same conversation at the same address, with another id here.
+      if (t.facts.viaServer && goesOn.has(t.facts.rcUrl)) continue;
       if (t.expiresAt !== undefined) {
         if (t.expiresAt > now) next.set(key, t);
         continue;
@@ -278,7 +287,8 @@ export function actionsFor(f: SessionFacts, appId: string | undefined): SessionA
   // inside the app's own view of the disk. A terminal copy would run the conversation twice, so app sessions
   // are fixed by restarting the app instead.
   if (f.host === 'cli') {
-    if (f.resume) out.push(f.alive ? 'reconnect' : 'resume');
+    // One that was started from the Claude app has no terminal to reopen while it runs.
+    if (f.resume && !(f.alive && f.viaServer)) out.push(f.alive ? 'reconnect' : 'resume');
   } else if (appId) {
     if (f.alive) out.push('restart-app');
     else if (f.appRunning === false) out.push('start-app');

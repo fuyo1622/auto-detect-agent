@@ -20,7 +20,8 @@ export function minutes(ms: number): string {
 export function deriveHealth(f: SessionFacts, now: number): HealthResult {
   if (!f.alive) {
     if (f.stoppedByUser) return { health: 'ended', detail: 'Stopped', notify: false };
-    const crashed = f.staleRecord && (f.host === 'cli' || f.lastKnownBusy);
+    // Like the Claude app's: an idle one that went away with its program is not lost, and comes back with it.
+    const crashed = f.staleRecord && ((f.host === 'cli' && !f.viaServer) || f.lastKnownBusy);
     if (crashed) {
       const detail = f.lastKnownBusy ? 'Stopped while it was working' : 'The process ended without closing the session';
       return { health: 'dead', detail, notify: f.lastKnownBusy || f.rcExpected };
