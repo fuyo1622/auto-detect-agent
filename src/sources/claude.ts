@@ -48,6 +48,12 @@ export function isRemoteServer(proc: ProcInfo): boolean {
   return word === 'remote-control' || word === 'rc';
 }
 
+/** Claude Code also is its own search program: it starts claude.exe under that name (`rg --ant-search-server`). */
+export function runsAsTool(proc: ProcInfo): boolean {
+  const name = splitCommandLine(proc.cmd ?? '')[0];
+  return !!name && !/[\\/]/.test(name) && !/^claude(\.exe)?$/i.test(name);
+}
+
 export function bridgeUrl(bridgeSessionId: string): string {
   return `https://claude.ai/code/${bridgeSessionId.replace(/^cse_/, 'session_')}`;
 }
@@ -105,6 +111,7 @@ export class ClaudeSource {
 
     this.servers = sessionProcs.filter(isRemoteServer);
     const serverPids = new Set(this.servers.map((p) => p.pid));
+    const sessionPids = new Set(sessionProcs.map((p) => p.pid));
 
     const facts: SessionFacts[] = [];
     const linked = new Set<RegistryEntry>();
@@ -119,6 +126,8 @@ export class ClaudeSource {
       const desktop = !viaServer && (proc.ppid === appPid || args.includes('--input-format'));
       const reg = (regByPid.get(proc.pid) ?? []).find((r) => sameProcess(r, proc));
       if (reg) linked.add(reg);
+      // What a session starts for itself, such as its search program, is part of that session.
+      else if (runsAsTool(proc) || (proc.ppid !== undefined && sessionPids.has(proc.ppid))) continue;
       // One-off commands register too. Their process is alive, so the record is not a crash either.
       if (args.includes('--no-session-persistence') || (!desktop && !viaServer && !isInteractiveCli(args))) {
         if (reg) this.oneOffs.add(recordId(reg));

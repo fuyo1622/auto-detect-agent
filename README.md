@@ -408,6 +408,7 @@ To use another config file, set `AGENT_MONITOR_CONFIG` (that's how `npm run dev`
 
 - **Processes:** `proc-helper.exe` (built from `helper\ProcHelper.cs` with the .NET Framework compiler that ships with
   Windows) lists the `claude.exe` processes with their command line, folder and start time, in a few milliseconds.
+  What a session starts for itself, such as its search program, is left out.
 - **Claude's session list:** `~/.claude/sessions/<pid>.json` gives each session's status (busy or idle) and whether
   Remote Control is connected. Entries are matched to processes by start time, so a reused process ID can't fool it.
 - **Claude app records** (`claude-code-sessions`): titles, whether Remote Control was turned on, and its link.

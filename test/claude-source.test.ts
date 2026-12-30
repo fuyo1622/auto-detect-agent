@@ -141,6 +141,22 @@ test('one-off commands and unregistered app helpers are ignored', () => {
   assert.equal(byPid.has(900), false);
 });
 
+test('programs that a session starts for itself, such as its search, are no sessions', () => {
+  const own = new ClaudeSource(cfg);
+  const registered = proc(100, 1, NOW - 3600_000, `"${CLI_EXE}" --remote-control`);
+  const pids = (...more: ReturnType<typeof proc>[]) => own.collect(buildSnapshot(NOW, [registered, ...more]), NOW, 900).filter((f) => f.alive).map((f) => f.pid);
+  const search = (pid: number, ppid: number) => proc(pid, ppid, NOW - 60_000, 'rg --ant-search-server', { cwd: 'C:\\' });
+  assert.deepEqual(pids(search(1501, 100)), [100]);
+  assert.deepEqual(pids(search(1502, 1)), [100], 'also when its session is gone already');
+  assert.deepEqual(pids(proc(1503, 100, NOW - 60_000, `"${CLI_EXE}" --some-helper`)), [100]);
+  // What the user starts stays, also before Claude Code has registered it.
+  assert.deepEqual(pids(proc(1504, 1, NOW - 1000, 'claude --remote-control'), proc(1505, 1, NOW - 1000, 'claude.exe'), proc(1506, 1, NOW - 1000, CLI_EXE)), [100, 1504, 1505, 1506]);
+  // And one that was started from within another session, once it is registered.
+  registry(1507, NOW - 5000, { sessionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', status: 'idle', entrypoint: 'cli' });
+  assert.deepEqual(pids(proc(1507, 100, NOW - 5000, `"${CLI_EXE}"`)), [100, 1507]);
+  fs.rmSync(path.join(sessionsDir, '1507.json'));
+});
+
 test('conversations started from the Claude app through `claude remote-control`: no terminal, and not the app’s own', () => {
   const id = { remote: '99999999-9999-4999-8999-999999999999', back: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', busy: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' };
   const child = (pid: number, ppid: number, start: number) => proc(pid, ppid, start, `${CLI_EXE} --print --sdk-url https://api.anthropic.com/v1/code/sessions/cse_01DDD --session-id cse_01DDD --input-format stream-json --output-format stream-json`);
