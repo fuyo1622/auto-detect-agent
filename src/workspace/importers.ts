@@ -11,6 +11,8 @@ export interface ImportedMessage {
   role: 'user' | 'assistant';
   text: string;
   createdAt?: number;
+  /** Where a reply ends in the agent's own session (a Message.nativeRef). */
+  ref?: string;
 }
 
 export interface ImportedConversation {

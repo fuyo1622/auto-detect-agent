@@ -565,7 +565,8 @@ function showConv(v) {
   for (const e of W.log.filter((x) => x.conversationId === v.conversation.id && x.seq > v.seq)) onEvent(e, true);
 }
 
-function newConversation() {
+/** `agent`: from the monitor, to work with this one (or with any, for "agent") in a folder. */
+function newConversation(agent) {
   W.view = 'chat';
   W.current = null;
   W.conv = null;
@@ -574,6 +575,15 @@ function newConversation() {
   store.set(currentKey(), null);
   W.drawer = false;
   const def = defaultProfile();
+  if (agent) {
+    const able = (W.boot?.profiles ?? []).filter((p) => p.enabled && p.capabilities?.agent && (!p.metered || p.settings.apiEnabled));
+    const of = able.filter((p) => p.providerId === (agent === 'claude' ? 'claude-code' : agent));
+    const prof = of.find((p) => p.isDefault) ?? of[0] ?? able.find((p) => p.id === def?.id) ?? able[0];
+    if (prof) {
+      W.newForm = { profileId: prof.id, mode: 'agent', folder: '', model: '', effort: '' };
+      void loadFolders().then(() => !W.conv && W.view === 'chat' && render());
+    }
+  }
   if (!W.newForm.profileId || !profileById(W.newForm.profileId)) W.newForm.profileId = def?.id ?? '';
   render();
   void loadModels(W.newForm.profileId);
@@ -1480,8 +1490,10 @@ function bindScroll() {
   const box = $('#ws-msgs');
   if (!box) return;
   box.addEventListener('scroll', () => {
+    const jump = $('#ws-jump');
+    if (!jump) return; // another view is shown by now
     W.stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    $('#ws-jump').hidden = W.stick;
+    jump.hidden = W.stick;
     showAskJump();
   });
 }
@@ -1978,7 +1990,8 @@ function panelBody() {
       <dt>Sessions</dt><dd>${W.conv.sessions.length ? W.conv.sessions.map((s) => `<div class="ws-small">${esc(profileById(s.profileId)?.displayName ?? s.providerId)} · ${esc(SESSION_STATUS[s.status] ?? s.status)}${s.seedChars ? T` · ${Number(s.seedChars).toLocaleString()} chars carried over` : ''}</div>`).join('') : T`<span class="ws-muted">None</span>`}</dd>
       <dt>Can</dt><dd class="ws-caps">${capList}</dd>
     </dl>
-    ${p?.providerId === 'claude-code' && c.workingDir ? T`<button class="ws-btn sm" data-w="claude-terminal" data-folder="${esc(c.workingDir)}">Open this folder in Claude Code (terminal)</button>` : ''}`;
+    ${p?.providerId === 'claude-code' && c.workingDir ? T`<button class="ws-btn sm" data-w="claude-terminal" data-folder="${esc(c.workingDir)}">Open this folder in Claude Code (terminal)</button>` : ''}
+    ${canSendToClaude() ? T`<button class="ws-btn sm" data-w="claude-app">Send to the Claude app on the PC</button>` : ''}`;
   }
   if (W.panel === 'changes') {
     if (c.mode !== 'agent') return T`<p class="ws-muted">Changes to files show here in agent mode.</p>`;
@@ -2533,6 +2546,7 @@ function renderModal() {
       ${c.workingDir && mayHere('files') ? T`<button role="menuitem" data-w="files-here" data-path="${esc(c.workingDir)}">Files in its folder</button>` : ''}
       <button role="menuitem" data-w="switch">Switch profile or model…</button>
       ${canFresh() ? T`<button role="menuitem" data-w="fresh">Go on in a new session…</button>` : ''}
+      ${canSendToClaude() ? T`<button role="menuitem" data-w="claude-app">Send to the Claude app on the PC</button>` : ''}
       ${multi() ? T`<button role="menuitem" data-w="move">Move to another computer…</button>` : ''}
       <button role="menuitem" data-w="pin-text">Keep something in mind…</button>
       <button role="menuitem" data-w="mode">${c.mode === 'agent' ? tr('Back to chat mode') : tr('Agent mode…')}</button>
@@ -2833,6 +2847,13 @@ async function refreshPreview(m, strategy) {
 }
 
 // ------------------------------------------------------------------ going on in a new session
+
+/** The Claude app on this PC goes on with a Claude Code conversation, in the same session. */
+function canSendToClaude() {
+  const c = W.conv?.conversation;
+  const p = profileById(c?.activeProfileId);
+  return !W.hostId && !!W.boot?.claudeApp && c?.mode === 'agent' && p?.providerId === 'claude-code' && !p.isolated && !p.metered && W.conv.messages.some((m) => m.role === 'assistant');
+}
 
 function canFresh() {
   const p = profileById(W.conv?.conversation.activeProfileId);
@@ -3578,6 +3599,17 @@ document.addEventListener('click', async (e) => {
       }, el);
       break;
     }
+    case 'claude-app': {
+      const { id } = W.conv.conversation;
+      closeModal();
+      if (runOf(id)) return toast(tr('Wait for the reply to finish, or stop it.'), 'warn');
+      toast(tr('Opening it in the Claude app on the PC…'));
+      await act(async () => {
+        const r = await api(`/api/ws/conversations/${id}/claude-app`, { method: 'POST', body: {} });
+        toast(r.already ? tr('It is already open in the Claude app on the PC.') : tr('It is open in the Claude app on the PC now.'), 'ok');
+      }, el);
+      break;
+    }
     case 'claude-terminal': {
       const folder = d.folder || $('#ws-term-folder')?.value;
       if (!folder) return toast(tr('Choose a folder.'), 'warn');
@@ -4070,7 +4102,7 @@ function showWorkspace() {
   else render();
 }
 
-/** Workspace links: #c=<conversation>, #h=<computer>&c=<conversation>, #usage, #accounts, #hosts, #new. True if it loads the page itself. */
+/** Workspace links: #c=<conversation>, #h=<computer>&c=<conversation>, #usage, #accounts, #hosts, #new, #new=<agent>. True if it loads the page itself. */
 function takeHash() {
   const h = location.hash.slice(1);
   if (!h) return false;
@@ -4090,9 +4122,12 @@ function takeHash() {
     showWorkspace();
     W.view = h;
     render();
-  } else if (h === 'new') {
+  } else if (params.has('new')) {
     showWorkspace();
-    newConversation();
+    if (params.get('new')) {
+      void viewHost('', { view: 'chat', fresh: true }).then(() => newConversation(params.get('new')));
+      opened = true;
+    } else newConversation();
   } else if (h === 'monitor') showMonitor(true);
   else return false;
   history.replaceState(null, '', location.pathname + location.search);

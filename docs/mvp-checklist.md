@@ -7,7 +7,7 @@ Legend: `[x]` done and tested · `[~]` done, verified only partly (see the note)
 Evidence column: **U** unit or integration test (`npm test`), **B** browser test (`npm run e2e:workspace`), **M** the
 monitor's end-to-end test (`npm run e2e`), **L** live check against the real provider (date), **S** stand-in only.
 
-Last updated 2026-12-30, version 0.10.13. `npm test`: 473/473. `npm run e2e:phone:exe`: 45/45. `npm run e2e:workspace:exe`: 111/111. `npm run e2e:providers:exe`: 36/36.
+Last updated 2026-12-30, version 0.10.14. `npm test`: 477/477. `npm run e2e:phone:exe`: 57/57. `npm run e2e:workspace:exe`: 111/111. `npm run e2e:providers:exe`: 36/36.
 `npm run e2e:update`: 19/19. `npm run e2e:hosts:exe`: 49/49. `npm run e2e:window:exe`: 36/36. `npm run e2e:remote:exe`: 25/25. `npm run e2e:exe`: 40/40. Details of 0.7.0: [v0.7.0-checklist.md](v0.7.0-checklist.md). On a very busy PC some tests time out; run them again alone before looking for a bug. Run `e2e:exe` by itself: next to
 another test that starts Edge, Microsoft's push service accepts the "Stopped unexpectedly" push but doesn't deliver it.
 
@@ -112,7 +112,8 @@ another test that starts Edge, Microsoft's push service accepts the "Stopped une
 | [~] | Agent Monitor updates itself from signed releases, and goes back when the new version doesn't start (0.10.9) | U, B, and the packaged program replacing itself with a test key. The first release with the real key is 0.10.9 (2026-12-29); the published 0.10.9 updated itself to 0.10.10 from GitHub, in a sandbox, the same day |
 | [~] | Android app (0.10.9) | The PC side and the page: U, B with a stand-in for the app. The app itself on emulators of Android 14 and 16, on GitHub (30 checks each, 2026-12-29), and its connection alone in plain Java (19 checks). Not yet on a real phone |
 | [x] | Claude Code's always-on remote control turned on and off from the phone, for one folder (0.10.11) | U, `npm run e2e:remote:exe` with a stand-in, L 2026-12-29 with Claude Code 2.1.358 from the page at phone size: on, back after it ended and after a restart, off. Not yet turned on from a real phone; **New session** with Remote Control from the iPhone worked, with a conversation in the Claude app (L 2026-12-30) |
-| [~] | A phone may make folders, update programs, and see files, pages and the agents' own conversations, each allowed on the PC (0.10.13) | U, `npm run e2e:phone:exe` with stand-ins at 375 px, `npm run e2e:update` asked for by a phone. Not yet with the real Claude Code, the real Tailscale address or a real phone |
+| [~] | A phone may make folders, update programs, and see files, pages and the agents' own conversations, each allowed on the PC (0.10.13) | U, `npm run e2e:phone:exe` with stand-ins at 375 px, `npm run e2e:update` asked for by a phone. **Continue here** from a real iPhone with the real Claude Code (L 2026-12-30). The rest not yet on a real phone, nor web pages over the real Tailscale address |
+| [~] | A conversation goes to the Claude app and back in one session; the workspace comes first on a phone (0.10.14) | U, `npm run e2e:phone:exe` with stand-ins at 375 px. Opening one in the real Claude app with Claude Code 2.1.358: same session, about 2 seconds, nothing sent (L 2026-12-30). What is written in the real Claude app: not yet seen coming back |
 
 ## Still to verify (needs the user)
 

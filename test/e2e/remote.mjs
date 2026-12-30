@@ -40,6 +40,7 @@ fs.writeFileSync(
   path.join(HERE, 'config.json'),
   JSON.stringify({
     phonePort: 17444, adminPort: 17445, dryRun: false, checkUpdates: false, tray: false, pollIntervalMs: 2000, alertDelaySeconds: 1, claudeCommand: FAKE,
+    onlyThisClaude: true, // the remote control that runs on this PC for real is neither shown nor turned off
     defaults: { keepAwake: 'off', autoReconnect: false },
     paths: { data: path.join(HERE, 'data'), claudeHome: CLAUDE_HOME, claudeJson: CLAUDE_JSON, claudeAppData: path.join(HERE, 'claude-appdata') },
     agents: { claude: { command: FAKE }, codex: { enabled: false }, antigravity: { enabled: false }, opencode: { enabled: false } },

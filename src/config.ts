@@ -34,6 +34,8 @@ export interface Config {
   endedRetentionMinutes: number;
   /** Used when the original Claude executable no longer exists. */
   claudeCommand: string;
+  /** Only Claude Code programs at `claudeCommand` count. For tests, which must neither see nor end what runs on this PC. */
+  onlyThisClaude: boolean;
   tray: boolean;
   /** Phone URL, e.g. https://my-pc.tailnet.ts.net. Empty = detect from Tailscale. */
   publicUrl: string;
@@ -92,6 +94,7 @@ const DEFAULTS: Omit<Config, 'paths'> = {
   staleRetentionHours: 24,
   endedRetentionMinutes: 30,
   claudeCommand: 'claude',
+  onlyThisClaude: false,
   tray: true,
   publicUrl: '',
   vapidSubject: 'mailto:auto-detect-agent@example.com',

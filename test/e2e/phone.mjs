@@ -70,7 +70,8 @@ fs.writeFileSync(
 );
 
 const mine = [];
-const env = { ...process.env, FAKE_CODEX_STATE: path.join(HERE, 'codex-version.txt'), FAKE_CODEX_FOLDER: PROJECT, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
+const DESKTOP = path.join(HERE, 'desktop.json');
+const env = { ...process.env, FAKE_CLAUDE_VERSION: '2.1.999', FAKE_CLAUDE_DESKTOP: DESKTOP, FAKE_CODEX_STATE: path.join(HERE, 'codex-version.txt'), FAKE_CODEX_FOLDER: PROJECT, AGENT_MONITOR_CONFIG: path.join(HERE, 'config.json'), ...(EXE ? { LOCALAPPDATA: path.join(HERE, 'localappdata') } : {}) };
 const app = EXE
   ? spawn(EXE, ['--foreground'], { cwd: path.dirname(EXE), env, stdio: ['ignore', 'pipe', 'pipe'] })
   : spawn(process.execPath, [path.join(ROOT, 'src', 'main.ts'), '--foreground'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -85,7 +86,7 @@ function drive(page, name) {
   const q = JSON.stringify;
   const self = {
     page,
-    t: (s) => page.evaluate(`import('/i18n/index.js').then((m) => m.tr(${q(s)}))`),
+    t: (s) => page.evaluate(`import('/i18n/index.js').then((m) => (m.tr(${q(s)}) === ${q(s)} ? m.fromPC(${q(s)}) : m.tr(${q(s)})))`),
     has: (sel) => page.evaluate(`!!document.querySelector(${q(sel)})`),
     text: (sel = 'body') => page.evaluate(`document.querySelector(${q(sel)})?.innerText ?? ''`),
     click: (sel) => page.evaluate(`(() => { const e = document.querySelector(${q(sel)}); if (!e) throw new Error('no ' + ${q(sel)}); e.click(); return true; })()`),
@@ -108,17 +109,23 @@ try {
   step(EXE ? 'the packaged app, the PC’s page and a paired phone' : 'the app, the PC’s page and a paired phone');
   await Promise.all([startEdge(), until(async () => (await api('GET', '/api/ws/bootstrap'))?.status === 200, 40000)]);
   const claudeVersion = await until(async () => (await api('GET', '/api/state')).json.agents?.find((a) => a.id === 'claude')?.version);
-  if (claudeVersion !== '2.0.0') throw new Error(`SAFETY STOP: Claude Code ${claudeVersion} is not the stand-in`);
+  if (claudeVersion !== '2.1.999') throw new Error(`SAFETY STOP: Claude Code ${claudeVersion} is not the stand-in`);
   const code = (await api('POST', '/api/admin/pairing')).json.code;
   const token = (await api('POST', '/api/pair', { code, name: 'Self-test phone' }, PHONE)).json.token;
   const auth = { Authorization: `Bearer ${token}` };
   const profiles = (await api('GET', '/api/ws/bootstrap')).json.profiles;
   await api('PATCH', `/api/ws/profiles/${profiles.find((p) => p.providerId === 'claude-code').id}`, { settings: { allowHeadless: true }, confirm: true });
   // A session of the Claude app: a program that waits, and Claude's own note about it.
-  const session = spawn(FAKE, ['--input-format', 'stream-json'], { cwd: PROJECT, stdio: 'ignore', windowsHide: true });
-  mine.push(session);
-  const started = execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Id ${session.pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8' }).trim();
-  fs.writeFileSync(path.join(CLAUDE_HOME, 'sessions', `${session.pid}.json`), JSON.stringify({ pid: session.pid, sessionId: CLAUDE_ID, cwd: PROJECT, startedAt: Date.now(), procStart: started, kind: 'interactive', entrypoint: 'claude-desktop', name: 'Dark theme', status: 'idle', updatedAt: Date.now() }));
+  const inClaudeApp = (sessionId, name, more = {}) => {
+    const session = spawn(FAKE, ['--input-format', 'stream-json'], { cwd: PROJECT, stdio: 'ignore', windowsHide: true });
+    mine.push(session);
+    const started = execFileSync('powershell.exe', ['-NoProfile', '-Command', `(Get-Process -Id ${session.pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8' }).trim();
+    const record = path.join(CLAUDE_HOME, 'sessions', `${session.pid}.json`);
+    const say = (status) => fs.writeFileSync(record, JSON.stringify({ pid: session.pid, sessionId, cwd: PROJECT, startedAt: Date.now(), procStart: started, kind: 'interactive', entrypoint: 'claude-desktop', name, status, updatedAt: Date.now(), statusUpdatedAt: Date.now(), ...more }));
+    say('idle');
+    return { say, close: () => (session.kill(), fs.rmSync(record, { force: true })) };
+  };
+  inClaudeApp(CLAUDE_ID, 'Dark theme');
   mine.push(spawn(process.execPath, ['serve.mjs'], { cwd: PROJECT, stdio: 'ignore', windowsHide: true }));
 
   browser = await connectBrowser();
@@ -213,6 +220,62 @@ try {
   await phone.type('#ws-input', 'recall please');
   await phone.click('#ws-composer button[type=submit]');
   check('Claude Code goes on from there, in a session of its own', await phonePage.waitFor(`${JSON.stringify(CLAUDE_ID)} && new RegExp(${JSON.stringify(CLAUDE_ID)}).test([...document.querySelectorAll('#ws-msgs .ws-msg')].at(-1)?.innerText ?? '')`, 20000).catch(() => false), await phone.text('#ws-msgs'));
+
+  step('back to the Claude app, and here again');
+  const mineNow = async () => {
+    const c = (await api('GET', '/api/ws/conversations')).json.conversations.find((x) => x.source === `import:claude-code:${CLAUDE_ID}`);
+    return { id: c.id, ...(await api('GET', `/api/ws/conversations/${c.id}`)).json };
+  };
+  // Its reply can still be on the way to its end: until then there is only a note to wait.
+  check('the reply ends', await phonePage.waitFor(`!document.querySelector('[data-w=stop]')`, 15000).catch(() => false));
+  const { id: convId, sessions } = await mineNow();
+  const native = sessions.at(-1).nativeSessionId;
+  await phone.click('[data-w=menu]');
+  check('the menu offers to send it there', await phone.see('[data-w=claude-app]'), await phone.text('#ws-modal'));
+  await phone.shot('07b-menu');
+  await phone.click('[data-w=claude-app]');
+  const opened = await until(() => fs.existsSync(DESKTOP) && JSON.parse(fs.readFileSync(DESKTOP, 'utf8') || 'null'), 20000);
+  check('Claude Code opens this session in the app, in its folder', opened?.args.join(' ') === `--desktop --resume ${native}` && opened.cwd.toLowerCase() === PROJECT.toLowerCase(), JSON.stringify(opened));
+  check('the conversation says so', await phone.shows('Sent to the Claude app on the PC. What you write there also appears here. What you write here from now on is only there after you send it again.', '#ws-msgs'), await phone.text('#ws-msgs'));
+  const there = inClaudeApp(native, 'Dark theme', { bridgeSessionId: 'session_01E2E' });
+  const own = `.card [data-act=take-over][data-key="claude:${native}"]`;
+  await pc.click('[data-act=tab][data-tab=sessions]');
+  check('the PC’s page links to the app', await pc.see('.card a[href*="session_01E2E"]', 20000), await pc.text('#main'));
+  await pc.click('[data-act=tab][data-tab=pc]');
+  const transcript = path.join(CLAUDE_HOME, 'projects', PROJECT.replace(/[^a-zA-Z0-9]/g, '-'), `${native}.jsonl`);
+  const lines = [['user', 'Written in the app'], ['assistant', 'Answered in the app']].map(([role, text], i) => JSON.stringify({ type: role, uuid: `e2e${i}`, parentUuid: i ? 'e2e0' : null, cwd: PROJECT, sessionId: native, timestamp: new Date().toISOString(), message: { role, content: [{ type: 'text', text }] } }));
+  there.say('busy');
+  await sleep(2500);
+  fs.appendFileSync(transcript, `${lines.join('\n')}\n`);
+  there.say('idle');
+  check('what is written in the app appears on the phone by itself', await phonePage.waitFor(`/Written in the app[\\s\\S]*Answered in the app/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 20000).catch(() => false), await phone.text('#ws-msgs'));
+  await phone.shot('07c-from-the-app');
+  await phonePage.evaluate(`location.hash = 'monitor', true`);
+  await phone.click('[data-act=tab][data-tab=sessions]');
+  check('on the phone the way back into the workspace comes first', (await phone.see(own)) && !(await phone.has('.card a[href*="session_01E2E"]')), await phone.text('#main'));
+  check('the list fits the phone', (await phone.wide()) === 0, await phone.wide());
+  await phone.shot('07d-sessions');
+  await phone.click(own);
+  check('it opens the same conversation, not a copy', (await phonePage.waitFor(`!document.body.classList.contains('v-monitor') && /Answered in the app/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 20000).catch(() => false)) && (await api('GET', '/api/ws/conversations')).json.conversations.length === 1);
+  await phone.type('#ws-input', 'recall please');
+  await phone.click('#ws-composer button[type=submit]');
+  check('while the app has it open, it goes on in a copy and says so', (await phone.shows('This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.', '#ws-msgs')) && (await until(async () => (await mineNow()).sessions.at(-1).nativeSessionId !== native, 15000)));
+  await until(async () => !(await mineNow()).running, 15000);
+  there.close();
+
+  step('a new conversation from the monitor');
+  await phonePage.evaluate(`location.hash = 'monitor', true`);
+  await phone.see('a[href="#new=agent"]');
+  await phone.click('[data-act=tab][data-tab=agents]');
+  await phone.see('#agent-claude a[href="#new=claude"]');
+  await phone.shot('07e-agents');
+  check('the agents fit the phone', (await phone.wide()) === 0, await phone.wide());
+  await phone.click('#agent-claude a[href="#new=claude"]');
+  const form = `(() => { const v = (n) => document.querySelector('input[name=' + n + ']:checked'); return [v('ws-new-profile')?.getAttribute('aria-label'), v('ws-new-mode')?.value, !!document.querySelector('#ws-new-folder option[value]:not([value=""])')].join('|'); })()`;
+  check('it starts in the workspace, with that agent in a folder', await phonePage.waitFor(`/^Claude.*\\|agent\\|true$/.test(${form})`, 15000).catch(() => false), await phonePage.evaluate(form));
+  await phone.shot('07f-new');
+  await phonePage.evaluate(`location.hash = 'c=${convId}', true`);
+  await phonePage.waitFor(`/Answered in the app/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 15000).catch(() => undefined);
 
   step('files');
   await phone.click('[data-w=menu]');

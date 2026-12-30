@@ -48,6 +48,7 @@ test('missing links and compaction do not cut the conversation off; going back d
     reply('e', 'a4', 'API Error: 500', { isApiErrorMessage: true }),
   ]), ID);
   assert.deepEqual(c.messages.map((m) => m.text), ['one', 'first', 'two', 'three', 'last']);
+  assert.ok(c.messages.every((m) => (m.role === 'assistant') === !!m.ref), 'where each reply ends');
   assert.equal(c.title, 'one');
 });
 

@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { NODE_FOR_SCRIPTS } from './config.ts';
 import type { Logger } from './log.ts';
 import type { ResumeSpec } from './types.ts';
 import { sleep } from './util.ts';
@@ -81,6 +82,32 @@ export async function launchInTerminal(spec: ResumeSpec, log: Logger): Promise<v
   const line = ['/c', 'start', q(spec.title), '/D', q(spec.cwd), ...spec.command.map(q)].join(' ');
   await spawnDetached('cmd.exe', [line], spec.cwd, true);
   log.info('launched in console window:', describeLaunch(spec));
+}
+
+// ShellExecute gives the program a console of its own, and the window style keeps that off the screen.
+const HIDDEN_CONSOLE = `$ErrorActionPreference='Stop';${[
+  '$i=New-Object Diagnostics.ProcessStartInfo',
+  '$i.FileName=$env:AM_RUN_FILE;$i.Arguments=$env:AM_RUN_ARGS;$i.WorkingDirectory=$env:AM_RUN_CWD',
+  "$i.UseShellExecute=$true;$i.WindowStyle='Hidden'",
+  '$env:AM_RUN_FILE=$env:AM_RUN_ARGS=$env:AM_RUN_CWD=$null',
+  '$p=[Diagnostics.Process]::Start($i)',
+  'if(-not $p.WaitForExit([int]$args0)){try{$p.Kill()}catch{};exit 124}',
+  'exit $p.ExitCode',
+].join(';')}`;
+
+/**
+ * Runs a program that only works in a console (not with its output redirected) without showing one. For programs that
+ * end by themselves: one that asks something is ended after `timeoutMs`. Returns its exit code, 124 after that time.
+ */
+export async function runInHiddenConsole(file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 30000): Promise<number | undefined> {
+  if (!fs.existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
+  // Only plain arguments: nothing in here needs quotes.
+  if (args.some((a) => !/^[\w:.\\/-]+$/.test(a))) throw new Error('These arguments can’t be passed on.');
+  const [cmd, argv] = /\.m?js$/i.test(file) ? [NODE_FOR_SCRIPTS, [`"${file}"`, ...args]] : [file, args];
+  const r = await runCli('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', HIDDEN_CONSOLE.replace('$args0', String(timeoutMs))], timeoutMs + 15000, {
+    ...env, AM_RUN_FILE: cmd, AM_RUN_ARGS: argv.join(' '), AM_RUN_CWD: cwd,
+  });
+  return r.code ?? undefined;
 }
 
 function spawnDetached(file: string, args: string[], cwd?: string, verbatim = false): Promise<void> {

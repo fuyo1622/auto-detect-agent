@@ -76,6 +76,8 @@ export interface SessionView {
   cwd?: string;
   pid?: number;
   sessionId?: string;
+  /** The conversation of the workspace that goes on in this session, if it is one of those. */
+  conversationId?: string;
   /** Started from the Claude app, through Claude Code's always-on remote control. */
   viaServer?: boolean;
   alive: boolean;

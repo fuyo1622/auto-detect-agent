@@ -294,6 +294,8 @@ main { padding: 4px var(--gutter) calc(var(--tabbar) + env(safe-area-inset-botto
 code { font-family: var(--mono); font-size: 13px; background: var(--card-2); padding: 1px 5px; border-radius: 6px; overflow-wrap: anywhere; }
 
 /* Agents */
+.new-row { display: flex; gap: 8px; margin: 2px 0 14px; }
+.new-row .grow { display: flex; align-items: center; justify-content: center; gap: 6px; }
 .new-btn { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 2px 0 14px; }
 .logo { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-weight: 800; font-size: 16px; color: #fff; flex: none; background: var(--s-ended); }
 .logo.a-claude { background: #c4623d; }

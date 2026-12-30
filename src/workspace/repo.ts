@@ -556,7 +556,7 @@ export class Repo {
       content.push({ type: 'notice', text: 'Agent Monitor stopped before this reply finished. What arrived before that is kept.' });
       this.db.prepare("update messages set status = 'interrupted', content = ?, updated_at = ? where id = ?").run(JSON.stringify(content), now, m.id);
     }
-    this.db.prepare("update agent_sessions set status = 'idle' where status = 'running'").run();
+    this.db.prepare("update agent_sessions set status = 'idle', updated_at = ? where status = 'running'").run(now);
     return rows.length;
   }
 
@@ -604,6 +604,11 @@ export class Repo {
     this.db
       .prepare('update agent_sessions set native_session_id = ?, status = ?, working_dir = ?, mode = ?, runtime_id = ?, seed_sent = ?, capabilities = ?, fork_at = ?, updated_at = ? where id = ?')
       .run(n.nativeSessionId ?? null, n.status, n.workingDir ?? null, n.mode, n.runtimeId ?? null, n.seedSent ? 1 : 0, JSON.stringify(n.capabilities), n.forkAt ?? null, Date.now(), id);
+  }
+
+  /** Everything in the native session up to this moment is in the conversation (AgentSession.updatedAt). */
+  sessionSeen(id: string, at: number): void {
+    this.db.prepare('update agent_sessions set updated_at = ? where id = ?').run(at, id);
   }
 
   closeSessions(conversationId: string): void {

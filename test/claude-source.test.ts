@@ -68,6 +68,7 @@ transcript(ID.forkParent, [{ type: 'user', timestamp: t(9_000_000), message: { c
 fs.utimesSync(path.join(projectDir, `${ID.forkParent}.jsonl`), new Date(NOW - 9_000_000), new Date(NOW - 9_000_000));
 
 // 500: a one-off `claude -p` (a workspace turn), and 510: the question about usage. Claude Code registers both.
+registry(505, NOW - 5000, { sessionId: ID.desktop, status: 'busy', entrypoint: 'sdk-cli' }); // the same with a picture
 registry(500, NOW - 60_000, { sessionId: ID.oneOff, status: 'busy', entrypoint: 'sdk-cli' });
 registry(510, NOW - 1000, { sessionId: ID.question, status: 'idle', entrypoint: 'sdk-cli' });
 
@@ -89,6 +90,7 @@ const snap = buildSnapshot(NOW, [
   proc(300, 1, NOW - 1800_000, `"${CLI_EXE}" --remote-control --resume ${ID.unregistered}`),
   proc(400, 1, NOW - 60_000, `"${CLI_EXE}" --remote-control`),
   proc(500, 1, NOW - 60_000, `"${CLI_EXE}" -p "summarize"`),
+  proc(505, 1, NOW - 5000, `"${CLI_EXE}" -p --output-format stream-json --input-format stream-json --resume ${ID.desktop}`),
   proc(510, 1, NOW - 1000, `"${CLI_EXE}" ${CLAUDE_ASK_ARGS.join(' ')}`),
   proc(800, 1, NOW - 30_000, `"${CLI_EXE}" --resume ${ID.forkParent} --fork-session`),
   { pid: 900, ppid: 1, name: 'Claude.exe', startFt: ft(NOW - 9_000_000), exe: DESKTOP_EXE, cmd: `"${DESKTOP_EXE}"` },
@@ -134,8 +136,19 @@ test('a bare process is matched to the newest transcript in its folder', () => {
   assert.equal(byPid.get(400)?.sessionId, ID.bare);
 });
 
+test('a test can leave out what runs on this PC for real', () => {
+  const mine = 'D:\\test\\claude.exe';
+  const only = new ClaudeSource({ ...cfg, onlyThisClaude: true, claudeCommand: mine });
+  const both = buildSnapshot(NOW, [proc(100, 1, NOW - 3600_000, `"${CLI_EXE}" remote-control`), { ...proc(101, 1, NOW - 3600_000, `"${mine}" remote-control`), exe: mine }]);
+  assert.deepEqual([only.collect(both, NOW, undefined).filter((f) => f.alive).length, only.servers.map((p) => p.pid)], [0, [101]]);
+  const all = new ClaudeSource(cfg);
+  all.collect(both, NOW, undefined);
+  assert.deepEqual(all.servers.map((p) => p.pid), [100, 101]);
+});
+
 test('one-off commands and unregistered app helpers are ignored', () => {
   assert.equal(byPid.has(500), false);
+  assert.equal(byPid.has(505), false, 'not a session of the Claude app');
   assert.equal(byPid.has(510), false, 'the question about usage');
   assert.equal(byPid.has(700), false);
   assert.equal(byPid.has(900), false);

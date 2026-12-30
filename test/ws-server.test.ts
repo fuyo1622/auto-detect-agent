@@ -55,6 +55,9 @@ const codexLog = path.join(dir, 'codex-requests.log');
 process.env.FAKE_CODEX_LOG = codexLog; // the stand-in records what Codex is asked to do
 const tailscaleOff = { installed: false, running: false, serving: false, checkedAt: Date.now() };
 let ws: Workspace;
+let claudeVersion = '2.1.358';
+let hiddenCode = 0;
+const hidden: { file: string; args: string[]; cwd: string }[] = [];
 let agents: EventEmitter & { list: unknown[]; exe: () => undefined; folders: () => { path: string; name: string; trustedBy: string[] }[] };
 const codexState = path.join(dir, 'codex-version.txt');
 process.env.FAKE_CODEX_STATE = codexState; // which version the stand-in says it is
@@ -74,6 +77,7 @@ before(async () => {
   cfg.geminiWeb = true; // hidden unless turned on: see its tests
   agents = Object.assign(new EventEmitter(), {
     exe: () => undefined,
+    get: () => ({ version: claudeVersion }),
     list: [codexProgram('0.1.0', '0.2.0')],
     claudeUsage: new ClaudeUsageReader((exe, env) => probeClaudeUsage(exe, env, cfg.paths.data)),
     claudeModels: new ClaudeModelsReader((exe, env, cwd) => probeClaudeModels(exe, env, cwd ?? cfg.paths.data)),
@@ -82,7 +86,13 @@ before(async () => {
       { path: os.homedir(), name: 'home', trustedBy: ['claude'] },
     ],
   });
-  ws = new Workspace({ cfg, log, agents: agents as never, notify: (p) => notes.push(p) });
+  ws = new Workspace({
+    cfg, log, agents: agents as never, notify: (p) => notes.push(p), claudeApp: () => true,
+    async runHidden(file, args, cwd) {
+      hidden.push({ file: path.basename(file), args, cwd });
+      return hiddenCode;
+    },
+  });
   const deps: ServerDeps = {
     cfg,
     log,
@@ -1047,6 +1057,143 @@ test('going on with a session from a phone: only when it may, with what the sess
     for (const body of [{ agent: 'nobody', id: CLAUDE_ID }, { agent: 'claude', id: '..\\..\\state' }, {}]) assert.ok([400, 409].includes((await phone('POST', '/api/ws/continue', body)).status));
   } finally {
     delete store.data.devices[0].files;
+  }
+});
+
+test('a conversation goes to the Claude app and back: one session, never two programs in it, and nothing twice', async () => {
+  const claudeProfile = await profileOf('claude-code');
+  await admin('PATCH', `/api/ws/profiles/${claudeProfile.id}`, { settings: { allowHeadless: true }, confirm: true });
+  const real = fs.realpathSync.native(project);
+  const view = (id: string, more = {}) => ({ agent: 'claude', host: 'desktop', alive: true, busy: false, sessionId: id, lastActivityAt: Date.now(), ...more }) as never;
+  const send = (id: string, ask = admin) => ask('POST', `/api/ws/conversations/${id}/claude-app`);
+  assert.equal((await phone('GET', '/api/ws/bootstrap')).json.claudeApp, true);
+  const c = (await admin('POST', '/api/ws/conversations', { profileId: claudeProfile.id, mode: 'agent', workingDir: project })).json;
+  const say = async (text: string) => {
+    const r = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text });
+    assert.equal(r.status, 200, r.text);
+    const done = await settled(c.id);
+    assert.equal(done.messages.at(-1).status, 'complete', JSON.stringify(done.messages.at(-1)));
+    return done;
+  };
+  try {
+    // Before anything was said, for a chat, and for another agent there is nothing to send.
+    assert.deepEqual((await send(c.id)).json.code, 'nothing_new');
+    const chat = (await admin('POST', '/api/ws/conversations', { profileId: claudeProfile.id })).json;
+    assert.deepEqual((await send(chat.id)).json.code, 'not_claude');
+    await admin('DELETE', `/api/ws/conversations/${chat.id}`);
+
+    const native = (await say('recall please')).sessions.at(-1).nativeSessionId;
+    hidden.length = 0;
+    claudeVersion = '2.1.200';
+    assert.deepEqual((await send(c.id)).json.code, 'too_old');
+    claudeVersion = '2.1.358';
+    hiddenCode = 1;
+    assert.deepEqual([(await send(c.id)).status, (await send(c.id)).json.code], [502, 'not_opened']);
+    hiddenCode = 0;
+    hidden.length = 0;
+    assert.deepEqual((await send(c.id, phone)).json, { ok: true });
+    assert.deepEqual(hidden, [{ file: 'fake-claude.mjs', args: ['--desktop', '--resume', native], cwd: real }]);
+    assert.match((await conv(c.id)).messages.at(-1).content[0].text, /^Sent to the Claude app on the PC/);
+    const audit = (await admin('GET', '/api/ws/audit?limit=50')).json;
+    assert.ok(audit.entries.some((a: any) => a.action === 'conversation.claude-app' && a.actorName === 'Test iPhone'));
+
+    // Written there: it appears here, once, also while the phone looks at it.
+    const dirOf = path.join(cfg.paths.claudeHome, 'projects', real.replace(/[^a-zA-Z0-9]/g, '-'));
+    let session = native;
+    let parent: string | null = null;
+    let n = 0;
+    const write = (role: 'user' | 'assistant', text: string, at = Date.now()) => {
+      const uuid = `bbbbbbbb-0000-4000-8000-${String(++n).padStart(12, '0')}`;
+      fs.appendFileSync(path.join(dirOf, `${session}.jsonl`), `${JSON.stringify({ type: role, uuid, parentUuid: parent, cwd: real, sessionId: session, timestamp: new Date(at).toISOString(), message: { role, content: role === 'user' ? text : [{ type: 'text', text }] } })}\n`);
+      parent = uuid;
+      return uuid;
+    };
+    const early = (await conv(c.id)).messages[0].createdAt;
+    write('user', 'recall please', early + 5);
+    write('assistant', 'the reply from here', early + 10);
+    const untouched = texts(await conv(c.id));
+    assert.ok(!untouched.includes('assistant: the reply from here'), 'what came from here is not taken again');
+    write('user', 'From the app');
+    write('assistant', 'Half a rep');
+    ws.claudeApp.seen([view(native, { busy: true })]);
+    const half = await conv(c.id);
+    assert.deepEqual(texts(half), untouched, 'not before the reply is complete');
+    const refused = await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'me too' });
+    assert.deepEqual([refused.status, refused.json.code], [409, 'busy_elsewhere']);
+    write('assistant', 'ly, now complete.');
+    ws.claudeApp.seen([view(native)]);
+    await until('the reply from the app', async () => ws.repo.listMessages(c.id).some((m) => JSON.stringify(m.content).includes('now complete')));
+    const both = await Promise.all([conv(c.id), conv(c.id)]);
+    for (const x of both) assert.deepEqual(texts(x).slice(untouched.length), ['user: From the app', 'assistant: Half a rep\n\nly, now complete.']);
+    assert.match(both[0].messages.at(-3).content[0].text, /^What follows was written in Claude Code outside this workspace/);
+
+    // Read while a reply had only begun, because the monitor had not looked yet: the rest of it follows.
+    write('user', 'And more?');
+    write('assistant', 'It begins');
+    assert.equal(texts(await conv(c.id)).at(-1), 'assistant: It begins');
+    write('assistant', 'and ends.');
+    assert.deepEqual(texts(await conv(c.id)).slice(untouched.length + 2), ['user: And more?', 'assistant: It begins\n\nand ends.']);
+    assert.equal((await conv(c.id)).messages.filter((m: any) => /^What follows/.test(m.content[0].text)).length, 1, 'said once');
+
+    // It is open there already: nothing is started again. In a terminal it has to be closed first.
+    hidden.length = 0;
+    assert.deepEqual((await send(c.id)).json, { ok: true, already: true });
+    ws.claudeApp.seen([view(native, { host: 'cli' })]);
+    assert.deepEqual((await send(c.id)).json.code, 'open_elsewhere');
+    assert.equal(hidden.length, 0);
+
+    // The monitor's button opens this conversation, not a copy of it.
+    ws.claudeApp.seen([view(native)]);
+    store.data.devices[0].files = true;
+    await admin('PATCH', `/api/ws/conversations/${c.id}`, { archived: true });
+    const back = await phone('POST', '/api/ws/continue', { agent: 'claude', id: native });
+    assert.deepEqual([back.json.result, back.json.conversationId], ['duplicate', c.id]);
+    assert.equal((await conv(c.id)).conversation.archived, false);
+
+    // Written here while the app has it open: in a copy, and the reply says so. The next one goes on in that copy.
+    const forked = await say('recall please');
+    const copy = forked.sessions.at(-1).nativeSessionId;
+    assert.notEqual(copy, native);
+    assert.match(forked.messages.at(-1).content[0].text, /goes on here in a copy/);
+    assert.match(lastText(forked), new RegExp(`copy of ${native}`));
+    const next = await say('recall once more');
+    assert.match(lastText(next), new RegExp(`^session ${copy}`));
+    assert.ok(!JSON.stringify(next.messages.at(-1).content).includes('in a copy'));
+    // What goes on in the app's session now is another conversation.
+    write('user', 'Only in the app');
+    write('assistant', 'Yes.');
+    ws.claudeApp.seen([view(native)]);
+    assert.ok(!texts(await conv(c.id)).includes('user: Only in the app'));
+    const other = (await phone('POST', '/api/ws/continue', { agent: 'claude', id: native })).json;
+    assert.equal(other.result, 'imported');
+    assert.notEqual(other.conversationId, c.id);
+    assert.deepEqual(texts(await conv(other.conversationId)).slice(-2), ['user: Only in the app', 'assistant: Yes.']);
+    await admin('DELETE', `/api/ws/conversations/${other.conversationId}`);
+
+    // Closed in the app, and nothing written there: the same session goes on.
+    await send(c.id);
+    ws.claudeApp.seen([]);
+    const same = await say('recall please');
+    assert.equal(same.sessions.at(-1).nativeSessionId, copy);
+    assert.match(lastText(same), new RegExp(`^session ${copy}`));
+
+    // A reply that came from there can be had again: from right before it.
+    session = copy;
+    parent = null;
+    write('user', 'One more in the app');
+    const end = write('assistant', 'Here it is.');
+    write('user', 'recall in the app');
+    write('assistant', 'To be replaced');
+    const got = await conv(c.id);
+    assert.deepEqual(texts(got).slice(-4), ['user: One more in the app', 'assistant: Here it is.', 'user: recall in the app', 'assistant: To be replaced']);
+    const redo = await admin('POST', `/api/ws/conversations/${c.id}/messages/${got.messages.at(-1).id}/regenerate`);
+    assert.equal(redo.status, 200, redo.text);
+    assert.match(lastText(await settled(c.id)), new RegExp(`copy of ${copy} at ${end}`));
+  } finally {
+    delete store.data.devices[0].files;
+    ws.claudeApp.seen([]);
+    hiddenCode = 0;
+    await admin('DELETE', `/api/ws/conversations/${c.id}`);
   }
 });
 

@@ -159,6 +159,10 @@ const ui = {
   'Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.': '點「新增工作階段」即可在電腦上啟動代理。你自己在電腦上啟動的工作階段也會顯示在這裡。',
   'Nothing matches this filter.': '沒有符合這個篩選條件的項目。',
   '{0} New session': '{0} 新增工作階段',
+  '{0} New conversation': '{0} 新對話',
+  'In a terminal on the PC': '在電腦的終端機',
+  'Tap New conversation to work with an agent here. Sessions you start on the PC show up here too.': '點「新對話」即可在這裡和代理一起工作。你在電腦上啟動的工作階段也會出現在這裡。',
+  'This is only for the Claude app. In Agent Monitor you start and continue conversations without it.': '這只給 Claude 應用程式用。在 Agent Monitor 裡開始或接續對話都不需要它。',
   'Needs attention': '需要處理',
   'Last update {0}.': '上次更新：{0}。',
   'Can’t reach your PC': '連不上你的電腦',
@@ -1116,6 +1120,12 @@ const ui = {
   'Also allowed on the PC': '在電腦上另外允許',
   'Continue here': '在這裡接著聊',
   'Continue it here?': '要在這裡接著聊嗎？',
+  'Go on with it in the workspace: it is one of its conversations.': '在工作區接著聊：它本來就是工作區的對話。',
+  // sending a conversation to the Claude app, and what was written there
+  'Send to the Claude app on the PC': '送回電腦上的 Claude 應用程式',
+  'Opening it in the Claude app on the PC…': '正在電腦上的 Claude 應用程式開啟…',
+  'It is open in the Claude app on the PC now.': '已在電腦上的 Claude 應用程式開啟。',
+  'It is already open in the Claude app on the PC.': '它已經在電腦上的 Claude 應用程式開著了。',
   'Create': '建立',
   'Files & pages': '檔案與網頁',
   'Files in its folder': '它的資料夾中的檔案',
@@ -1169,6 +1179,19 @@ const ui = {
  * well. A message of several sentences is found sentence by sentence.
  */
 const pc = {
+  // a conversation that goes on in the Claude app
+  'What follows was written in Claude Code outside this workspace, for example in the Claude app on the PC. Commands and file changes are not shown.': '以下內容是在這個工作區以外的 Claude Code 寫的，例如電腦上的 Claude 應用程式。執行過的指令和檔案變更不會顯示。',
+  'Sent to the Claude app on the PC. What you write there also appears here. What you write here from now on is only there after you send it again.': '已送到電腦上的 Claude 應用程式。你在那裡寫的內容也會出現在這裡；之後在這裡寫的內容，要再送一次才會出現在那裡。',
+  'This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.': '這個對話正在工作區以外的 Claude Code 開著，所以在這裡以副本接續。你在這裡寫的內容，要再送一次才會出現在那裡。',
+  'Claude is still working on this conversation outside the workspace, for example in the Claude app. Wait until it is done.': 'Claude 還在工作區以外（例如 Claude 應用程式）處理這個對話。請等它完成。',
+  'Only a conversation with Claude Code in a folder can go on in the Claude app.': '只有在資料夾中和 Claude Code 進行的對話，才能在 Claude 應用程式接續。',
+  'The Claude app uses Claude Code’s own login. This conversation belongs to another one.': 'Claude 應用程式使用 Claude Code 本身的登入，而這個對話屬於另一個登入。',
+  'Wait for the reply to finish, or stop it, before sending this conversation to the Claude app.': '請等回覆完成或先停止，再把這個對話送到 Claude 應用程式。',
+  'Nothing was written here yet, so there is nothing to send. Write a message first.': '這裡還沒有新寫的內容，所以沒有東西可送。請先寫一則訊息。',
+  'This conversation is open in a terminal on the PC. Close it there first.': '這個對話正在電腦的終端機中開著。請先在那裡關閉。',
+  'This needs Claude Code {0} or newer. Update it first: Monitor → Agents.': '這需要 Claude Code {0} 以上的版本。請先更新：監控 → 代理。',
+  'Claude Code could not open it in the Claude app. Is the Claude app installed on the PC, and signed in to the same account?': 'Claude Code 無法在 Claude 應用程式開啟它。電腦上是否已安裝 Claude 應用程式，並登入同一個帳號？',
+  'These arguments can’t be passed on.': '無法傳遞這些參數。',
   // Setting up and removing (src/install.ts, src/main.ts)
   'Setting up Agent Monitor {0}...': '正在安裝 Agent Monitor {0}...',
   'Only AgentMonitor.exe can be installed. Build it with: npm run build': '只有 AgentMonitor.exe 可以安裝。請先執行 npm run build 建立它。',

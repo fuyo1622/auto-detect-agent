@@ -15,6 +15,7 @@ import { cleanName, HostIdentity } from '../hosts/identity.ts';
 import { HostManager } from '../hosts/manager.ts';
 import { hostRoutes, mayUseHosts } from '../hosts/routes.ts';
 import { HttpError, need, type Ctx, type Route } from '../http-util.ts';
+import { runInHiddenConsole } from '../launch.ts';
 import type { Logger } from '../log.ts';
 import { normPath } from '../util.ts';
 import { AnthropicAdapter } from './adapters/anthropic.ts';
@@ -30,6 +31,7 @@ import { OpencodeAdapter } from './adapters/opencode.ts';
 import type { AgentAdapter } from './adapters/types.ts';
 import { BackupError, Backups, type BackupInfo } from './backup.ts';
 import { cleanPolicy, getPolicy, startOfDay, startOfMonth } from './budget.ts';
+import { ClaudeApp } from './claude-app.ts';
 import { openDb } from './db.ts';
 import { Engine, sessionView, WorkspaceError, type NotifyPayload, type Who, type WsEvent } from './engine.ts';
 import { FolderError } from './folders.ts';
@@ -62,6 +64,10 @@ export interface WorkspaceDeps {
   version?: string;
   /** Tests: shorter pauses between connection attempts to other hosts. */
   hostTimings?: Partial<HostTimings>;
+  /** Whether the Claude app is installed on this PC. */
+  claudeApp?: () => boolean;
+  /** Tests: instead of really starting a program in a hidden console. */
+  runHidden?: typeof runInHiddenConsole;
 }
 
 /** Only for devices that may use the other hosts. */
@@ -94,6 +100,7 @@ export class Workspace {
   readonly repo: Repo;
   readonly engine: Engine;
   private readonly local: LocalImport;
+  readonly claudeApp: ClaudeApp;
   readonly secrets: SecretStore;
   readonly bridge: PermissionBridge;
   readonly dataDir: string;
@@ -121,6 +128,11 @@ export class Workspace {
     this.requests = new RequestLog(this.repo);
     this.bridge = new PermissionBridge(() => `http://127.0.0.1:${cfg.adminPort}/api/ws/bridge/permission`);
 
+    const claudeExe = () => {
+      const c = cfg.agents.claude?.command;
+      if (c && /\.m?js$/i.test(c)) return path.isAbsolute(c) ? c : path.resolve(ROOT, c);
+      return d.agents.exe('claude');
+    };
     let engine: Engine | undefined;
     const adapters: Partial<Record<ProviderId, AgentAdapter>> = d.adapters ?? {
       codex: new CodexAdapter({
@@ -135,11 +147,7 @@ export class Workspace {
         onRateLimits: (profileId, snap) => engine?.onRateLimits(profileId, snap),
       }),
       'claude-code': new ClaudeCodeAdapter({
-        exe: () => {
-          const c = cfg.agents.claude?.command;
-          if (c && /\.m?js$/i.test(c)) return path.isAbsolute(c) ? c : path.resolve(ROOT, c);
-          return d.agents.exe('claude');
-        },
+        exe: claudeExe,
         log,
         bridge: this.bridge,
         usage: d.agents.claudeUsage,
@@ -197,8 +205,19 @@ export class Workspace {
         if (p.conversationId) this.engine.bus.publish('attention', { kind: p.kind, conversationId: p.conversationId, title: p.title, body: p.body });
       },
       knownFolders: () => d.agents.folders().map((f) => f.path),
+      openElsewhere: (id) => this.claudeApp.isOpen(id),
     });
     this.engine = engine;
+    this.claudeApp = new ClaudeApp({
+      repo: this.repo,
+      bus: () => this.engine.bus,
+      adapter: () => this.engine.adapter('claude-code'),
+      log,
+      exe: claudeExe,
+      version: () => d.agents.get('claude')?.version,
+      run: d.runHidden ?? runInHiddenConsole,
+      dryRun: cfg.dryRun,
+    });
     this.local = new LocalImport({
       repo: this.repo,
       adapter: (id) => this.engine.adapter(id),
@@ -486,6 +505,7 @@ export class Workspace {
         keepFiles: this.engine.keepsFiles(),
         runs: this.engine.activeRuns(),
         dryRun: this.d.cfg.dryRun,
+        claudeApp: !!this.d.claudeApp?.(),
       })),
       r('GET', /^\/api\/ws\/events$/, 'any', (c) => this.openStream(c)),
       // What became of a change whose answer got lost. One that never arrived is refused from now on.
@@ -518,7 +538,17 @@ export class Workspace {
           who(c),
         );
       }),
-      r('GET', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => this.conversationView(conv(c.params[0]))),
+      r('GET', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', async (c) => {
+        conv(c.params[0]);
+        await this.claudeApp.catchUp(c.params[0]); // what was written in the Claude app meanwhile
+        return this.conversationView(conv(c.params[0]));
+      }),
+      // Opens a window on this PC, with a conversation the device can already read and go on with.
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/claude-app$`), 'any', async (c) => {
+        const out = await this.claudeApp.send(c.params[0]);
+        if (c.device) this.note({ id: c.device.id, name: c.device.name, kind: c.device.kind ?? 'phone' }, 'conversation.claude-app', 'ok');
+        return out;
+      }),
       r('PATCH', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => {
         const b = c.body ?? {};
         return this.engine.updateConversation(c.params[0], {
@@ -532,9 +562,20 @@ export class Workspace {
         });
       }),
       r('DELETE', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => ({ ok: this.engine.deleteConversation(c.params[0]) })),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => this.engine.send(c.params[0], { ...message(c), model: str(c.body?.model, 100, 'Model', false) }, who(c)), { json: BIG_JSON }),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/edit$`), 'any', (c) => this.engine.edit(c.params[0], c.params[1], message(c), who(c)), { json: BIG_JSON }),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/regenerate$`), 'any', (c) => this.engine.regenerate(c.params[0], c.params[1], who(c))),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => {
+        const input = { ...message(c), model: str(c.body?.model, 100, 'Model', false) };
+        await this.claudeApp.ready(c.params[0]);
+        return this.engine.send(c.params[0], input, who(c));
+      }, { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/edit$`), 'any', async (c) => {
+        const input = message(c);
+        await this.claudeApp.ready(c.params[0]);
+        return this.engine.edit(c.params[0], c.params[1], input, who(c));
+      }, { json: BIG_JSON }),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/regenerate$`), 'any', async (c) => {
+        await this.claudeApp.ready(c.params[0]);
+        return this.engine.regenerate(c.params[0], c.params[1], who(c));
+      }),
       r('GET', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/versions$`), 'any', (c) => ({ versions: this.engine.versions(c.params[0], c.params[1]) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/versions/${ID}$`), 'any', async (c) => {
         await this.engine.bringBack(c.params[0], c.params[1], c.params[2]);
@@ -551,7 +592,10 @@ export class Workspace {
         });
         return this.engine.undoFiles(c.params[0], c.params[1], { files, since: c.body.since === true }, who(c));
       }, { json: 8 * 1024 * 1024 }),
-      r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', (c) => this.engine.retry(c.params[0], who(c))),
+      r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', async (c) => {
+        await this.claudeApp.ready(c.params[0]);
+        return this.engine.retry(c.params[0], who(c));
+      }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0], str(c.body?.messageId, 40, 'Message', false)) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/steer$`), 'any', (c) => this.engine.steer(c.params[0], str(c.body?.text, 200_000, 'Message')!), { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/permissions/([^/]{1,200})$`), 'any', (c) => {
@@ -864,7 +908,16 @@ export class Workspace {
         const profile = this.profiles().filter((p) => p.providerId === providerId && p.enabled && !p.configDir).sort((a, b) => Number(b.isDefault) - Number(a.isDefault))[0];
         if (!profile) throw new HttpError(409, 'That agent has no profile in the workspace. Add one on the PC: Agents & accounts.', 'no_profile');
         if (providerId === 'claude-code' && !profile.settings.allowHeadless) throw new HttpError(409, 'Claude Code may not answer in the workspace yet. Allow it on the PC: Workspace → Agents & accounts → Claude Code → Edit.', 'headless_off');
-        const res = await this.local.import(profile, String(c.body.id ?? ''), true);
+        const id = String(c.body.id ?? '');
+        // One that was sent there from here, or opened in a terminal: it goes on where it was.
+        const own = providerId === 'claude-code' ? this.claudeApp.conversationOf(id) : undefined;
+        if (own) {
+          await this.claudeApp.catchUp(own);
+          if (this.repo.getConversation(own)?.archived) this.engine.updateConversation(own, { archived: false });
+          if (c.device) this.note({ id: c.device.id, name: c.device.name, kind: 'phone' }, 'conversation.continue', 'ok');
+          return { result: 'duplicate', conversationId: own, folder: this.repo.getConversation(own)?.workingDir };
+        }
+        const res = await this.local.import(profile, id, true);
         if (res.result === 'empty') throw new HttpError(409, 'Nothing was asked in that conversation yet.', 'empty');
         if (res.result === 'imported') this.engine.bus.publish('conversations.imported', { result: res });
         if (c.device) this.note({ id: c.device.id, name: c.device.name, kind: 'phone' }, 'conversation.continue', 'ok');

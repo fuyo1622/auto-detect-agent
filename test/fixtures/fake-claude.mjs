@@ -6,6 +6,7 @@
 // "what" makes it say which files came with the message.
 // "where" makes it say which folder it runs in.
 // "level" in the prompt makes it say which --model and --effort it was started with.
+// --desktop --resume <id> writes how it was called to FAKE_CLAUDE_DESKTOP. FAKE_CLAUDE_VERSION: which version it says it is.
 // It also answers the get_usage control request: 42% of the 5 hours and 15% of the week, or what FAKE_CLAUDE_USAGE says
 // ("100,15", "api-key", "unsupported", "old", "silent"). And initialize and get_settings: its models, and the one it uses by
 // default (Opus 5.6, or "model" in .claude/settings.json of the folder it starts in).
@@ -29,7 +30,15 @@ if (args[0] === 'auth' && args[1] === 'status') {
   const status = state === 'none' ? { loggedIn: false } : { loggedIn: true, authMethod: state, apiProvider: 'firstParty', loginExpiresAt: process.env.FAKE_CLAUDE_EXPIRED === '1' ? '2020-01-01T00:00:00Z' : undefined };
   process.stdout.write(JSON.stringify(status), () => process.exit(0));
 } else if (args[0] === '--version') {
-  process.stdout.write('2.0.0 (Claude Code)\n', () => process.exit(0));
+  process.stdout.write(`${process.env.FAKE_CLAUDE_VERSION ?? '2.0.0'} (Claude Code)\n`, () => process.exit(0));
+} else if (args[0] === '--desktop') {
+  // As the real one: only in a console, and in the folder of the session.
+  if (!process.stdout.isTTY || !process.stdin.isTTY) {
+    process.stderr.write('Error: --desktop needs an interactive terminal\n', () => process.exit(1));
+  } else {
+    if (process.env.FAKE_CLAUDE_DESKTOP) fs.writeFileSync(process.env.FAKE_CLAUDE_DESKTOP, JSON.stringify({ args, cwd: process.cwd() }));
+    process.exit(0);
+  }
 } else if (opt('--input-format') === 'stream-json') {
   controlServer();
 } else {

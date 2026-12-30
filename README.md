@@ -187,6 +187,17 @@ devices**. They can be turned off there again, and end at once.
     control. It is a copy with the text so far: the original stays as it is and doesn't get what you write in the copy.
     The conversations under **Import** can be taken over too.
 
+On a phone, Agent Monitor comes first: **New conversation** starts in the workspace, and **Continue here** is the main button
+of a session even when it could also be opened in the Claude app. That link is under **…**. What can only be answered where a
+session runs: the approvals of one that is open in the Claude app or in a terminal.
+
+**Back to the Claude app.** A conversation with Claude Code in a folder has **Send to the Claude app on the PC** in its menu
+(**⋯**). It opens in the Claude app as the same session, with Claude Code's own `claude --desktop --resume` (Claude Code
+2.1.285 or newer, the Claude app on the PC, one login for both; no turn is used). What you write there afterwards also
+appears in Agent Monitor, once each reply is complete, and so does what you write after `claude --resume` in a terminal;
+commands and file changes are not shown. While it is open there, a message from Agent Monitor goes to a copy of the
+session, so that two programs never write to one: send it again to have that in the Claude app too, as another entry.
+
 Pages reach the phone through a second address of this PC in your tailnet, on port 8444. It is set up when a phone first
 opens a page, and removed when no phone may see pages any more. Limits: a page that calls another port of `localhost`
 itself doesn't work from the phone, dev servers with their own HTTPS aren't listed, and pages can't install service

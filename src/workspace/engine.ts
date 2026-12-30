@@ -132,6 +132,8 @@ export interface EngineDeps {
   notify?: (p: NotifyPayload) => void;
   /** Folders the PC already knows (agents' recent folders): a phone may pick these. */
   knownFolders?: () => string[];
+  /** Whether another program on this PC has this native session open. Only one may write to it. */
+  openElsewhere?: (nativeSessionId: string) => boolean;
   bus?: EventBus;
   /** Throttle for saving streamed text (ms). */
   flushMs?: number;
@@ -197,6 +199,8 @@ const MAX_CHANGE_DIFF = 400_000;
 const KEEP_FILES_DAYS = 30;
 const HANDOFF_HEADER =
   'Context from earlier in this conversation (it was moved here from another session; this text is all that was carried over):\n\n';
+export const IN_A_COPY = 'This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.';
+
 /** `source` of a conversation copied from an agent on this PC. */
 export const localSource = (providerId: ProviderId, nativeId: string): string => `import:${providerId}:${nativeId}`;
 
@@ -966,6 +970,9 @@ export class Engine {
         break;
       }
 
+      const source = !!session.nativeSessionId && conv.source === localSource(run.profile.providerId, session.nativeSessionId);
+      const elsewhere = !!session.nativeSessionId && !source && !session.forkAt && !!this.d.openElsewhere?.(session.nativeSessionId);
+      if (elsewhere) this.apply(run, { type: 'notice', text: IN_A_COPY });
       try {
         result = await adapter.run({
           conversationId: conv.id,
@@ -980,7 +987,7 @@ export class Engine {
           history,
           nativeSessionId: session.nativeSessionId,
           // Until the first turn, an imported conversation points at the user's own session, which stays as it is.
-          fork: !!session.nativeSessionId && (!!session.forkAt || conv.source === localSource(run.profile.providerId, session.nativeSessionId)),
+          fork: !!session.nativeSessionId && (!!session.forkAt || source || elsewhere),
           forkAt: session.forkAt,
           signal: run.abort.signal,
           emit: (e) => this.apply(run, e),

@@ -210,11 +210,23 @@ function primaryAction(v) {
 const may = (right) => !!(S.who?.admin || S.who?.device?.[right]);
 
 /** A session goes on in the workspace, in a copy: the original, in the Claude app for example, stays as it is. */
-const canTakeOver = (v) => may('files') && !!v.sessionId;
+const canTakeOver = (v) => !!v.conversationId || (may('files') && !!v.sessionId);
+
+/** On a phone everything that can be done in Agent Monitor is, instead of in the agents' own apps. */
+const onPhone = () => !!S.who?.device;
+
+/** The button that leads to the workspace comes first: on the PC only where nothing else would continue it. */
+const hereFirst = (v, link) => canTakeOver(v) && (onPhone() || (!link && v.alive && v.host === 'desktop'));
 
 async function takeOver(key, confirmed = false) {
   const v = S.state?.sessions.find((s) => s.key === key);
   if (!v) return toast(tr('That session is no longer listed.'), 'error');
+  // It is the workspace's own, open in the Claude app: no copy is needed.
+  if (v.conversationId) {
+    closeSheet();
+    location.hash = `c=${v.conversationId}`;
+    return;
+  }
   if (!confirmed) {
     const text = tr('A copy with the whole conversation opens in the workspace, and you go on there, in the same folder. The original stays as it is: what you write in the copy does not show up in it.');
     return openSheet({ type: 'confirm', title: tr('Continue it here?'), text: v.busy ? `${text} ${tr('It is still working. Wait until it is done, or both change the same files.')}` : text, yes: tr('Continue here'), run: { kind: 'take-over', key } });
@@ -537,9 +549,13 @@ function sessionsHtml() {
 
   const list = shown.length
     ? `<div class="list">${shown.map(cardHtml).join('')}</div>`
-    : T`<div class="empty"><b>No sessions</b>${S.filter === 'all' ? tr('Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.') : tr('Nothing matches this filter.')}</div>`;
+    : T`<div class="empty"><b>No sessions</b>${S.filter !== 'all' ? tr('Nothing matches this filter.') : onPhone() ? tr('Tap New conversation to work with an agent here. Sessions you start on the PC show up here too.') : tr('Tap New session to start an agent on the PC. Sessions you start there yourself show up here too.')}</div>`;
   const canStart = (st.agents || []).some((a) => a.installed || a.pending);
-  const newBtn = canStart ? T`<button class="btn primary block new-btn" data-act="new">${ICON.plus} New session</button>` : '';
+  const newBtn = !canStart
+    ? ''
+    : onPhone()
+      ? T`<div class="new-row"><a class="btn primary grow" href="#new=agent">${ICON.plus} New conversation</a><button class="btn" data-act="new">In a terminal on the PC</button></div>`
+      : T`<button class="btn primary block new-btn" data-act="new">${ICON.plus} New session</button>`;
 
   return `${offlineBanner()}${banner}${newBtn}
     ${counts.attention ? `<div class="chips">${chip('all', tr('All'))}${chip('attention', tr('Needs attention'))}</div>` : ''}
@@ -575,8 +591,9 @@ function cardHtml(v) {
       `<button class="btn primary grow ${busy ? 'busy' : ''}" data-act="sa" data-key="${esc(v.key)}" data-action="${primary}">${busy ? tr('Working…') : esc(actionInfo(v, primary).label)}</button>`,
     );
   }
-  if (!link && !primary && v.alive && v.host === 'desktop' && canTakeOver(v)) btns.push(`<button class="btn tinted grow ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}">${busy ? tr('Working…') : tr('Continue here')}</button>`);
-  if (link) btns.push(T`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
+  const here = hereFirst(v, link) && (onPhone() || !primary);
+  if (here) btns.push(`<button class="btn tinted grow ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}">${busy ? tr('Working…') : tr('Continue here')}</button>`);
+  if (link && !here) btns.push(T`<a class="btn ${primary ? '' : 'tinted'} grow" href="${esc(link)}" target="_blank" rel="noopener">Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</a>`);
   btns.push(
     btns.length
       ? T`<button class="btn more" data-act="open" data-key="${esc(v.key)}" aria-label="More actions">${ICON.more}</button>`
@@ -716,10 +733,13 @@ function sheetBody(sheet) {
   const primary = primaryAction(v);
   const items = [];
   const link = v.alive && v.rc?.url && v.rc.state !== 'off' ? v.rc.url : '';
-  if (link) {
-    items.push(T`<a class="action-item ${primary ? '' : 'primary'}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>`);
-  }
-  if (canTakeOver(v)) items.push(T`<button class="action-item ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}"><b>Continue here</b><span>Go on in the workspace with a copy of this conversation. The original stays as it is.</span></button>`);
+  const here = hereFirst(v, link);
+  const first = (on) => (on && !primary ? 'primary' : '');
+  const hereItem = !canTakeOver(v)
+    ? ''
+    : `<button class="action-item ${first(here)} ${busy ? 'busy' : ''}" data-act="take-over" data-key="${esc(v.key)}"><b>${tr('Continue here')}</b><span>${v.conversationId ? tr('Go on with it in the workspace: it is one of its conversations.') : tr('Go on in the workspace with a copy of this conversation. The original stays as it is.')}</span></button>`;
+  const linkItem = link ? T`<a class="action-item ${first(!here)}" href="${esc(link)}" target="_blank" rel="noopener"><b>Open in ${esc(v.rc.app || 'Claude')} ${ICON.ext}</b><span>Continue this session on your phone through remote control.</span></a>` : '';
+  items.push(...(here ? [hereItem, linkItem] : [linkItem, hereItem]).filter(Boolean));
   if (v.cwd && may('files')) items.push(T`<a class="action-item" href="#files=${encodeURIComponent(v.cwd)}" data-act="close-later"><b>Files</b><span>Look at the files in its folder.</span></a>`);
   for (const act of v.actions) {
     const info = actionInfo(v, act);
@@ -733,7 +753,7 @@ function sheetBody(sheet) {
     <h2>${esc(v.title)}</h2>
     <div class="h-${v.health}"><div class="detail">${esc(fromPC(v.detail))}</div></div>
     <div class="action-list">${items.join('')}</div>
-    ${S.who?.device && !may('files') && v.host === 'desktop' && !link ? T`<p class="help">You can’t continue it from this phone yet. On the PC, turn on “See files, pages and conversations” for this phone: Monitor → Phone setup → Paired devices.</p>` : ''}
+    ${S.who?.device && !may('files') && v.host === 'desktop' ? T`<p class="help">You can’t continue it from this phone yet. On the PC, turn on “See files, pages and conversations” for this phone: Monitor → Phone setup → Paired devices.</p>` : ''}
     <dl class="facts">${factsHtml}</dl>`;
 }
 
@@ -774,7 +794,9 @@ function agentCardHtml(a) {
   const r = a.remote;
   const remoteLabel = r.kind === 'phone-link' ? tr('Phone access') : r.kind === 'session' ? tr('Remote Control') : tr('Always-on remote control');
   const busy = (act) => S.busy.has(`agent:${a.id}:${act}`);
-  const btns = [T`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
+  const btns = onPhone()
+    ? [T`<a class="btn small primary" href="#new=${a.id}">${ICON.plus} New conversation</a>`, T`<button class="btn small" data-act="new" data-agent="${a.id}">In a terminal on the PC</button>`]
+    : [T`<button class="btn small primary" data-act="new" data-agent="${a.id}">${ICON.plus} New session</button>`];
   if (a.actions.includes('remote-on')) btns.push(`<button class="btn small ${busy('remote-on') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-on">${busy('remote-on') ? tr('Working…') : a.id === 'claude' && r.state === 'on' ? tr('Turn on for a folder') : tr('Turn on')}</button>`);
   if (a.actions.includes('remote-off')) btns.push(`<button class="btn small ${busy('remote-off') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="remote-off">${busy('remote-off') ? tr('Working…') : tr('Turn off')}</button>`);
   if (a.actions.includes('phone-link')) btns.push(T`<button class="btn small tinted ${busy('phone-link') ? 'busy' : ''}" data-act="ag" data-agent="${a.id}" data-action="phone-link">Open on phone</button>`);
@@ -933,7 +955,8 @@ function alwaysHtml() {
     <p class="help">${esc(name)} keeps running in this folder on the PC. Start and continue conversations there in the Claude app or on claude.ai, signed in to your account.</p>
     <div class="label">Folder</div>${field}${custom}${newFolderHtml()}
     <button class="btn primary block go" data-act="always-go" ${L.custom.trim() || L.cwd ? '' : 'disabled'}>Turn on</button>
-    <p class="help">It stays on until you turn it off here. After a restart of the PC, it comes back when Agent Monitor runs again.</p>${asleep}`;
+    <p class="help">It stays on until you turn it off here. After a restart of the PC, it comes back when Agent Monitor runs again.</p>
+    ${onPhone() ? T`<p class="help">This is only for the Claude app. In Agent Monitor you start and continue conversations without it.</p>` : ''}${asleep}`;
 }
 
 function folderOptions(folders, chosenPath) {

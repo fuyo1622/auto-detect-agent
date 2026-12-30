@@ -21,7 +21,7 @@ import { PROVIDERS } from '../providers.ts';
 import { redactText } from '../redact.ts';
 import type { Capabilities, PermissionDecision, Profile, RateLimitSnapshot } from '../types.ts';
 import { claudeContent } from './claude-content.ts';
-import { listClaudeSessions, readClaudeSession } from './claude-local.ts';
+import { claudeSessionChangedAt, listClaudeSessions, readClaudeSession } from './claude-local.ts';
 import type { LocalList } from './local.ts';
 import { AdapterError, type AccountStatus, type AgentAdapter, type ModelInfo, type PermissionRequest, type RunInput, type RunResult } from './types.ts';
 
@@ -196,6 +196,10 @@ export class ClaudeCodeAdapter implements AgentAdapter {
 
   readLocal(profile: Profile, id: string): Promise<ImportedConversation> {
     return readClaudeSession(this.home(profile), id);
+  }
+
+  localChangedAt(profile: Profile, id: string, folder: string): Promise<number | undefined> {
+    return claudeSessionChangedAt(this.home(profile), id, folder);
   }
 
   blocked(profile: Profile): { code: string; message: string } | undefined {

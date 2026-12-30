@@ -169,6 +169,7 @@ async function runAgent(cfg: Config): Promise<void> {
       log,
       agents,
       version,
+      claudeApp: () => !!monitor.appId,
       notify: (p) => void notifier.send(p.kind === 'host' ? 'hosts' : 'workspace', { title: p.title, body: p.body, tag: p.tag, url: p.url }),
     });
   } catch (e) {
@@ -239,6 +240,7 @@ async function runAgent(cfg: Config): Promise<void> {
     notifier.onUpdate(sessions, auto.onUpdate(sessions));
     void awake.update(sessions);
     void claudeServer.keep();
+    workspace?.claudeApp.seen(sessions);
   });
   claudeServer.onLost = (detail) => void notifier.onAgentRemote({ id: 'claude', name: 'Claude Code', from: 'on', to: 'error', detail, expected: false, always: true });
   monitor.on('wake', (sleptMs: number) => {

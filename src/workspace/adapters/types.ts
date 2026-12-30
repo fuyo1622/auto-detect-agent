@@ -123,6 +123,8 @@ export interface AgentAdapter {
   listLocal?(profile: Profile): Promise<LocalList>;
   /** The text of one of them. A session with that id can then be continued with `fork`. */
   readLocal?(profile: Profile, id: string): Promise<ImportedConversation>;
+  /** When something was last added to one of them. Quick: nothing is read. */
+  localChangedAt?(profile: Profile, id: string, folder: string): Promise<number | undefined>;
   /** The provider's program was updated: drop what was learned from the old one, and use the new one from the next turn. */
   reload?(): void;
   /** The profile was removed: close what runs for it and delete what the adapter kept for it. */

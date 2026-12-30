@@ -39,8 +39,10 @@ export function mergeReplies(list: ImportedMessage[]): ImportedMessage[] {
   const out: ImportedMessage[] = [];
   for (const m of list) {
     const prev = out.at(-1);
-    if (m.role === 'assistant' && prev?.role === 'assistant') prev.text += `\n\n${m.text}`;
-    else out.push({ ...m });
+    if (m.role === 'assistant' && prev?.role === 'assistant') {
+      prev.text += `\n\n${m.text}`;
+      if (m.ref) prev.ref = m.ref;
+    } else out.push({ ...m });
   }
   return out;
 }

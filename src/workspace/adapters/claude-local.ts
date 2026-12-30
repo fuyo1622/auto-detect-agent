@@ -105,6 +105,13 @@ async function sessionFiles(home: string): Promise<{ id: string; dir: string; fi
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
+/** When something was last added to a session of this folder. */
+export async function claudeSessionChangedAt(home: string, id: string, folder: string): Promise<number | undefined> {
+  if (!isNativeId(id)) return undefined;
+  const st = await fs.promises.stat(path.join(home, 'projects', encodeFolder(folder), `${id}.jsonl`)).catch(() => undefined);
+  return st?.isFile() ? st.mtimeMs : undefined;
+}
+
 export async function listClaudeSessions(home: string): Promise<LocalList> {
   const files = await sessionFiles(home);
   const conversations: LocalConversation[] = [];
@@ -152,7 +159,7 @@ export async function readClaudeSession(home: string, id: string): Promise<Impor
       uuid: j.uuid,
       parent: j.parentUuid ?? j.logicalParentUuid ?? undefined,
       boundary: j.subtype === 'compact_boundary',
-      ...(text ? { msg: { role: user ? 'user' : 'assistant', text, createdAt: Number.isFinite(t) ? t : undefined } as ImportedMessage } : {}),
+      ...(text ? { msg: { role: user ? 'user' : 'assistant', text, createdAt: Number.isFinite(t) ? t : undefined, ...(user ? {} : { ref: j.uuid }) } as ImportedMessage } : {}),
     });
   }
   const thread: ImportedMessage[] = [];

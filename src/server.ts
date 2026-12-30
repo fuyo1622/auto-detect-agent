@@ -60,7 +60,7 @@ export interface ServerDeps {
   /** Looking at files and web pages of this PC. */
   look?: { files: FileView; servers: DevServers; pages: Pages };
   /** The AI workspace's routes (chat, agents, profiles); missing when it could not start. */
-  workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note' | 'engine'>;
+  workspace?: Pick<Workspace, 'routes' | 'close' | 'once' | 'dropDevice' | 'identity' | 'hosts' | 'note' | 'engine' | 'claudeApp'>;
 }
 
 const SESSION_ACTIONS = new Set<SessionAction>(['reconnect', 'resume', 'restart-app', 'start-app', 'dismiss']);
@@ -138,7 +138,7 @@ export class Servers {
   }
 
   state(): PublicState {
-    const { monitor, store, tailscale, awake, version, startedAt, actions, cfg } = this.d;
+    const { monitor, store, tailscale, awake, version, startedAt, actions, cfg, workspace } = this.d;
     return {
       agent: {
         version,
@@ -153,7 +153,10 @@ export class Servers {
       },
       apps: monitor.apps,
       agents: this.d.agents.withSessions(monitor.sessions),
-      sessions: monitor.sessions,
+      sessions: monitor.sessions.map((s) => {
+        const conversationId = s.agent === 'claude' && s.sessionId ? workspace?.claudeApp.conversationOf(s.sessionId) : undefined;
+        return conversationId ? { ...s, conversationId } : s;
+      }),
       activity: actions.history.slice(0, 15),
     };
   }

@@ -107,7 +107,8 @@ export class ClaudeSource {
     const regByPid = new Map<number, RegistryEntry[]>();
     for (const r of registry) regByPid.set(r.pid, [...(regByPid.get(r.pid) ?? []), r]);
 
-    const sessionProcs = snap.procs.filter((p) => p.name.toLowerCase() === 'claude.exe' && !!p.exe && !/\\WindowsApps\\/i.test(p.exe));
+    const only = this.cfg.onlyThisClaude ? this.cfg.claudeCommand.toLowerCase() : undefined;
+    const sessionProcs = snap.procs.filter((p) => p.name.toLowerCase() === 'claude.exe' && !!p.exe && !/\\WindowsApps\\/i.test(p.exe) && (!only || p.exe.toLowerCase() === only));
 
     this.servers = sessionProcs.filter(isRemoteServer);
     const serverPids = new Set(this.servers.map((p) => p.pid));
@@ -123,7 +124,8 @@ export class ClaudeSource {
       const args = splitCommandLine(proc.cmd ?? '').slice(1);
       // They look like the Claude app's sessions (a program talks to them), but restarting that app wouldn't help them.
       const viaServer = proc.ppid !== undefined && serverPids.has(proc.ppid);
-      const desktop = !viaServer && (proc.ppid === appPid || args.includes('--input-format'));
+      // The app's own never have -p: with it, it is a command, such as a workspace turn with a picture.
+      const desktop = !viaServer && (proc.ppid === appPid || (args.includes('--input-format') && !args.includes('-p') && !args.includes('--print')));
       const reg = (regByPid.get(proc.pid) ?? []).find((r) => sameProcess(r, proc));
       if (reg) linked.add(reg);
       // What a session starts for itself, such as its search program, is part of that session.
