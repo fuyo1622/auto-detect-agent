@@ -1123,6 +1123,13 @@ const ui = {
   'Go on with it in the workspace: it is one of its conversations.': '在工作區接著聊：它本來就是工作區的對話。',
   // sending a conversation to the Claude app, and what was written there
   'Send to the Claude app on the PC': '送回電腦上的 Claude 應用程式',
+  'Send to the Claude app': '送回 Claude 應用程式',
+  'Go on in the Claude app on the PC, in the same conversation': '在電腦上的 Claude 應用程式接續同一個對話',
+  'Go on in a copy?': '要在副本中接著聊嗎？',
+  'Go on in a copy': '在副本中接著聊',
+  'This conversation is still open on the PC, in the Claude app or in a terminal. If you go on here, it becomes a copy: from then on, each side only has what is written there. To keep one conversation, choose Cancel and close it on the PC first.':
+    '這個對話還在電腦上的 Claude 應用程式或終端機開著。如果在這裡接著聊，它會變成副本：之後兩邊各自只有在那一邊寫的內容。想維持同一個對話，請選「取消」，先在電腦上關閉它。',
+  'Agent Monitor was updated to {0}.': 'Agent Monitor 已更新到 {0}。',
   'Opening it in the Claude app on the PC…': '正在電腦上的 Claude 應用程式開啟…',
   'It is open in the Claude app on the PC now.': '已在電腦上的 Claude 應用程式開啟。',
   'It is already open in the Claude app on the PC.': '它已經在電腦上的 Claude 應用程式開著了。',
@@ -1184,6 +1191,7 @@ const pc = {
   'Sent to the Claude app on the PC. What you write there also appears here. What you write here from now on is only there after you send it again.': '已送到電腦上的 Claude 應用程式。你在那裡寫的內容也會出現在這裡；之後在這裡寫的內容，要再送一次才會出現在那裡。',
   'This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.': '這個對話正在工作區以外的 Claude Code 開著，所以在這裡以副本接續。你在這裡寫的內容，要再送一次才會出現在那裡。',
   'Claude is still working on this conversation outside the workspace, for example in the Claude app. Wait until it is done.': 'Claude 還在工作區以外（例如 Claude 應用程式）處理這個對話。請等它完成。',
+  'This conversation is still open on the PC, in the Claude app or in a terminal.': '這個對話還在電腦上的 Claude 應用程式或終端機開著。',
   'Only a conversation with Claude Code in a folder can go on in the Claude app.': '只有在資料夾中和 Claude Code 進行的對話，才能在 Claude 應用程式接續。',
   'The Claude app uses Claude Code’s own login. This conversation belongs to another one.': 'Claude 應用程式使用 Claude Code 本身的登入，而這個對話屬於另一個登入。',
   'Wait for the reply to finish, or stop it, before sending this conversation to the Claude app.': '請等回覆完成或先停止，再把這個對話送到 Claude 應用程式。',

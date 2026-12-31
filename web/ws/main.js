@@ -15,6 +15,7 @@ import { shortLimits } from './limits.js';
 import { esc, renderMarkdown } from './markdown.js';
 import { chosenLevel, keepLevel, levelName, levelsOf } from '../efforts.js';
 import { updateHtml, updateNoteHtml } from './update.js';
+import { holdPage, justRenewed } from '../version.js';
 import { action, choose, chosen, fromPC, LANGUAGES, LOCALE, note, reason, T, tr } from '../i18n/index.js';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -248,6 +249,10 @@ async function loadRights() {
 
 /** Those are for this PC only, not for the computers it is paired with. */
 const mayHere = (right) => !W.hostId && W.may[right];
+
+holdPage(
+  () => W.ready && (W.sending || !!W.editing || W.attachments.length > 0 || !!W.modal || W.unsure.length > 0 || !!W.newFolder || !!W.toImport?.busy || (W.view === 'chat' && !W.conv && !!store.get('ws.draft.new'))),
+);
 
 async function boot() {
   try {
@@ -729,6 +734,9 @@ function onEvent(e, again = false) {
       if (mine && !W.conv.messages.some((m) => m.id === e.message.id)) {
         W.conv.messages.push(e.message);
         appendMessage(e.message);
+        // Once it was sent there, the reply before it no longer offers that.
+        const reply = e.message.role === 'event' && W.conv.messages.findLast((m) => m.role === 'assistant');
+        if (reply) renderMessageInPlace(reply);
       }
       break;
     case 'message.updated':
@@ -1242,6 +1250,7 @@ function messageHtml(m, old = false) {
           ${m.role === 'user' ? T`<button class="ws-mini" data-w="pin-text" data-id="${esc(m.id)}" title="Keep a requirement: it always goes along when the conversation is handed over">Keep in mind…</button>` : ''}
           ${canEdit ? T`<button class="ws-mini ws-idle" data-w="edit" data-id="${esc(m.id)}" title="Change this message and send it again">Edit</button>` : ''}
           ${canRetry ? T`<button class="ws-mini" data-w="retry">Retry</button>` : ''}
+          ${m.id === lastAssistant?.id && m.status === 'complete' && canSendToClaude() && writtenHere(m) ? T`<button class="ws-mini on ws-idle" data-w="claude-app" title="Go on in the Claude app on the PC, in the same conversation">Send to the Claude app</button>` : ''}
           ${canAnswer ? T`<button class="ws-mini ws-idle" data-w="again" data-id="${esc(m.id)}" title="Ask for another answer to the same message">Answer again</button>` : ''}
           ${versions ? `<button class="ws-mini on" data-w="versions" data-id="${esc(m.id)}">${versions === 1 ? tr('1 earlier version') : T`${versions} earlier versions`}</button>` : ''}
         </div>`;
@@ -1698,7 +1707,7 @@ function autosize(t) {
   t.style.height = `${Math.min(t.scrollHeight, Math.round(innerHeight * 0.4))}px`;
 }
 
-async function send() {
+async function send(copy = { ask: true }) {
   if (needsImportProfile()) return openSwitch();
   const input = $('#ws-input');
   const text = input.value.trim();
@@ -1734,13 +1743,13 @@ async function send() {
       }
     }
     if (W.editing) {
-      await api(at(`/api/ws/conversations/${id}/messages/${W.editing.id}/edit`, key), { method: 'POST', body: { text, attachmentIds } });
+      await api(at(`/api/ws/conversations/${id}/messages/${W.editing.id}/edit`, key), { method: 'POST', body: { text, attachmentIds, ...copy } });
       if (!same() || W.current !== id) return;
       endEdit();
       return scrollToEnd(true);
     }
     try {
-      await api(at(`/api/ws/conversations/${id}/messages`, key), { method: 'POST', body: { text, attachmentIds } });
+      await api(at(`/api/ws/conversations/${id}/messages`, key), { method: 'POST', body: { text, attachmentIds, ...copy } });
     } catch (e) {
       if (e.code === 'uncertain' && e.requestId) W.unsure.push({ key, requestId: e.requestId, conv: id, text });
       throw e;
@@ -1757,7 +1766,8 @@ async function send() {
     scrollToEnd(true);
     if (!isMobile()) $('#ws-input')?.focus();
   } catch (e) {
-    fail(e);
+    if (e.code === 'would_copy' && same() && W.current === W.conv?.conversation.id) askCopy(() => send({}));
+    else fail(e);
   } finally {
     W.sending = false;
     btn?.classList.remove('busy');
@@ -2635,7 +2645,7 @@ async function undoGo(m, el) {
 
 async function answerAgain(id, el) {
   await act(async () => {
-    await hapi(`/api/ws/conversations/${W.conv.conversation.id}/messages/${id}/regenerate`, { method: 'POST', body: {} });
+    await orCopy((body) => hapi(`/api/ws/conversations/${W.conv.conversation.id}/messages/${id}/regenerate`, { method: 'POST', body }));
     if (W.modal?.type === 'again') closeModal();
     scrollToEnd(true);
   }, el);
@@ -2853,6 +2863,29 @@ function canSendToClaude() {
   const c = W.conv?.conversation;
   const p = profileById(c?.activeProfileId);
   return !W.hostId && !!W.boot?.claudeApp && c?.mode === 'agent' && p?.providerId === 'claude-code' && !p.isolated && !p.metered && W.conv.messages.some((m) => m.role === 'assistant');
+}
+
+/** This reply was written here, and was not sent there since. What came from the Claude app has no model. */
+const writtenHere = (m) => !!m.model && !W.conv.messages.some((x) => x.seq > m.seq && x.role === 'event' && x.content[0]?.text?.startsWith('Sent to the Claude app on the PC.'));
+
+/** While the Claude app has the conversation open, going on here makes a copy: `run` is asked for that only after a yes. */
+async function orCopy(run) {
+  try {
+    await run({ ask: true });
+  } catch (e) {
+    if (e.code !== 'would_copy') throw e;
+    askCopy(() => run({}));
+  }
+}
+
+function askCopy(onOk) {
+  openModal({
+    type: 'confirm',
+    title: tr('Go on in a copy?'),
+    text: tr('This conversation is still open on the PC, in the Claude app or in a terminal. If you go on here, it becomes a copy: from then on, each side only has what is written there. To keep one conversation, choose Cancel and close it on the PC first.'),
+    ok: tr('Go on in a copy'),
+    onOk,
+  });
 }
 
 function canFresh() {
@@ -3353,7 +3386,7 @@ document.addEventListener('click', async (e) => {
       await restoreGo(W.modal, el);
       break;
     case 'retry':
-      await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/retry`, { method: 'POST', body: {} }), el);
+      await act(() => orCopy((body) => hapi(`/api/ws/conversations/${W.conv.conversation.id}/retry`, { method: 'POST', body })), el);
       break;
     case 'stop':
       await act(() => hapi(`/api/ws/conversations/${W.conv.conversation.id}/interrupt`, { method: 'POST', body: {} }), el);
@@ -4174,6 +4207,8 @@ addEventListener('resize', () => {
 // Start: the workspace unless the user last chose the monitor (or the page was opened for it).
 const wantsMonitor = /^#(pc|agents|pair=|s=|monitor)/.test(location.hash) || (store.get('ws.surface') === 'monitor' && !/^#(c=|h=|files=|usage|accounts|import|settings|hosts|new)/.test(location.hash));
 applyTheme();
+const renewed = justRenewed();
+if (renewed) toast(T`Agent Monitor was updated to ${renewed}.`);
 if (wantsMonitor) showMonitor();
 else document.body.classList.remove('v-monitor');
 void boot();

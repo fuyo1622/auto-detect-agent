@@ -191,12 +191,16 @@ On a phone, Agent Monitor comes first: **New conversation** starts in the worksp
 of a session even when it could also be opened in the Claude app. That link is under **…**. What can only be answered where a
 session runs: the approvals of one that is open in the Claude app or in a terminal.
 
-**Back to the Claude app.** A conversation with Claude Code in a folder has **Send to the Claude app on the PC** in its menu
-(**⋯**). It opens in the Claude app as the same session, with Claude Code's own `claude --desktop --resume` (Claude Code
+**Back to the Claude app.** A conversation with Claude Code in a folder has **Send to the Claude app** below the last
+reply, and in its menu (**⋯**). It opens in the Claude app as the same session, with Claude Code's own `claude --desktop --resume` (Claude Code
 2.1.285 or newer, the Claude app on the PC, one login for both; no turn is used). What you write there afterwards also
 appears in Agent Monitor, once each reply is complete, and so does what you write after `claude --resume` in a terminal;
-commands and file changes are not shown. While it is open there, a message from Agent Monitor goes to a copy of the
-session, so that two programs never write to one: send it again to have that in the Claude app too, as another entry.
+commands and file changes are not shown. While it is open there, a message from Agent Monitor would go to a copy of the
+session, so that two programs never write to one. You are asked first: close it on the PC to keep one conversation, or go
+on in the copy, and send that one too to have it in the Claude app, as another entry.
+
+**After an update** of Agent Monitor on the PC, pages that are still open load themselves again as soon as nothing is being
+typed, sent or chosen in them. A message you had begun stays.
 
 Pages reach the phone through a second address of this PC in your tailnet, on port 8444. It is set up when a phone first
 opens a page, and removed when no phone may see pages any more. Limits: a page that calls another port of `localhost`

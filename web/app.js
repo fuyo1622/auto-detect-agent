@@ -1,5 +1,6 @@
 // Agent Monitor: the iPhone app, and the dashboard at http://127.0.0.1:7421 on the PC.
 import { keepLevel, levelName, levelsOf } from './efforts.js';
+import { holdPage, pcRuns } from './version.js';
 import { choose, chosen, fromPC, lang, LANGUAGES, LOCALE, T, tr } from './i18n/index.js';
 
 const TOKEN_KEY = 'agentMonitor.token';
@@ -296,6 +297,8 @@ async function appAction(id, action, { confirmed = false, force = false } = {}) 
 
 // ---------------------------------------------------------------- live updates
 
+holdPage(() => !!S.sheet || S.busy.size > 0);
+
 let stream = null;
 let lastEventAt = 0;
 let retryDelay = 1000;
@@ -374,6 +377,7 @@ function setState(st) {
   for (const a of st.apps ?? []) if (a.name === 'Claude app') a.name = tr('Claude app');
   S.state = st;
   S.skew = st.agent.now - Date.now();
+  pcRuns(st.agent.version);
   S.conn = 'live';
   S.lastOk = Date.now();
   retryDelay = 1000;

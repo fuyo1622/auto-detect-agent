@@ -564,16 +564,16 @@ export class Workspace {
       r('DELETE', new RegExp(`^/api/ws/conversations/${ID}$`), 'any', (c) => ({ ok: this.engine.deleteConversation(c.params[0]) })),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages$`), 'any', async (c) => {
         const input = { ...message(c), model: str(c.body?.model, 100, 'Model', false) };
-        await this.claudeApp.ready(c.params[0]);
+        await this.claudeApp.ready(c.params[0], c.body?.ask === true);
         return this.engine.send(c.params[0], input, who(c));
       }, { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/edit$`), 'any', async (c) => {
         const input = message(c);
-        await this.claudeApp.ready(c.params[0]);
+        await this.claudeApp.ready(c.params[0], c.body?.ask === true);
         return this.engine.edit(c.params[0], c.params[1], input, who(c));
       }, { json: BIG_JSON }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/regenerate$`), 'any', async (c) => {
-        await this.claudeApp.ready(c.params[0]);
+        await this.claudeApp.ready(c.params[0], c.body?.ask === true);
         return this.engine.regenerate(c.params[0], c.params[1], who(c));
       }),
       r('GET', new RegExp(`^/api/ws/conversations/${ID}/messages/${ID}/versions$`), 'any', (c) => ({ versions: this.engine.versions(c.params[0], c.params[1]) })),
@@ -593,7 +593,7 @@ export class Workspace {
         return this.engine.undoFiles(c.params[0], c.params[1], { files, since: c.body.since === true }, who(c));
       }, { json: 8 * 1024 * 1024 }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/retry$`), 'any', async (c) => {
-        await this.claudeApp.ready(c.params[0]);
+        await this.claudeApp.ready(c.params[0], c.body?.ask === true);
         return this.engine.retry(c.params[0], who(c));
       }),
       r('POST', new RegExp(`^/api/ws/conversations/${ID}/interrupt$`), 'any', (c) => ({ ok: this.engine.interrupt(c.params[0], str(c.body?.messageId, 40, 'Message', false)) })),

@@ -230,13 +230,19 @@ try {
   check('the reply ends', await phonePage.waitFor(`!document.querySelector('[data-w=stop]')`, 15000).catch(() => false));
   const { id: convId, sessions } = await mineNow();
   const native = sessions.at(-1).nativeSessionId;
+  const button = '#ws-msgs .ws-msg-actions [data-w=claude-app]';
+  check('below the reply is a button that sends it there', (await phone.see(button)) && (await phonePage.evaluate(`document.querySelector(${JSON.stringify(button)}).offsetHeight >= 24 && document.querySelectorAll(${JSON.stringify(button)}).length === 1`)), await phone.text('#ws-msgs'));
+  await phonePage.evaluate(`document.querySelector(${JSON.stringify(button)}).scrollIntoView({ block: 'end' }), true`);
+  await phone.shot('07a-button');
   await phone.click('[data-w=menu]');
-  check('the menu offers to send it there', await phone.see('[data-w=claude-app]'), await phone.text('#ws-modal'));
+  check('so does the menu', await phone.see('#ws-modal [data-w=claude-app]'), await phone.text('#ws-modal'));
   await phone.shot('07b-menu');
-  await phone.click('[data-w=claude-app]');
+  await phone.click('#ws-modal [data-w=modal-close]');
+  await phone.click(button);
   const opened = await until(() => fs.existsSync(DESKTOP) && JSON.parse(fs.readFileSync(DESKTOP, 'utf8') || 'null'), 20000);
   check('Claude Code opens this session in the app, in its folder', opened?.args.join(' ') === `--desktop --resume ${native}` && opened.cwd.toLowerCase() === PROJECT.toLowerCase(), JSON.stringify(opened));
   check('the conversation says so', await phone.shows('Sent to the Claude app on the PC. What you write there also appears here. What you write here from now on is only there after you send it again.', '#ws-msgs'), await phone.text('#ws-msgs'));
+  check('and the button is gone', await phonePage.waitFor(`!document.querySelector(${JSON.stringify(button)})`, 5000).catch(() => false));
   const there = inClaudeApp(native, 'Dark theme', { bridgeSessionId: 'session_01E2E' });
   const own = `.card [data-act=take-over][data-key="claude:${native}"]`;
   await pc.click('[data-act=tab][data-tab=sessions]');
@@ -259,9 +265,43 @@ try {
   check('it opens the same conversation, not a copy', (await phonePage.waitFor(`!document.body.classList.contains('v-monitor') && /Answered in the app/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 20000).catch(() => false)) && (await api('GET', '/api/ws/conversations')).json.conversations.length === 1);
   await phone.type('#ws-input', 'recall please');
   await phone.click('#ws-composer button[type=submit]');
-  check('while the app has it open, it goes on in a copy and says so', (await phone.shows('This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.', '#ws-msgs')) && (await until(async () => (await mineNow()).sessions.at(-1).nativeSessionId !== native, 15000)));
+  check('while the app has it open, the phone asks before it makes a copy', await phone.shows('Go on in a copy?', '#ws-modal'), await phone.text('#ws-modal'));
+  await phone.shot('07e-ask-copy');
+  await phone.click('#ws-modal [data-w=modal-close]');
+  check('Cancel sends nothing and keeps the text', (await phonePage.evaluate(`document.querySelector('#ws-input').value`)) === 'recall please' && (await mineNow()).sessions.at(-1).nativeSessionId === native && !(await mineNow()).running);
+  await phone.click('#ws-composer button[type=submit]');
+  await phone.see('#ws-modal [data-w=modal-ok]');
+  await phone.click('#ws-modal [data-w=modal-ok]');
+  check('after a yes it goes on in a copy and says so', (await phone.shows('This conversation is open in Claude Code outside this workspace, so it goes on here in a copy. What you write here is only there after you send it again.', '#ws-msgs')) && (await until(async () => (await mineNow()).sessions.at(-1).nativeSessionId !== native, 15000)));
   await until(async () => !(await mineNow()).running, 15000);
   there.close();
+
+  step('the PC was updated while the page was open');
+  const version = await phonePage.evaluate(`document.querySelector('meta[name=agent-monitor]').content`);
+  check('the page knows its version', version === (await api('GET', '/api/state')).json.agent.version, version);
+  // As a page from before the update; it hears from the PC again when the connection comes back.
+  const old = async (p) => {
+    await p.evaluate(`window.before = 1, sessionStorage.removeItem('agentMonitor.renewed'), document.querySelector('meta[name=agent-monitor]').content = '0.0.1', dispatchEvent(new Event('online')), true`);
+  };
+  await phonePage.waitFor(`!document.querySelector('[data-w=stop]')`, 15000).catch(() => undefined);
+  await phone.click('[data-w=menu]');
+  await phone.type('#ws-input', 'half a thought');
+  await old(phonePage);
+  await sleep(6000);
+  check('it waits while something is open', await phonePage.evaluate(`window.before === 1`));
+  await phone.click('#ws-modal [data-w=modal-close]');
+  check('then it loads itself again', await phonePage.waitFor(`window.before === undefined && document.querySelector('meta[name=agent-monitor]')?.content === ${JSON.stringify(version)}`, 15000).catch(() => false));
+  check('in the same conversation, with the text that was being written', await phonePage.waitFor(`document.querySelector('#ws-input')?.value === 'half a thought' && /Answered in the app/.test(document.querySelector('#ws-msgs')?.innerText ?? '')`, 15000).catch(() => false), await phone.text());
+  check('and says so', (await phone.text('#ws-toast')).includes(version), await phone.text('#ws-toast'));
+  await phone.shot('07g-renewed');
+  await phonePage.evaluate(`window.before = 1, true`);
+  await sleep(3000);
+  check('once', await phonePage.evaluate(`window.before === 1`));
+  await phone.type('#ws-input', '');
+  await old(pcPage);
+  check('the PC’s own page does the same', await pcPage.waitFor(`window.before === undefined && !!document.querySelector('[data-act=tab]')`, 15000).catch(() => false));
+  await pc.click('[data-act=tab][data-tab=pc]');
+  await pc.see('[data-act=pc-right]');
 
   step('a new conversation from the monitor');
   await phonePage.evaluate(`location.hash = 'monitor', true`);
@@ -317,9 +357,9 @@ try {
   await phone.click('[data-w=files-open][data-path$="site"]');
   await phone.see('[data-w=files-read][data-path$="index.html"]');
   await phone.click('[data-w=files-read][data-path$="index.html"]');
-  await phone.see('#ws-files [data-w=page-open]');
+  await phone.see('#ws-files [data-w=page-open]:not([data-port])');
   await phone.shot('11-html');
-  await phone.click('#ws-files [data-w=page-open]');
+  await phone.click('#ws-files [data-w=page-open]:not([data-port])');
   await phone.see('a[data-w=page-opened]');
   await phone.shot('12-link');
   const still = await visit();

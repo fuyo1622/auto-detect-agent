@@ -626,6 +626,8 @@ export class Servers {
     } catch {
       throw new HttpError(404, 'Not found');
     }
+    // The page knows which version it belongs to, and loads itself again after an update.
+    if (rel === '/index.html') data = Buffer.from(data.toString('utf8').replace(/(?<=<meta name="agent-monitor" content=)""/, JSON.stringify(this.d.version)));
     const type = TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache', 'Content-Length': data.length });
     res.end(data);

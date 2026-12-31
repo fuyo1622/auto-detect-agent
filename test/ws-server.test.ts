@@ -1150,6 +1150,16 @@ test('a conversation goes to the Claude app and back: one session, never two pro
     assert.deepEqual([back.json.result, back.json.conversationId], ['duplicate', c.id]);
     assert.equal((await conv(c.id)).conversation.archived, false);
 
+    // A device that asks first is told, for every way to go on, and nothing is written. One that doesn't goes on as before.
+    const sofar = texts(await conv(c.id));
+    const last = (await conv(c.id)).messages.findLast((m: any) => m.role === 'assistant').id;
+    const first = (await conv(c.id)).messages[0].id;
+    for (const [way, body] of [['messages', { text: 'me too' }], [`messages/${first}/edit`, { text: 'me too' }], [`messages/${last}/regenerate`, {}], ['retry', {}]] as const) {
+      const asked = await phone('POST', `/api/ws/conversations/${c.id}/${way}`, { ...body, ask: true });
+      assert.deepEqual([asked.status, asked.json.code], [409, 'would_copy'], way);
+    }
+    assert.deepEqual(texts(await conv(c.id)), sofar);
+
     // Written here while the app has it open: in a copy, and the reply says so. The next one goes on in that copy.
     const forked = await say('recall please');
     const copy = forked.sessions.at(-1).nativeSessionId;
@@ -1173,7 +1183,8 @@ test('a conversation goes to the Claude app and back: one session, never two pro
     // Closed in the app, and nothing written there: the same session goes on.
     await send(c.id);
     ws.claudeApp.seen([]);
-    const same = await say('recall please');
+    assert.equal((await admin('POST', `/api/ws/conversations/${c.id}/messages`, { text: 'recall please', ask: true })).status, 200, 'closed there: nothing to ask');
+    const same = await settled(c.id);
     assert.equal(same.sessions.at(-1).nativeSessionId, copy);
     assert.match(lastText(same), new RegExp(`^session ${copy}`));
 

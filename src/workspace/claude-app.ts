@@ -85,11 +85,12 @@ export class ClaudeApp {
     return { conv, session: session as AgentSession & { nativeSessionId: string; workingDir: string }, profile };
   }
 
-  /** Before something is sent: what was written elsewhere belongs before it. */
-  async ready(conversationId: string): Promise<void> {
+  /** Before something is sent: what was written elsewhere belongs before it. `ask`: the device wants to know before it goes on in a copy. */
+  async ready(conversationId: string, ask = false): Promise<void> {
     const own = this.own(conversationId);
     if (!own) return;
     if (this.open.get(own.session.nativeSessionId)?.busy) throw new WorkspaceError(409, 'busy_elsewhere', 'Claude is still working on this conversation outside the workspace, for example in the Claude app. Wait until it is done.');
+    if (ask && this.open.has(own.session.nativeSessionId)) throw new WorkspaceError(409, 'would_copy', 'This conversation is still open on the PC, in the Claude app or in a terminal.');
     await this.catchUp(conversationId);
   }
 
